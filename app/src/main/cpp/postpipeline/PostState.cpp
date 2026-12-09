@@ -4,6 +4,7 @@
 
 #include "PostState.hpp"
 #include "framework/kompute/GpuTimings.hpp"
+#include <algorithm>
 #include <cstring>
 
 namespace photon::post {
@@ -100,7 +101,7 @@ std::shared_ptr<kp::Image> PostState::uploadHalf(const void* data, Size size, un
     const size_t elements = size_t(size.x) * size.y * channels;
     auto staging = gpu.tensorT<uint16_t>(elements, MemoryType::eHost);
     std::memcpy(staging->data(), data, elements * sizeof(uint16_t));
-    sequence.record<kp::OpCopy>(Resources{staging, image});
+    sequence->record<kp::OpCopy>(Resources{staging, image});
     return image;
 }
 
@@ -110,10 +111,10 @@ Scalar PostState::uploadCalibrated(const std::vector<float>& values, Size size) 
 }
 
 void PostState::upload(const Resources& buffers) const {
-    sequence.record<kp::OpSyncDevice>(buffers);
+    sequence->record<kp::OpSyncDevice>(buffers);
     constexpr auto readWrite =
         static_cast<vk::AccessFlagBits>(VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-    sequence.record<kp::OpMemoryBarrier>(buffers, vk::AccessFlagBits::eTransferWrite, readWrite,
+    sequence->record<kp::OpMemoryBarrier>(buffers, vk::AccessFlagBits::eTransferWrite, readWrite,
                                          vk::PipelineStageFlagBits::eTransfer,
                                          vk::PipelineStageFlagBits::eComputeShader);
 }
@@ -128,7 +129,7 @@ template <class T>
 std::shared_ptr<kp::TensorT<T>> PostState::readbackImage(const std::shared_ptr<kp::Image>& image,
                                                        size_t elements, bool resumeStage) {
     auto host = gpu.tensorT<T>(elements, MemoryType::eHost);
-    sequence.record(std::make_shared<CopyTextureToHost>(image, host));
+    sequence->record(std::make_shared<CopyTextureToHost>(image, host));
     submitReadback(resumeStage);
     return host;
 }
@@ -150,7 +151,7 @@ std::vector<uint32_t> PostState::readbackRgba(const Rgba& plane) {
 }
 
 void PostState::finishGather(const HistogramSamples& samples) {
-    sequence.record<kp::OpMemoryBarrier>(Resources{samples.words}, vk::AccessFlagBits::eShaderWrite,
+    sequence->record<kp::OpMemoryBarrier>(Resources{samples.words}, vk::AccessFlagBits::eShaderWrite,
         vk::AccessFlagBits::eHostRead, vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eHost);
     if (samples.source == HistogramSource::gainMap) {
         // The base uses every pixel. Copy it once, alongside scene samples, and retain it for delivery.
@@ -167,19 +168,49 @@ HistogramSamples PostState::takeHistogramSamples(HistogramSource source) {
     return std::move(histogramSamples);
 }
 
+PostState::~PostState() {
+    try {
+        awaitChunks();
+    } catch (...) {
+        // Device-lost teardown must not terminate during unwinding.
+    }
+}
+
+void PostState::submitChunk() {
+    if (gpuTimings) gpuTimings->endBatch();
+    if (!sequence->isRecording()) sequence->begin();
+    sequence->evalAsync();
+    outstandingChunks.push_back(sequence);
+    // Fresh sequence per chunk: never re-record a submitted command buffer.
+    // Implicit-reset reuse semantics differ across drivers and are a known
+    // watchdog hazard; sequences are released at the next awaitChunks().
+    sequence = gpu.sequence();
+    passes.setSequence(*sequence);
+    if (gpuTimings) gpuTimings->setSequence(*sequence);
+}
+
+void PostState::awaitChunks() {
+    for (auto& chunk : outstandingChunks) {
+        if (chunk->isRunning()) chunk->evalAwait();
+    }
+    outstandingChunks.clear();
+}
+
 void PostState::download(const Resources& buffers, bool resumeStage) {
-    sequence.record<kp::OpMemoryBarrier>(
+    sequence->record<kp::OpMemoryBarrier>(
         buffers, vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eTransferRead,
         vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eTransfer);
-    sequence.record<kp::OpSyncLocal>(buffers);
+    sequence->record<kp::OpSyncLocal>(buffers);
     submitReadback(resumeStage);
 }
 
 void PostState::submitReadback(bool resumeStage) {
     const char* stage = gpuTimings ? gpuTimings->stage() : nullptr;
-    if (gpuTimings) gpuTimings->endBatch();
-    sequence.eval();
-    sequence.clear();
+    submitChunk();
+    awaitChunks();
+    sequence->clear();
+    // The pass cache is segment-scoped: retaining it across downloads would
+    // keep every intermediate plane of the shot alive until teardown.
     passes.clear();
     if (resumeStage && stage) gpuTimings->begin(stage);
 }

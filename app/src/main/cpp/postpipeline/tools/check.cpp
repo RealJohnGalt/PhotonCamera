@@ -46,7 +46,7 @@ void checkRemapSampler(photon::gpu::ComputeContext& context) {
     auto& gpu = context.device();
     auto seq = gpu.sequence();
     LinearSettings settings;
-    PostState state{gpu, *seq, size, settings, {}, {}, {}};
+    PostState state{gpu, seq, size, settings, {}, {}, {}};
     auto image = state.uploadLinearR16f(texels, lutSize);
     auto src = state.uploadCalibrated(input, size);
     const auto dst = state.scalar({size.x * lutSize.y, 1});
@@ -85,7 +85,7 @@ void checkKernelBayerRepair(photon::gpu::ComputeContext& context) {
     auto seq = gpu.sequence();
     LinearSettings settings;
     settings.noiseO = 0.000001f;
-    PostState s{gpu, *seq, size, settings, {}, {}, {}};
+    PostState s{gpu, seq, size, settings, {}, {}, {}};
     s.mergedBayer = {s.uploadHalf(raw.data(), size, 1), size};
     PostGraph repair;
     repair.add(node::KernelBayerRepair);
@@ -118,7 +118,7 @@ void checkHistogram(photon::gpu::ComputeContext& context, Size size) {
     auto& gpu = context.device();
     auto seq = gpu.sequence();
     LinearSettings settings;
-    PostState state{gpu, *seq, size, settings, {}, {}, {}};
+    PostState state{gpu, seq, size, settings, {}, {}, {}};
     auto gather = [&](HistogramSource source) {
         PostGraph graph;
         graph.add(node::GatherHistogram, source);

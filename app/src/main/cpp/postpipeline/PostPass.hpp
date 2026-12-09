@@ -92,7 +92,11 @@ template <class Shader, class... Outputs> constexpr void checkOutputs() {
 
 class FramePasses {
   public:
-    FramePasses(kp::Manager& gpu, kp::Sequence& sequence) : gpu_(gpu), sequence_(sequence) { requirePostImages(gpu); }
+    FramePasses(kp::Manager& gpu, kp::Sequence& sequence) : gpu_(gpu), sequence_(&sequence) { requirePostImages(gpu); }
+
+    // Chunked submission swaps the recording sequence between segments; the
+    // pass cache stays valid because entries are keyed by their buffers.
+    void setSequence(kp::Sequence& sequence) { sequence_ = &sequence; }
 
     struct Recorder {
         FramePasses& passes;
@@ -149,8 +153,8 @@ class FramePasses {
             buffers.push_back(uniform);
             pass = postAlgorithm(gpu_, buffers, shaderWords(Shader::asset), groups,
                                  std::vector<float>{}, Shader::imageBindings());
-            computeBarrier(sequence_, buffers);
-            sequence_.record<kp::OpAlgoDispatch>(pass);
+            computeBarrier(*sequence_, buffers);
+            sequence_->record<kp::OpAlgoDispatch>(pass);
         } else {
             // Iterations and equal-sized bands reuse the same pipeline and descriptors.
             auto match = std::find_if(cache_.begin(), cache_.end(), [&](const Prepared& e) {
@@ -163,8 +167,8 @@ class FramePasses {
                                      std::vector{params}, Shader::imageBindings());
                 cache_.push_back({Shader::asset, groups, buffers, pass});
             }
-            computeBarrier(sequence_, buffers);
-            sequence_.record<kp::OpAlgoDispatch>(pass, std::vector<typename Shader::Parameters>{params});
+            computeBarrier(*sequence_, buffers);
+            sequence_->record<kp::OpAlgoDispatch>(pass, std::vector<typename Shader::Parameters>{params});
         }
     }
     void clear() { cache_.clear(); }
@@ -178,7 +182,7 @@ class FramePasses {
     };
     std::vector<Prepared> cache_;
     kp::Manager& gpu_;
-    kp::Sequence& sequence_;
+    kp::Sequence* sequence_;
 };
 
 class TilePasses {
