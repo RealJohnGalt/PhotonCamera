@@ -99,7 +99,8 @@ const DenoiseSupport* PostState::validDenoiseSupport() const {
 std::shared_ptr<kp::Image> PostState::uploadHalf(const void* data, Size size, unsigned channels) const {
     auto image = postImage(size, channels);
     const size_t elements = size_t(size.x) * size.y * channels;
-    auto staging = gpu.tensorT<uint16_t>(elements, MemoryType::eHost);
+    auto staging = std::static_pointer_cast<kp::TensorT<uint16_t>>(
+        gpu::pooledHostHalfs(gpu, elements));
     std::memcpy(staging->data(), data, elements * sizeof(uint16_t));
     sequence->record<kp::OpCopy>(Resources{staging, image});
     return image;
