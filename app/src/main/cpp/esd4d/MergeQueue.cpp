@@ -78,30 +78,36 @@ MergeQueue::MergeQueue(gpu::ComputeContext& context, Geometry g, const PackedQua
     if (base.size() != std::uint64_t(w) * h * 2 ||
         (!fused && kernels.size() != std::uint64_t(g.kernelWidth) * g.kernelHeight * 2))
         throw std::invalid_argument("Packed quad buffer size mismatch");
-    for (auto& acc : accumulator) acc = gpu.halfImage(w, h, 4);
+    auto pooledHalf = [&](int pw, int ph, int ch) {
+        return std::static_pointer_cast<kp::Image>(gpu::pooledHalfImage(gpu, pw, ph, ch));
+    };
+    auto pooledFloat = [&](int pw, int ph, int ch) {
+        return std::static_pointer_cast<kp::Image>(gpu::pooledFloatImage(gpu, pw, ph, ch));
+    };
+    for (auto& acc : accumulator) acc = pooledHalf(int(w), int(h), 4);
     const bool robust = mode != CombineMode::scheduled;
-    support = gpu.postImage(robust ? w : 1, robust ? h : 1, fused ? 4 : 1, Type::eFloat);
-    squaredSupport = gpu.postImage(trackSupport ? w : 1, trackSupport ? h : 1, fused ? 4 : 1, Type::eFloat);
+    support = pooledFloat(robust ? int(w) : 1, robust ? int(h) : 1, fused ? 4 : 1);
+    squaredSupport = pooledFloat(trackSupport ? int(w) : 1, trackSupport ? int(h) : 1, fused ? 4 : 1);
     Objects writable{accumulator[1], support, squaredSupport};
     if (!fused || phased || inspectProxy) {
-        aligned = gpu.halfImage(w, h, 4);
+        aligned = pooledHalf(int(w), int(h), 4);
         writable.push_back(aligned);
     }
     if (phased) {
-        for (auto& acc : guarded) acc = gpu.halfImage(w, h, 4);
-        guardSupport = gpu.postImage(w, h, 1, Type::eFloat);
-        guardSquares = gpu.postImage(w, h, 1, Type::eFloat);
-        alignedCoverage = gpu.halfImage(1, 1, 4); // Unused warp descriptor.
+        for (auto& acc : guarded) acc = pooledHalf(int(w), int(h), 4);
+        guardSupport = pooledFloat(int(w), int(h), 1);
+        guardSquares = pooledFloat(int(w), int(h), 1);
+        alignedCoverage = pooledHalf(1, 1, 4); // Unused warp descriptor.
         writable.insert(writable.end(), {guarded[0], guarded[1], guardSupport, guardSquares, alignedCoverage});
     }
     if (fused) {
-        rapid = {gpu.halfImage(w, h, 4), gpu.postImage(w, h, 4, Type::eFloat)};
+        rapid = {pooledHalf(int(w), int(h), 4), pooledFloat(int(w), int(h), 4)};
         writable.insert(writable.end(), {rapid.reference, rapid.stencil});
     } else {
-        kernelMap = gpu.halfImage(g.kernelWidth, g.kernelHeight, 4);
+        kernelMap = pooledHalf(g.kernelWidth, g.kernelHeight, 4);
         // Unused shader ports still get valid, format-matched descriptors.
-        alignedCoverage = gpu.halfImage(coverage ? w : 1, coverage ? h : 1, 4);
-        laneSupport = gpu.postImage(coverage ? w : 1, coverage ? h : 1, 4, Type::eFloat);
+        alignedCoverage = pooledHalf(coverage ? int(w) : 1, coverage ? int(h) : 1, 4);
+        laneSupport = pooledFloat(coverage ? int(w) : 1, coverage ? int(h) : 1, 4);
         writable.insert(writable.end(), {alignedCoverage, laneSupport});
     }
     if (fused && wall) wall->mark("allocateMergeImages");
