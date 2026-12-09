@@ -71,19 +71,12 @@ void checkRemapSampler(photon::gpu::ComputeContext& context) {
     auto& gpu = context.device();
     auto seq = gpu.sequence();
     LinearSettings settings;
-<<<<<<< HEAD
-    PostState state{gpu, *seq, size, settings, {}, {}, {}};
+    PostState state{gpu, seq, size, settings, {}, {}, {}};
     auto image = state.uploadSampledR32f(texels, lutSize);
     require(image.image->dataType() == kp::Memory::DataTypes::eFloat && image.image->getNumChannels() == 1,
             "LLF remap LUT must retain FP32 precision");
     const auto src = state.uploadPacked(input.data(), size);
     const auto dst = state.rgba({size.x * (lutSize.y / 4), 1});
-=======
-    PostState state{gpu, seq, size, settings, {}, {}, {}};
-    auto image = state.uploadLinearR16f(texels, lutSize);
-    auto src = state.uploadCalibrated(input, size);
-    const auto dst = state.scalar({size.x * lutSize.y, 1});
->>>>>>> b65f04db (post: submit recorded segments asynchronously between nodes)
     using Pass = shaders::remap_packed;
     Pass::Parameters params;
     params.columnSize = size;
@@ -216,14 +209,9 @@ void checkKernelBayerRepair(photon::gpu::ComputeContext& context) {
     auto seq = gpu.sequence();
     LinearSettings settings;
     settings.noiseO = 0.000001f;
-<<<<<<< HEAD
-    PostState s{gpu, *seq, size, settings, {}, {}, {}};
+    PostState s{gpu, seq, size, settings, {}, {}, {}};
     s.mergedBayer = s.uploadPacked(raw.data(), size);
     const auto original = s.mergedBayer.memory;
-=======
-    PostState s{gpu, seq, size, settings, {}, {}, {}};
-    s.mergedBayer = {s.uploadHalf(raw.data(), size, 1), size};
->>>>>>> b65f04db (post: submit recorded segments asynchronously between nodes)
     PostGraph repair;
     repair.add(node::KernelBayerRepair);
     repair.runAll(s);
