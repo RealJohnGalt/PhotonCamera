@@ -1,5 +1,7 @@
 #include "BurstPipeline.hpp"
 #include "Alignment.hpp"
+#include "normalizeRaw.hpp"
+#include <chrono>
 #include <utility>
 
 namespace photon::esd4d {
@@ -45,6 +47,9 @@ BurstAlignment::BurstAlignment(BurstState& state, std::vector<std::size_t> order
                          slots = std::move(slots)]() mutable {
         std::size_t i = 0;
         try {
+            // The alignment worker already runs off the main thread; row-parallel
+            // decode inside it would oversubscribe the cores.
+            normalizeRowThreads() = 1;
             noise.s *= options.alignmentNoiseScale;
             noise.o *= options.alignmentNoiseScale;
             const auto start = CaptureTimings::Clock::now();
