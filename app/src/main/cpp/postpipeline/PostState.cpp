@@ -102,7 +102,8 @@ std::shared_ptr<kp::Image> PostState::uploadHalf(const void* data, Size size, un
     // Single-channel uploads are read-only lookup tables, never storage images.
     auto image = channels == 1 ? gpu.sampledR16f(size.x, size.y) : gpu.halfImage(size.x, size.y, channels);
     const size_t elements = size_t(size.x) * size.y * channels;
-    auto staging = gpu.tensorT<uint16_t>(elements, MemoryType::eHost);
+    auto staging = std::static_pointer_cast<kp::TensorT<uint16_t>>(
+        gpu::pooledHostHalfs(gpu, elements));
     std::memcpy(staging->data(), data, elements * sizeof(uint16_t));
     sequence->record<kp::OpCopy>(Resources{staging, image});
     return image;
