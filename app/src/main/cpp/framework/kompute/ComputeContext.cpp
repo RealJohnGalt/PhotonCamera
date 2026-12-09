@@ -135,6 +135,15 @@ std::shared_ptr<kp::Memory> pooledFloatImage(kp::Manager& gpu, int width, int he
                       gpu.postImage(width, height, channels, kp::Memory::DataTypes::eFloat));
 }
 
+std::shared_ptr<kp::Memory> pooledWordsImage(kp::Manager& gpu, int width, int height) {
+    auto pool = poolFor(gpu);
+    const std::array<uint64_t, 3> key{9, uint64_t(width), uint64_t(height)};
+    const size_t bytes = size_t(width) * size_t(height) * sizeof(uint32_t);
+    if (auto memory = checkout(pool, key)) return wrapPooled(pool, key, bytes, memory);
+    return wrapPooled(pool, key, bytes,
+                      gpu.postImage(width, height, 1, kp::Memory::DataTypes::eUnsignedInt));
+}
+
 std::shared_ptr<kp::Memory> pooledTensorWords(kp::Manager& gpu, size_t elements) {
     auto pool = poolFor(gpu);
     const std::array<uint64_t, 3> key{2, uint64_t(elements), 0};

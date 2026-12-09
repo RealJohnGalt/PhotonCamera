@@ -32,6 +32,7 @@ class ComputeContext {
 // of being destroyed, avoiding create/destroy churn for large images.
 // Falls back to plain allocation for managers without a registered pool.
 std::shared_ptr<kp::Memory> pooledHalfImage(kp::Manager& gpu, int width, int height, int channels);
+std::shared_ptr<kp::Memory> pooledWordsImage(kp::Manager& gpu, int width, int height);
 std::shared_ptr<kp::Memory> pooledFloatImage(kp::Manager& gpu, int width, int height, int channels);
 std::shared_ptr<kp::Memory> pooledTensorWords(kp::Manager& gpu, size_t elements);
 std::shared_ptr<kp::Memory> pooledTensorFloats(kp::Manager& gpu, size_t elements);
