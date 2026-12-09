@@ -4,6 +4,8 @@
 
 #pragma once
 #include "PostPass.hpp"
+#include <future>
+#include <vector>
 
 namespace photon { class GpuTimings; }
 namespace photon::post {
@@ -26,7 +28,10 @@ struct HistogramSamples {
 
 struct PostState {
     kp::Manager& gpu;
-    kp::Sequence& sequence;
+    // Current recording sequence. Chunked submission swaps this between
+    // segments (see submitChunk); submitted sequences stay alive in
+    // outstandingChunks until awaitChunks.
+    std::shared_ptr<kp::Sequence> sequence;
     Size image;
     const LinearSettings& settings;
     Scalar cfa;
@@ -36,7 +41,7 @@ struct PostState {
     Rgba alternate{};
     Sdr display8{};
     Sdr10 display10{};
-    FramePasses passes{gpu, sequence};
+    FramePasses passes{gpu, *sequence};
 
     RgbaImage freshKernelMap{};
     Rgba inferredTexture{};
@@ -55,6 +60,18 @@ struct PostState {
     Rgba gainMap{};
     float sharpenScale = 1.f;
     float adaptiveWhitePoint = 1, rawClipLevel = 1;
+
+    // Submitted chunk sequences awaiting their fence (fresh per chunk; see
+    // submitChunk in PostState.cpp for why sequences are never reused).
+    std::vector<std::shared_ptr<kp::Sequence>> outstandingChunks;
+    ~PostState();
+
+    // Submit the current recording sequence without waiting, then swap to a
+    // fresh sequence so recording continues while the GPU runs.
+    void submitChunk();
+    // Wait for every submitted chunk. Called by download() before host reads
+    // and by the destructor so buffers never die under in-flight GPU work.
+    void awaitChunks();
 
     // CPU-facing half data is tightly packed. Optimal-tiled images use a single transfer at the boundary.
     std::shared_ptr<kp::Image> uploadHalf(const void* data, Size size, unsigned channels) const;
@@ -104,7 +121,7 @@ struct PostState {
         kp::Memory::DataTypes type = kp::Memory::DataTypes::eUnsignedShort) const;
     template <class T> void uploadImage(const std::vector<T>& values, const std::shared_ptr<kp::Image>& image) const {
         auto host = gpu.tensorT(values, kp::Memory::MemoryTypes::eHost);
-        sequence.record<kp::OpCopy>(Resources{host, image});
+        sequence->record<kp::OpCopy>(Resources{host, image});
     }
     template <class T> std::shared_ptr<kp::TensorT<T>> readbackImage(const std::shared_ptr<kp::Image>& image,
                                                                    size_t elements, bool resumeStage);

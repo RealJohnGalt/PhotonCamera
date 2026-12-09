@@ -73,7 +73,7 @@ std::vector<uint32_t> run(gpu::ComputeContext& context, Size image, const std::v
     const auto window = validateInput(image, cfa.size(), settings);
     validateLinear(gpu.getDeviceProperties().limits, image, window, raw);
     auto sequence = gpu.sequence();
-    PostState state{gpu, *sequence, image, settings, {}, {}, {}};
+    PostState state{gpu, sequence, image, settings, {}, {}, {}};
     const auto output = state.rgba(image);
     state.rgb = state.destination = output;
     if constexpr (std::is_same_v<Sample, uint16_t>) {
@@ -154,7 +154,7 @@ SdrReadback renderPostReadback(gpu::ComputeContext& context, Size image, const u
     if (p.timings) p.timings->start();
     auto seq = gpu.sequence();
     GpuTimings stamps(gpu, *seq, p.gpuTimings);
-    PostState s{gpu, *seq, image, linearSettings, {}, {}, {}};
+    PostState s{gpu, seq, image, linearSettings, {}, {}, {}};
     s.gpuTimings = &stamps;
     s.freshKernelMap = std::move(freshKernelMap);
     stamps.begin("input");
@@ -191,6 +191,9 @@ SdrReadback renderPostReadback(gpu::ComputeContext& context, Size image, const u
         stamps.begin(name);
         node.run(s);
         if (p.timings) p.timings->mark(name);
+        // Hand this segment to the GPU now so recording the next segment
+        // overlaps GPU execution instead of draining at the next download.
+        s.submitChunk();
     });
     std::shared_ptr<kp::TensorT<uint32_t>> host;
     if (p.tenBitOutput) {
@@ -233,7 +236,7 @@ SdrImage finishDisplay(gpu::ComputeContext& ctx, const RgbaImage& input, const D
     settings.noiseS = noiseS;
     settings.noiseO = noiseO;
     auto seq = gpu.sequence();
-    PostState s{gpu, *seq, input.size, settings, {}, {}, {}};
+    PostState s{gpu, seq, input.size, settings, {}, {}, {}};
     s.rgb = s.uploadRgba(input);
     s.sharpenScale = graph.upscaleSharpenScale;
     s.destination = s.rgba(input.size);
