@@ -1,6 +1,7 @@
 #include "BurstPipeline.hpp"
 #include "Alignment.hpp"
 #include <algorithm>
+#include "normalizeRaw.hpp"
 #include <utility>
 
 namespace photon::esd4d {
@@ -42,6 +43,9 @@ BurstAlignment::BurstAlignment(BurstState& state, std::vector<std::size_t> order
     worker_ = std::async(std::launch::async, [this, preview = std::move(preview),
                                              repair = std::move(state.repairFrame)]() mutable {
         try {
+            // The alignment worker already runs off the main thread; row-parallel
+            // decode inside it would oversubscribe the cores.
+            normalizeRowThreads() = 1;
             run(std::move(preview), std::move(repair));
         } catch (...) {
             stop(std::current_exception());
