@@ -248,10 +248,12 @@ static void render(
         const auto cache =
             stringValue(env, static_cast<jstring>(shot.reference("cache", "Ljava/lang/String;")));
         using photon::gpu::ComputeContext;
-        auto ctx = std::make_unique<ComputeContext>(cache, ComputeContext::QueuePriority::background);
         photon::CaptureTimings wall, gpu;
         p.timings = &wall;
         p.gpuTimings = &gpu;
+        wall.mark("metadataAndAssets");
+        auto ctx = ComputeContext::shared(cache, ComputeContext::QueuePriority::background);
+        wall.mark("createContext");
         SdrImage gain{};
         auto readback = renderPostReadback(*ctx, size, input, bytes / 2, p, shot.flag("hdr") ? &gain : nullptr, gainScale);
         env->SetLongField(self, shot.field("postProcessingNs", "J"), wall.total().count());
