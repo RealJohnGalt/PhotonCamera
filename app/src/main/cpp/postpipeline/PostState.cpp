@@ -47,8 +47,9 @@ std::shared_ptr<kp::Image> PostState::postImage(Size size, unsigned channels, Da
 }
 
 Sdr PostState::sdr(Size size) const {
-    // Keep packed RGBA8 exact in an R32_UINT image until CPU readback.
-    return {postImage(size, 1, DataType::eUnsignedInt), size};
+    // Keep packed RGBA8 exact in an R32_UINT image until CPU readback; pooled
+    // across shots (the pool key is the exact size, retention is capped).
+    return {std::static_pointer_cast<kp::Image>(gpu::pooledWordsImage(gpu, size.x, size.y)), size};
 }
 
 Sdr10 PostState::sdr10(Size size) const {
