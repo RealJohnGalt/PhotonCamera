@@ -88,6 +88,11 @@ class MergeQueue {
     std::array<MergeImage, 2> guarded;
     MergeImage guardSupport, guardSquares;
     std::array<Slot, 2> slots;
+    // Async constructor uploads (reference staging + rapid cache), awaited
+    // lazily at the first beginFrame so transfers overlap matching.
+    std::shared_ptr<kp::Sequence> initialUpload_;
+    std::unique_ptr<GpuTimings> ctorStamps_;
+    void awaitInitialUpload();
     std::uint32_t frames = 0;
     // The reference already contributes one long exposure.
     std::uint32_t longCount = 2, shortCount = 1;
