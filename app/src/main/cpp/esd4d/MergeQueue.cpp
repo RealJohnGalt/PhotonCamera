@@ -194,6 +194,10 @@ MergeQueue::~MergeQueue() {
 }
 
 std::uint32_t* MergeQueue::inputData(CaptureTimings* timings) {
+    // Slot 0's upload buffer doubles as the async base staging source, so
+    // the initial transfers must be complete before packBayer overwrites it
+    // (beginFrame's await alone is too late: packing happens first).
+    awaitInitialUpload();
     auto& slot = slots[frames % slots.size()];
     slot.wait();
     if (timings) timings->mark("reuseSlotWait");
