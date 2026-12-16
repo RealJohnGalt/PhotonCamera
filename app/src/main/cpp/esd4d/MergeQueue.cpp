@@ -110,12 +110,15 @@ MergeQueue::MergeQueue(gpu::ComputeContext& context, Geometry g, const PackedQua
     }
     if (fused && wall) wall->mark("allocateMergeImages");
     auto sequence = gpu.sequence();
-    GpuTimings stamps(gpu, *sequence, fused ? device : nullptr);
+    auto stampsPtr = std::make_unique<GpuTimings>(gpu, *sequence, fused ? device : nullptr);
+    GpuTimings& stamps = *stampsPtr;
     stamps.begin("referenceUpload");
     sequence->record<kp::OpMemoryBarrier>(writable, Access{}, shaderAccess, Stage::eTopOfPipe, Stage::eComputeShader);
     // eval() below completes the transfer before the first alternate is packed.
     // Reuse the same mapped allocation instead of freeing and re-allocating it.
-    slots[0].upload = gpu.tensorT(base, host);
+    slots[0].upload = std::static_pointer_cast<kp::TensorT<std::uint32_t>>(
+        gpu::pooledHostWords(gpu, base.size()));
+    std::memcpy(slots[0].upload->data(), base.data(), base.size() * sizeof(std::uint32_t));
     sequence->record(std::make_shared<StagedImageCopy>(accumulator[0], slots[0].upload, StagedImageCopy::upload));
     TensorPass tensorPass, cachePass;
     if (fused) {
@@ -144,10 +147,26 @@ MergeQueue::MergeQueue(gpu::ComputeContext& context, Geometry g, const PackedQua
         stamps.endBatch();
         if (wall) wall->mark("recordRapidCache");
     } else {
-        sequence->record(std::make_shared<StagedImageCopy>(kernelMap, gpu.tensorT(kernels, host), StagedImageCopy::upload));
+        auto kernelStaging = std::static_pointer_cast<kp::TensorT<std::uint32_t>>(
+            gpu::pooledHostWords(gpu, kernels.size()));
+        std::memcpy(kernelStaging->data(), kernels.data(), kernels.size() * sizeof(std::uint32_t));
+        sequence->record(std::make_shared<StagedImageCopy>(kernelMap, kernelStaging, StagedImageCopy::upload));
     }
-    sequence->eval();
-    stamps.collect();
+    // Submit asynchronously: beginFrame awaits this sequence before first use,
+    // so the transfers/rapid cache overlap first-frame matching.
+    sequence->evalAsync();
+    initialUpload_ = sequence;
+    ctorStamps_ = std::move(stampsPtr);
+}
+
+void MergeQueue::awaitInitialUpload() {
+    if (!initialUpload_) return;
+    initialUpload_->evalAwait();
+    initialUpload_.reset();
+    if (ctorStamps_) {
+        ctorStamps_->collect();
+        ctorStamps_.reset();
+    }
 }
 
 void MergeQueue::Slot::wait() {
@@ -163,6 +182,10 @@ void MergeQueue::wait() {
 }
 
 MergeQueue::~MergeQueue() {
+    // A queue destroyed before its first beginFrame (single-frame bursts,
+    // early exceptions) must not destroy the initial upload sequence while
+    // its transfers are still in flight.
+    try { awaitInitialUpload(); } catch (...) {}
     for (auto& slot : slots) {
         try { slot.wait(); } catch (...) { /* Device lost during teardown. */ }
     }
@@ -240,6 +263,7 @@ MergeQueue::Recording MergeQueue::beginFrame(const Warp* warp, float noiseS, flo
     if (!std::isfinite(noiseS) || noiseS < 0 || !std::isfinite(noiseO) || noiseO < 0 ||
         !std::isfinite(exposure) || exposure <= 0)
         throw std::invalid_argument("Invalid frame or noise/exposure parameters");
+    awaitInitialUpload();
     const unsigned current = frames % slots.size();
     auto& slot = slots[current];
     auto sequence = gpu.sequence();
