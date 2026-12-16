@@ -11,7 +11,14 @@
 extern "C" JNIEXPORT jboolean JNICALL Java_com_particlesdevs_photoncamera_app_PhotonCamera_prepareBurstKernelNet(
     JNIEnv* env, jclass, jint width, jint height, jint cfa) {
     try {
-        return photon::esd4d::warmKernelMap(photon::esd4d::geometryFor({width, height, cfa, {}, 1.f}));
+        const auto geometry = photon::esd4d::geometryFor({width, height, cfa, {}, 1.f});
+        const bool warmed = photon::esd4d::warmKernelMap(geometry);
+        // Pre-warm the merge plane pool for this geometry (see MergeQueue.cpp).
+        try {
+            photon::esd4d::warmMergePlanes(geometry);
+        } catch (...) {
+        }
+        return warmed;
     } catch (const std::exception& error) {
         env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), error.what());
         return JNI_FALSE;

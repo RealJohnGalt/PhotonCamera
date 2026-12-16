@@ -193,6 +193,15 @@ MergeQueue::~MergeQueue() {
     }
 }
 
+void warmMergePlanes(const Geometry& geometry) {
+    auto ctx = gpu::ComputeContext::shared();
+    const auto w = static_cast<std::size_t>(geometry.rawHalfWidth + geometry.shiftX);
+    const auto h = static_cast<std::size_t>(geometry.rawHalfHeight + geometry.shiftY);
+    PackedQuads base(w * h * 2);
+    PackedQuads kernels(static_cast<std::size_t>(geometry.kernelWidth) * geometry.kernelHeight * 2);
+    MergeQueue queue(*ctx, geometry, base, kernels, CombineMode::robust);
+}
+
 std::uint32_t* MergeQueue::inputData(CaptureTimings* timings) {
     // Slot 0's upload buffer doubles as the async base staging source, so
     // the initial transfers must be complete before packBayer overwrites it
