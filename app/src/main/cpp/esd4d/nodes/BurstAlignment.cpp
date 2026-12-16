@@ -11,7 +11,19 @@ namespace {
 // Neither the detector nor the merge may see provisional repairs. Reuse the
 // private RAW10 decode for the merge by restoring just the touched samples.
 Warp matchPreview(const PreciseAlignment& matcher, const BurstOptions& options, NoiseModel noise,
-                  const AlignmentPreview& preview, const BurstFrame& frame, std::vector<std::uint16_t>& decoded) {
+                  const AlignmentPreview& preview, BurstFrame& frame, std::vector<std::uint16_t>& decoded) {
+    if (decoded.empty() && !frame.pixels.empty()) {
+        // Already-normalized frame: apply provisional repairs in place, estimate, then
+        // restore the touched samples (same pattern as the decoded branch below) instead
+        // of copying the whole plane.
+        std::vector<std::uint16_t> original;
+        original.reserve(preview.sites.size());
+        for (auto site : preview.sites) original.push_back(frame.pixels[site]);
+        preview.applyHistory(frame);
+        auto warp = matcher.estimate(frame, options, noise);
+        for (size_t j = 0; j < original.size(); ++j) frame.pixels[preview.sites[j]] = original[j];
+        return warp;
+    }
     if (decoded.empty()) {
         auto copy = frame;
         preview.applyHistory(copy);
