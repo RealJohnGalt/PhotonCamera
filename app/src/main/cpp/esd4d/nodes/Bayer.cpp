@@ -300,12 +300,12 @@ std::vector<std::uint16_t> unpackBayer(const Geometry& g, const std::uint32_t* p
     return out;
 }
 
-std::vector<std::uint16_t> prewarpBayer(const Sensor& sensor, const std::vector<std::uint16_t>& in,
-                                        const std::array<float, 9>& m) {
+void prewarpBayer(const Sensor& sensor, const std::vector<std::uint16_t>& in,
+                  const std::array<float, 9>& m, std::vector<std::uint16_t>& out) {
     auto g = geometryFor(sensor);
     if (std::uint64_t(sensor.width) * sensor.height != in.size())
         throw std::invalid_argument("Invalid Bayer prewarp input");
-    std::vector<std::uint16_t> out(in.size());
+    out.resize(in.size());
     for (int y = 0; y < sensor.height; ++y)
         for (int x = 0; x < sensor.width; ++x) {
             float z = m[2] * x + m[5] * y + m[8];
@@ -325,6 +325,12 @@ std::vector<std::uint16_t> prewarpBayer(const Sensor& sensor, const std::vector<
             float top = row(iy), bottom = row(std::min(iy + 1, g.rawHalfHeight - 1));
             out[std::size_t(y) * sensor.width + x] = f32ToF16(top + (v - iy) * (bottom - top));
         }
+}
+
+std::vector<std::uint16_t> prewarpBayer(const Sensor& sensor, const std::vector<std::uint16_t>& in,
+                                        const std::array<float, 9>& m) {
+    std::vector<std::uint16_t> out;
+    prewarpBayer(sensor, in, m, out);
     return out;
 }
 
