@@ -1,5 +1,7 @@
 package com.particlesdevs.photoncamera.processing.encoder;
 
+import android.media.MediaCodecInfo;
+import android.media.MediaCodecList;
 import android.os.Build;
 
 import com.particlesdevs.photoncamera.api.ParseExif;
@@ -34,6 +36,26 @@ public final class UltraHdrHeicEncoder {
         return tenBitBaseKeepsGainMap(width, height, Build.VERSION.SDK_INT);
     }
 
+    private static volatile Boolean sHasQtiHeicEncoder;
+
+    private static boolean hasQtiHeicEncoder() {
+        Boolean cached = sHasQtiHeicEncoder;
+        if (cached != null) return cached;
+        boolean found = false;
+        try {
+            MediaCodecList list = new MediaCodecList(MediaCodecList.ALL_CODECS);
+            for (MediaCodecInfo info : list.getCodecInfos()) {
+                if (info.isEncoder() && "c2.qti.heic.encoder".equals(info.getName())) {
+                    found = true;
+                    break;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        sHasQtiHeicEncoder = found;
+        return found;
+    }
+
     public static void encodeToFile(Path dest, ByteBuffer sdr, int width, int height,
             ByteBuffer gain, int gainWidth, int gainHeight, float max, ParseExif.ExifData exif) throws Exception {
         encodeToFile(dest, sdr, width, height, gain, gainWidth, gainHeight, max, exif, false, false);
@@ -60,20 +82,26 @@ public final class UltraHdrHeicEncoder {
             gainTmp = File.createTempFile("uhdr_heic_gain_", ".heic");
             final Path gainPath = gainTmp.toPath();
             // The gain encode is independent of the base encode (separate
-            // codec instance and temp file), so run it concurrently: the
-            // total encode time is the slower of the two instead of the sum.
+            // codec instance and temp file), so on QTI hardware run it
+            // concurrently: total encode time is the slower of the two
+            // instead of the sum. Other vendors' still encoders are only
+            // proven to support one active instance, so serialize there.
             // Gain: full size, same depth as the base, so the declared tmap
             // pixi matches the stream.
+            final boolean concurrent = hasQtiHeicEncoder();
             final Throwable[] gainError = new Throwable[1];
-            Thread gainThread = new Thread(() -> {
-                try {
-                    StillHeicEncoder.encodeToFile(gainPath, gain,
-                            gainWidth, gainHeight, null, false);
-                } catch (Throwable t) {
-                    gainError[0] = t;
-                }
-            }, "UhdrGainEncode");
-            gainThread.start();
+            Thread gainThread = null;
+            if (concurrent) {
+                gainThread = new Thread(() -> {
+                    try {
+                        StillHeicEncoder.encodeToFile(gainPath, gain,
+                                gainWidth, gainHeight, null, false);
+                    } catch (Throwable t) {
+                        gainError[0] = t;
+                    }
+                }, "UhdrGainEncode");
+                gainThread.start();
+            }
             Throwable baseError = null;
             try {
                 // Base: Exif and XMP are injected by the merge.
@@ -82,19 +110,24 @@ public final class UltraHdrHeicEncoder {
             } catch (Throwable t) {
                 baseError = t;
             }
-            try {
-                gainThread.join();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw e;
+            if (concurrent) {
+                try {
+                    gainThread.join();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                }
+                if (gainError[0] != null && baseError == null) {
+                    if (gainError[0] instanceof Exception) throw (Exception) gainError[0];
+                    throw new Exception("gain HEIC encode failed", gainError[0]);
+                }
+            } else if (baseError == null) {
+                StillHeicEncoder.encodeToFile(gainPath, gain,
+                        gainWidth, gainHeight, null, false);
             }
             if (baseError != null) {
                 if (baseError instanceof Exception) throw (Exception) baseError;
                 throw new Exception("base HEIC encode failed", baseError);
-            }
-            if (gainError[0] != null) {
-                if (gainError[0] instanceof Exception) throw (Exception) gainError[0];
-                throw new Exception("gain HEIC encode failed", gainError[0]);
             }
 
             byte[] baseBytes = Files.readAllBytes(baseTmp.toPath());

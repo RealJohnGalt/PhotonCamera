@@ -48,7 +48,8 @@ inline int& normalizeRowThreads() {
 // write disjoint rows with identical per-row math (bit-identical results).
 template <class Fn>
 inline void parallelNormalizeBands(int rows, Fn&& fn) {
-    const int threads = std::max(1, std::min(4, normalizeRowThreads()));
+    const int threads = std::max(1, std::min({4, normalizeRowThreads(),
+                                              int(std::thread::hardware_concurrency() ?: 4)}));
     if (rows < 64) {
         fn(0, rows);
         return;
