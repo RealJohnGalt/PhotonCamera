@@ -13,6 +13,9 @@
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #define STB_IMAGE_WRITE_STATIC
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -186,7 +189,26 @@ void NativeFrame::normalizeGain() {
     if (gainMax > 0) return;
     if (gain.pixels.empty()) throw std::runtime_error("Missing Ultra HDR gain map");
     unsigned peak = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    {
+        // Red channel is the low byte of each packed pixel: mask the other
+        // lanes to zero and take a horizontal vector max. Integer max is
+        // exact, so this matches the scalar scan bit-for-bit.
+        static const uint8_t redMask[16] = {0xFF, 0, 0, 0, 0xFF, 0, 0, 0,
+                                            0xFF, 0, 0, 0, 0xFF, 0, 0, 0};
+        const uint8x16_t mask = vld1q_u8(redMask);
+        uint8x16_t mx = vdupq_n_u8(0);
+        const auto* data = reinterpret_cast<const uint8_t*>(gain.pixels.data());
+        const size_t bytes = gain.pixels.size() * 4;
+        size_t b = 0;
+        for (; b + 16 <= bytes; b += 16)
+            mx = vmaxq_u8(mx, vandq_u8(vld1q_u8(data + b), mask));
+        peak = vmaxvq_u8(mx);
+        for (; b < bytes; b += 4) peak = std::max(peak, unsigned(data[b]));
+    }
+#else
     for (auto pixel : gain.pixels) peak = std::max(peak, pixel & 255u);
+#endif
     // Scale the red channel into the declared log2 boost range.
     const float boost = std::max(1e-3f, (float(peak) / 255.f) * gainScale);
     gainMax = boost + std::max(1e-3f, boost * .02f);
