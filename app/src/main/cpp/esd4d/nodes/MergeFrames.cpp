@@ -325,7 +325,10 @@ void MergeFrames::run(BurstState& state) {
         queue->finishPhased(float(noise.s), float(noise.o), options.timings, options.mergeGpuTimings);
         state.mark("phasedSelect");
     }
-    state.result.normalizedBayer = queue->normalizedBayer(options.timings, std::move(output));
+    if (options.normalizedBayerDst)
+        queue->normalizedBayerInto(options.timings, options.normalizedBayerDst);
+    else
+        state.result.normalizedBayer = queue->normalizedBayer(options.timings, std::move(output));
     state.mark("unpackOutput");
     if (track) {
         auto info = std::make_shared<DenoiseSupport>();

@@ -354,18 +354,16 @@ std::vector<std::uint16_t> unpackBayer(const Geometry& g, const PackedQuads& pac
     return unpackBayer(g, packed.data(), packed.size());
 }
 
-std::vector<std::uint16_t> unpackBayer(const Geometry& g, const std::uint32_t* packed, std::size_t words,
-                                       std::vector<std::uint16_t> out) {
+void unpackBayerInto(const Geometry& g, const std::uint32_t* packed, std::size_t words, std::uint16_t* out) {
     validatePacked(g, words);
-    if (!packed) throw std::invalid_argument("Missing packed Bayer data");
+    if (!packed || !out) throw std::invalid_argument("Missing packed Bayer data");
     const int width = 2 * g.rawHalfWidth, height = 2 * g.rawHalfHeight;
     const int pitch = g.rawHalfWidth + g.shiftX;
-    out.resize(std::size_t(width) * height);
     for (int y = 0; y < height; ++y) {
         const int sy = y + g.shiftY;
         const int rowInQuad = sy % 2;
         const auto* quad = packed + std::size_t(sy / 2) * pitch * 2;
-        auto* dst = out.data() + std::size_t(y) * width;
+        auto* dst = out + std::size_t(y) * width;
 #if defined(__aarch64__) && defined(__AARCH64EL__)
         // Decode both rows from the same loads. The first/last unpaired rows
         // of a vertically shifted CFA fall through to the edge path below.
@@ -408,6 +406,7 @@ std::vector<std::uint16_t> unpackBayer(const Geometry& g, const std::uint32_t* p
             continue;
         }
 #endif
+
         // A shifted CFA row starts and ends halfway through a packed pair.
         if (g.shiftX) {
             *dst++ = clampHalf(std::uint16_t(quad[rowInQuad] >> 16));
@@ -421,6 +420,12 @@ std::vector<std::uint16_t> unpackBayer(const Geometry& g, const std::uint32_t* p
         }
         if (g.shiftX) *dst = clampHalf(std::uint16_t(quad[rowInQuad]));
     }
+}
+
+std::vector<std::uint16_t> unpackBayer(const Geometry& g, const std::uint32_t* packed, std::size_t words,
+                                       std::vector<std::uint16_t> out) {
+    out.resize(std::size_t(2 * g.rawHalfWidth) * (2 * g.rawHalfHeight));
+    unpackBayerInto(g, packed, words, out.data());
     return out;
 }
 
