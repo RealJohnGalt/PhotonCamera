@@ -150,13 +150,18 @@ size_t app1Size(const uint8_t* data, size_t available, std::string_view identifi
 const uint32_t* NativeFrame::base8() const {
     if (!base.tenBit) return base.pixels.get();
     if (base8Cache.size() != size_t(base.size.x) * base.size.y) {
+        // 10-bit -> 8-bit via a table built with the exact (v*255+511)/1023
+        // rounding; avoids three divisions per pixel on the fallback path.
+        static const std::array<uint8_t, 1024> scale10to8 = [] {
+            std::array<uint8_t, 1024> lut{};
+            for (size_t i = 0; i < lut.size(); ++i) lut[i] = uint8_t((i * 255u + 511u) / 1023u);
+            return lut;
+        }();
         base8Cache.resize(size_t(base.size.x) * base.size.y);
         for (size_t i = 0; i < base8Cache.size(); ++i) {
             const uint32_t v = base.pixels.get()[i];
-            const uint32_t r = (v & 1023u) * 255u + 511u;
-            const uint32_t g = ((v >> 10) & 1023u) * 255u + 511u;
-            const uint32_t b = ((v >> 20) & 1023u) * 255u + 511u;
-            base8Cache[i] = (r / 1023u) | ((g / 1023u) << 8) | ((b / 1023u) << 16) | 0xff000000u;
+            base8Cache[i] = uint32_t(scale10to8[v & 1023u]) | (uint32_t(scale10to8[(v >> 10) & 1023u]) << 8) |
+                            (uint32_t(scale10to8[(v >> 20) & 1023u]) << 16) | 0xff000000u;
         }
     }
     return base8Cache.data();
