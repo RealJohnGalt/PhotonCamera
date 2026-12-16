@@ -199,7 +199,11 @@ void warmMergePlanes(const Geometry& geometry) {
     const auto h = static_cast<std::size_t>(geometry.rawHalfHeight + geometry.shiftY);
     PackedQuads base(w * h * 2);
     PackedQuads kernels(static_cast<std::size_t>(geometry.kernelWidth) * geometry.kernelHeight * 2);
-    MergeQueue queue(*ctx, geometry, base, kernels, CombineMode::robust);
+    // Warm both allocation shapes: phased is a superset of rapid (guarded
+    // planes + rapid cache), robust covers the kernel-map/coverage planes.
+    for (auto mode : {CombineMode::phased, CombineMode::robust}) {
+        MergeQueue queue(*ctx, geometry, base, kernels, mode);
+    }
 }
 
 std::uint32_t* MergeQueue::inputData(CaptureTimings* timings) {
