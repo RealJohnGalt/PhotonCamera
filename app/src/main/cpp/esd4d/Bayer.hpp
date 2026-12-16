@@ -28,6 +28,8 @@ std::vector<std::uint16_t> unpackBayer(const Geometry&, const std::uint32_t* pac
 std::vector<std::uint16_t> unpackBayer(const Geometry&, const PackedQuads&);
 std::vector<std::uint16_t> prewarpBayer(const Sensor&, const std::vector<std::uint16_t>& normalized,
                                         const std::array<float, 9>& homography);
+void prewarpBayer(const Sensor&, const std::vector<std::uint16_t>& normalized,
+                  const std::array<float, 9>& homography, std::vector<std::uint16_t>& out);
 inline int kernelLumaWidth(const Geometry& g) { return (g.rawHalfWidth + g.shiftX + 3) / 4 * 4; }
 std::vector<float> kernelLuma(const Geometry&, const PackedQuads&);
 } // namespace photon::esd4d
