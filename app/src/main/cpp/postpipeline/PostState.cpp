@@ -53,8 +53,9 @@ Sdr PostState::sdr(Size size) const {
 }
 
 Sdr10 PostState::sdr10(Size size) const {
-    // Keep packed RGBA1010102 exact in an R32_UINT image until CPU readback.
-    return {postImage(size, 1, DataType::eUnsignedInt), size};
+    // Keep packed RGBA1010102 exact in an R32_UINT image until CPU readback;
+    // same pool/key as sdr() (identical backing format).
+    return {std::static_pointer_cast<kp::Image>(gpu::pooledWordsImage(gpu, size.x, size.y)), size};
 }
 
 Sdr PostState::uploadSdr(const SdrImage& data) const {
@@ -98,7 +99,7 @@ const DenoiseSupport* PostState::validDenoiseSupport() const {
 }
 
 std::shared_ptr<kp::Image> PostState::uploadHalf(const void* data, Size size, unsigned channels) const {
-    auto image = postImage(size, channels);
+    auto image = std::static_pointer_cast<kp::Image>(gpu::pooledHalfImage(gpu, size.x, size.y, channels));
     const size_t elements = size_t(size.x) * size.y * channels;
     auto staging = std::static_pointer_cast<kp::TensorT<uint16_t>>(
         gpu::pooledHostHalfs(gpu, elements));
