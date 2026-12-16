@@ -5,12 +5,24 @@
 #pragma once
 
 #include "Burst.hpp"
-#include <atomic>
 #include <future>
+#ifdef ESD4D_HAS_PRECISE_ALIGNMENT
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <memory>
+#include <mutex>
+#include <thread>
+#endif
 
 namespace photon::esd4d {
 
 struct BurstState;
+#ifdef ESD4D_HAS_PRECISE_ALIGNMENT
+class PreciseAlignment;
+#endif
 using FrameRepair = std::function<void(BurstFrame&, std::size_t)>;
 
 // Use the same history for the reference pyramid and first match. A fixed
@@ -52,7 +64,25 @@ class BurstAlignment {
 #ifdef ESD4D_HAS_PRECISE_ALIGNMENT
     std::atomic<bool> stop_{false};
     std::vector<std::future<Warp>> fields_;
-    std::future<void> worker_;
+    std::unique_ptr<PreciseAlignment> matcher_;
+    std::thread builder_;
+    std::mutex readyMutex_;
+    std::condition_variable readyCv_;
+    bool matcherReady_ = false;
+    std::exception_ptr buildError_;
+    std::vector<std::thread> workers_;
+    std::atomic<std::size_t> nextClaim_{0};
+    std::mutex repairMutex_;
+    std::condition_variable repairCv_;
+    FrameRepair repairFrame_;
+    bool repairReady_ = false;
+    std::exception_ptr repairError_;
+    bool previewOverlap_ = false;
+    std::atomic<std::int64_t> decodeNanos_{0};
+    std::atomic<std::int64_t> matchNanos_{0};
+    std::atomic<std::int64_t> repairWaitNanos_{0};
+    std::int64_t pyramidNanos_ = 0;
+    CaptureTimings* alignmentTimings_ = nullptr;
 #endif
 };
 
