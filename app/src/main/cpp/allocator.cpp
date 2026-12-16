@@ -9,6 +9,7 @@
 #include "packedRaw.hpp"
 #include "android/KernelSupportOwner.hpp"
 #include <mutex>
+#include <algorithm>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -37,7 +38,7 @@ std::shared_ptr<const DenoiseSupport> kernelSupportFor(const void* buffer) {
 // and pure integer math, so results are bit-identical to the serial loops.
 template <class Fn>
 void parallelRows(int rows, int step, Fn&& fn) {
-    constexpr int threads = 4;
+    const int threads = std::max(1, std::min(4, int(std::thread::hardware_concurrency() ?: 4)));
     const int units = (rows + step - 1) / step;
     if (units <= threads * 8) {
         for (int r = 0; r < rows; r += step) fn(r);
