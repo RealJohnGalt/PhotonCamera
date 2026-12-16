@@ -240,17 +240,32 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_particlesdevs_photoncamera_process
         }
         timing.mark("noiseHistory");
         {
+            // Pre-allocate the Java Bayer buffer so the merge can unpack
+            // directly into it, skipping the result-vector memcpy below.
+            const size_t directBytes =
+                size_t(2 * geometry.rawHalfWidth) * (2 * geometry.rawHalfHeight) * sizeof(uint16_t);
+            jobject directBuffer = env->CallObjectMethod(self, bayer, static_cast<jint>(directBytes));
+            checkJava(env);
+            uint16_t* directDst = nullptr;
+            if (directBuffer) {
+                directDst = static_cast<uint16_t*>(buffer(env, directBuffer, directBytes));
+                opt.normalizedBayerDst = directDst;
+            }
             auto result = processBurst(opt, std::move(shot.frames), std::move(ctx));
 #ifdef PHOTON_BURST_REPLAY
             if (replay && opt.tunables.enableHotPixelCorrection)
                 reportDefects(env, replay, result.hotPixelSites, hotPixelStats);
 #endif
             timing.mark("burstTeardown");
-            const size_t bytes = result.normalizedBayer.size() * 2;
-            auto output = env->CallObjectMethod(self, bayer, static_cast<jint>(bytes));
-            checkJava(env);
-            auto* bayerAddress = buffer(env, output, bytes);
-            std::memcpy(bayerAddress, result.normalizedBayer.data(), bytes);
+            jobject output = directBuffer;
+            void* bayerAddress = directDst;
+            if (!directDst) {
+                const size_t bytes = result.normalizedBayer.size() * 2;
+                output = env->CallObjectMethod(self, bayer, static_cast<jint>(bytes));
+                checkJava(env);
+                bayerAddress = buffer(env, output, bytes);
+                std::memcpy(bayerAddress, result.normalizedBayer.data(), bytes);
+            }
             if (result.denoiseSupport) photon::attachKernelSupport(bayerAddress, std::move(result.denoiseSupport));
             timing.mark("copyBayerOutput");
             if (!result.kernelMap.empty()) {

@@ -68,6 +68,7 @@ class MergeQueue {
     PackedStaging readAccumulator(CaptureTimings* timings = nullptr);
     std::array<PackedStaging, 3> inspect(const Recording&);
     std::vector<std::uint16_t> normalizedBayer(CaptureTimings*);
+    void normalizedBayerInto(CaptureTimings*, std::uint16_t* dst);
 
   private:
     struct Slot {

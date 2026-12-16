@@ -92,6 +92,10 @@ struct BurstOptions {
     std::filesystem::path hotPixelDirectory;
     float alignmentNoiseScale = 1;
     std::filesystem::path pipelineCacheDirectory;
+    // Optional direct destination for the unpacked normalized Bayer plane
+    // (capacity 2*rawHalfWidth x 2*rawHalfHeight samples); when set,
+    // result.normalizedBayer stays empty and the caller owns the buffer.
+    std::uint16_t* normalizedBayerDst = nullptr;
     CaptureTimings* timings = nullptr;
     CaptureTimings* mergeGpuTimings = nullptr;
     CaptureTimings* alignmentWorkerTimings = nullptr;

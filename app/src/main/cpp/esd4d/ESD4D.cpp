@@ -37,6 +37,7 @@ struct Esd4dPipelineSettings {
 #include "BurstPipeline.hpp"
 #include "framework/kompute/ComputeContext.hpp"
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace photon::esd4d {
@@ -73,6 +74,16 @@ BurstResult processBurst(const BurstOptions& options, std::vector<BurstFrame> fr
         node.run(state);
         state.mark(name);
     });
+    // Freeing the frame/reference planes costs tens of ms after the last
+    // node; the result is already extracted, so destroy them off the
+    // caller's critical path (the alignment worker is joined first, while
+    // it can no longer touch the frames being moved).
+    state.alignment.reset();
+    try {
+        std::thread([frames = std::move(frames), reference = std::move(state.reference)]() mutable {}).detach();
+    } catch (...) {
+        // Destruction falls back to this thread via the captured locals.
+    }
     return std::move(state.result);
 }
 

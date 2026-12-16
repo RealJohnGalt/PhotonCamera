@@ -411,4 +411,10 @@ std::vector<std::uint16_t> MergeQueue::normalizedBayer(CaptureTimings* timings) 
     if (timings) timings->mark("readback");
     return unpackBayer(geometry, latest->data(), latest->size());
 }
+
+void MergeQueue::normalizedBayerInto(CaptureTimings* timings, std::uint16_t* dst) {
+    const auto latest = readAccumulator(timings);
+    if (timings) timings->mark("readback");
+    unpackBayerInto(geometry, latest->data(), latest->size(), dst);
+}
 } // namespace photon::esd4d
