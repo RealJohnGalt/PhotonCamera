@@ -125,9 +125,16 @@ PreciseAlignment::PreciseAlignment(const BurstOptions& options, const std::vecto
                        options.tunables.refineNet, noise.s > 0 || noise.o > 0) {}
 
 Warp PreciseAlignment::estimate(const BurstFrame& frame, const BurstOptions& options, NoiseModel noise) const {
-    const auto prewarped = frame.homography ? prewarpBayer(options.sensor, frame.pixels, *frame.homography)
-                                            : std::vector<std::uint16_t>{};
-    return estimate(frame.homography ? prewarped : frame.pixels, frame.exposure(),
+    // Reused across calls on this thread: prewarp allocates a full plane per
+    // gyro frame otherwise. estimate() is not reentrant on a thread, and the
+    // scratch is only read synchronously below.
+    thread_local std::vector<std::uint16_t> prewarpScratch;
+    const std::vector<std::uint16_t>* pixels = &frame.pixels;
+    if (frame.homography) {
+        prewarpBayer(options.sensor, frame.pixels, *frame.homography, prewarpScratch);
+        pixels = &prewarpScratch;
+    }
+    return estimate(*pixels, frame.exposure(),
                     float(noise.s), float(noise.o), options.tunables.halideCoarseGlobal);
 }
 
@@ -138,18 +145,35 @@ Warp PreciseAlignment::estimate(const std::vector<std::uint16_t>& frame, float e
     auto& s = *state_;
     auto input = rawView(s.w, s.h, frame);
     int nx = tileCount(s.w / 4), ny = tileCount(s.h / 4);
-    Buffer<float> motion(2, nx, ny);
+    // Per-thread scratch reused across estimates (dims are fixed per State):
+    // the guide alone is a w/2 x h/2 plane allocated per frame otherwise.
+    // Kernels fully overwrite these buffers, and estimate() consumes them
+    // synchronously on the calling thread, so reuse is bit-identical.
+    thread_local Buffer<float> motionScratch;
+    thread_local Buffer<std::uint16_t> guide16Scratch;
+    thread_local Buffer<std::uint8_t> guide8Scratch;
+    thread_local Buffer<float> denseScratch;
+    auto ensure2d = [](auto& buffer, int a, int b) {
+        if (buffer.dim(0).extent() != a || buffer.dim(1).extent() != b)
+            buffer = std::decay_t<decltype(buffer)>(a, b);
+    };
+    if (motionScratch.dim(0).extent() != 2 || motionScratch.dim(1).extent() != nx ||
+        motionScratch.dim(2).extent() != ny)
+        motionScratch = Buffer<float>(2, nx, ny);
+    Buffer<float>& motion = motionScratch;
     int status;
     Buffer<> guide;
     if (s.refine && s.precise) {
         auto& l = s.q3;
-        guide = Buffer<std::uint16_t>(s.w / 2, s.h / 2);
+        ensure2d(guide16Scratch, s.w / 2, s.h / 2);
+        guide = guide16Scratch;
         status = alignburst_f16_precise_l0(l[0], l[1], l[2], l[3], l[4], input, 1 / exposure,
                                           noiseS * (1 + exposure), noiseO * (1 + exposure * exposure),
                                           0, motion, guide);
     } else if (s.refine) {
         auto& l = s.u8;
-        guide = Buffer<std::uint8_t>(s.w / 2, s.h / 2);
+        ensure2d(guide8Scratch, s.w / 2, s.h / 2);
+        guide = guide8Scratch;
         auto kernel = s.accurate ? alignburst_f16_l0 : alignburst_f16_reference_l0;
         status = kernel(l[0], l[1], l[2], l[3], l[4], input, 1 / exposure, motion, guide);
     } else if (s.precise) {
@@ -165,16 +189,20 @@ Warp PreciseAlignment::estimate(const std::vector<std::uint16_t>& frame, float e
     }
     if (status)
         throw std::runtime_error("Halide motion estimation failed");
-    motion = medianField(motion);
+    Buffer<float> motionResult = medianField(motion);
     if (s.refine) {
         nx = tileCount(s.w / 2);
         ny = tileCount(s.h / 2);
-        Buffer<float> dense(2, nx, ny);
-        if (!refine_net_run(s.network.get(), guide.data(), guide.dim(1).stride(), motion.data(),
-                            motion.number_of_elements(), dense.data(), dense.number_of_elements()))
+        if (denseScratch.dim(0).extent() != 2 || denseScratch.dim(1).extent() != nx ||
+            denseScratch.dim(2).extent() != ny)
+            denseScratch = Buffer<float>(2, nx, ny);
+        if (!refine_net_run(s.network.get(), guide.data(), guide.dim(1).stride(), motionResult.data(),
+                            motionResult.number_of_elements(), denseScratch.data(),
+                            denseScratch.number_of_elements()))
             throw std::runtime_error("refineNet estimation failed");
-        motion = std::move(dense);
+        motionResult = denseScratch;
     }
+    Buffer<float>& motionOut = motionResult;
     Warp warp;
     warp.tile = s.refine ? 16 : 32;
     warp.sampling = HalideMergeSampling::lanczos2;
@@ -184,7 +212,7 @@ Warp PreciseAlignment::estimate(const std::vector<std::uint16_t>& frame, float e
     for (int y = 0; y < ny; ++y)
         for (int x = 0; x < nx; ++x)
             for (int c = 0; c < 2; ++c) {
-                float d = motion(c, x, y), whole = std::floor(d);
+                float d = motionOut(c, x, y), whole = std::floor(d);
                 auto at = (std::size_t(y) * nx + x) * 4 + c;
                 warp.field[at] = roundHalf(whole / ((c ? s.h : s.w) / 2));
                 warp.field[at + 2] = roundHalf(d - whole);
