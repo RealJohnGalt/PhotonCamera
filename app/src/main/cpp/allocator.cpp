@@ -543,7 +543,6 @@ Java_com_particlesdevs_photoncamera_util_Allocator_packBits(JNIEnv *env, jclass 
         LOGD("packBits: allocation of %lld failed", (long long) packedSize);
         return nullptr;
     }
-    memset(dst, 0, packedSize);
     const uint16_t *in = reinterpret_cast<const uint16_t *>(src);
     const uint32_t mask = maxSampleForBits(bits);
     int64_t bitPos = 0;
@@ -570,23 +569,30 @@ Java_com_particlesdevs_photoncamera_util_Allocator_packBits(JNIEnv *env, jclass 
         }
         bitPos = (int64_t) n4 * bits;
     }
-    for (; i < pixels; i++) {
-        uint32_t raw = (uint32_t) in[i];
-        if (raw > mask) {
-            // The caller derived `bits` from whiteLevel; a sample above the
-            // mask means the assumption is wrong, so refuse rather than
-            // truncate. The caller keeps the original 16-bit buffer.
-            overflow = true;
+    {
+        // Accumulator streaming: each packed byte is written exactly once
+        // (the previous per-sample OR loop needed a zeroed destination and
+        // read-modify-writes per byte). Same LSB-first byte stream.
+        uint8_t *dp = dst + (bitPos >> 3);
+        uint64_t acc = 0;
+        int accBits = 0;
+        for (; i < pixels; i++) {
+            uint32_t raw = (uint32_t) in[i];
+            if (raw > mask) {
+                // The caller derived `bits` from whiteLevel; a sample above the
+                // mask means the assumption is wrong, so refuse rather than
+                // truncate. The caller keeps the original 16-bit buffer.
+                overflow = true;
+            }
+            acc |= (uint64_t) (raw & mask) << accBits;
+            accBits += bits;
+            while (accBits >= 8) {
+                *dp++ = (uint8_t) acc;
+                acc >>= 8;
+                accBits -= 8;
+            }
         }
-        uint32_t v = raw & mask;
-        int64_t bytePos = bitPos >> 3;
-        int shift = (int) (bitPos & 7);
-        uint32_t word = v << shift;
-        int nbytes = (shift + bits + 7) >> 3;
-        for (int b = 0; b < nbytes; b++) {
-            dst[bytePos + b] |= (uint8_t) (word >> (8 * b));
-        }
-        bitPos += bits;
+        if (accBits > 0) *dp++ = (uint8_t) acc;
     }
     if (overflow) {
         LOGD("packBits: sample above %d-bit range, keeping 16-bit buffer", bits);
