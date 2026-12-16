@@ -165,7 +165,6 @@ PostGraph buildDefaultPipeline(const LinearStages* linear, const CaptureStages* 
         if (capture && capture->hdrGainMap && display->tenBit)
             nodes.add(node::Quantize10);
         if (capture && capture->hdrGainMap) {
-            nodes.add(node::GatherHistogram, HistogramSource::gainMap);
             nodes.add(node::RenderGainMap, capture->gainMapScale, *capture->hdrGainMap, capture->settings.tone.displayP3, display->tenBit);
         }
     }

@@ -238,6 +238,8 @@ post_fragment(gather_rgba8 "${histogram_gather}" --compute 16 8 --define PIXEL_B
 post_fragment(gather_r16f "${histogram_gather}" --compute 16 8 --define PIXEL_BITS=16 --scalar InputBuffer)
 post_fragment(scene_luma "${shared_shaders}/ultrahdr/sceneluma.glsl" --large --zero-border InputBuffer --scalar Output)
 post_fragment(hdr_gainmap "${shared_shaders}/ultrahdr/gainmap.glsl" --scalar LBuffer --unorm InputBuffer --unorm-output)
+post_fragment(gainmap_histogram "${CMAKE_CURRENT_SOURCE_DIR}/../shaders/post/gainmap_histogram.glsl"
+    --compute 8 8 --scalar Scene --unorm Base)
 # Visit exactly the shader types whose modules are embedded below.
 set(post_catalog_includes "")
 foreach(header IN LISTS headers)

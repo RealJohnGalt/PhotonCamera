@@ -6,6 +6,8 @@
 #include "framework/CaptureTimings.hpp"
 #include "photon_histogram.hpp"
 #include "postpipeline/nodes/Histogram.hpp"
+#include "framework/kompute/ComputeContext.hpp"
+#include "gainmap_histogram.hpp"
 #include "Burst.hpp"
 #include "halfConvert.h"
 #include "remap_packed.hpp"
@@ -170,6 +172,23 @@ void checkHistogram(photon::gpu::ComputeContext& context, Size size) {
     gather(HistogramSource::gainMap);
     require(gainmapHistogram(state) == pooled, "Gain-map histogram parity");
     require(state.outputReadback->vector() == bitmap.pixels, "Gain-map base readback changed SDR pixels");
+    // GPU histogram must match the Halide CPU counts exactly (same binning
+    // and stride-3 scene subsampling; see shaders/post/gainmap_histogram.glsl).
+    {
+        auto gpuCounts = std::static_pointer_cast<kp::TensorT<uint32_t>>(
+            photon::gpu::pooledDeviceWords(state.gpu, 512));
+        std::fill(gpuCounts->data(), gpuCounts->data() + 512, 0u);
+        state.upload({gpuCounts});
+        auto hist = state.passes.useProgram<shaders::gainmap_histogram>(bitmap.size);
+        hist.setVar(shaders::gainmap_histogram::u_inOrigin, Size{0, 0});
+        hist.setVar(shaders::gainmap_histogram::u_fullSize, bitmap.size);
+        hist.bindInputs(shaders::gainmap_histogram::Base(state.displayOutput),
+                        shaders::gainmap_histogram::Scene(state.sceneLuma))
+            .writeTo(shaders::gainmap_histogram::Medians({gpuCounts, {256, 2}}));
+        state.download({gpuCounts});
+        require(std::equal(gpuCounts->data(), gpuCounts->data() + 512, pooled.begin()),
+                "GPU gain-map histogram parity");
+    }
 }
 void checkTunables() {
     PostPipelineSettings shot;

@@ -3,7 +3,8 @@
 //
 
 #include "postpipeline/PostGraph.hpp"
-#include "Histogram.hpp"
+#include "framework/kompute/ComputeContext.hpp"
+#include "gainmap_histogram.hpp"
 #include "hdr_gainmap.hpp"
 #include <algorithm>
 #include <cmath>
@@ -46,11 +47,25 @@ void RenderGainMap::run(PostState& s) {
     const Sdr base = tenBit_ ? s.display8 : s.displayOutput;
     if (!base.memory || base.size.x <= 0 || base.size.y <= 0)
         throw std::invalid_argument("Missing SDR base for gain map");
-    const auto counts = gainmapHistogram(s);
-    float mid = std::clamp(median(counts.data()), 0.f, 1.f);
+    // GPU histogram over the resident base/scene planes: identical binning
+    // to the Halide CPU path (see shaders/post/gainmap_histogram.glsl), but
+    // only the 512 counters make the host round-trip on any path - 10-bit
+    // included, where delivery reads sink10 directly.
+    auto countsTensor = std::static_pointer_cast<kp::TensorT<uint32_t>>(
+        gpu::pooledDeviceWords(s.gpu, 512));
+    std::fill(countsTensor->data(), countsTensor->data() + 512, 0u);
+    s.upload({countsTensor});
+    auto histogram = s.passes.useProgram<gainmap_histogram>(base.size);
+    histogram.setVar(gainmap_histogram::u_inOrigin, Size{0, 0});
+    histogram.setVar(gainmap_histogram::u_fullSize, base.size);
+    histogram.bindInputs(gainmap_histogram::Base(base), gainmap_histogram::Scene(s.sceneLuma))
+        .writeTo(gainmap_histogram::Medians({countsTensor, {256, 2}}));
+    s.download({countsTensor});
+    const uint32_t* counts = countsTensor->data();
+    float mid = std::clamp(median(counts), 0.f, 1.f);
     float linear = mid <= .04045f ? mid / 12.92f : std::pow((mid + .055f) / 1.055f, 2.4f);
     auto program = s.passes.useProgram<hdr_gainmap>();
-    program.setVar(hdr_gainmap::uAnchor, linear / std::max(.0001f, median(counts.data() + 256)));
+    program.setVar(hdr_gainmap::uAnchor, linear / std::max(.0001f, median(counts + 256)));
     program.setVar(hdr_gainmap::uScale, scale_);
     program.setVar(hdr_gainmap::uDown, 1);
     program.setVar(hdr_gainmap::uEps, 1.f / 64);
