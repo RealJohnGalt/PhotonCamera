@@ -698,11 +698,18 @@ public final class StillHeicEncoder {
         try {
             tagged = Files.createTempFile(dest.toAbsolutePath().getParent(), ".heic-meta-", ".heic");
             byte[] muxed = Files.readAllBytes(dest);
-            byte[] taggedBytes = IsoBmff.concat(
-                    UltraHdrHeicContainer.withMetadataParts(muxed, exifPayload, timingRdf,
-                            displayP3, tenBit, displayW, displayH));
-            if (displayP3) HevcSpsColor.patchDisplayP3(taggedBytes);
-            NativeFrame.writeHeic(tagged, java.util.Collections.singletonList(taggedBytes));
+            java.util.List<byte[]> parts = UltraHdrHeicContainer.withMetadataParts(muxed, exifPayload, timingRdf,
+                    displayP3, tenBit, displayW, displayH);
+            if (displayP3) {
+                // SPS patching needs the contiguous assembled file.
+                byte[] taggedBytes = IsoBmff.concat(parts);
+                HevcSpsColor.patchDisplayP3(taggedBytes);
+                NativeFrame.writeHeic(tagged, java.util.Collections.singletonList(taggedBytes));
+            } else {
+                // Stream the parts straight to the temp file instead of
+                // concatenating them into one full-size allocation first.
+                NativeFrame.writeHeic(tagged, parts);
+            }
             int expectedWidth = tenBit && displayW > 0 ? displayW : width;
             int expectedHeight = tenBit && displayH > 0 ? displayH : height;
             int[] size = UltraHdrHeicContainer.primarySize(tagged);
