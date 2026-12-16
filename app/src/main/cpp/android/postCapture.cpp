@@ -3,6 +3,8 @@
 #include "NativeFrame.hpp"
 #include "ArchiveInput.hpp"
 #include "postpipeline/PostPipeline.hpp"
+#include <map>
+#include <mutex>
 #include <algorithm>
 #include <android/asset_manager_jni.h>
 #define STB_IMAGE_STATIC
@@ -145,6 +147,15 @@ SdrImage readTexture(JNIEnv* env, jobject assets, jbyteArray filename) {
     std::string path(env->GetArrayLength(filename), '\0');
     env->GetByteArrayRegion(filename, 0, path.size(), reinterpret_cast<jbyte*>(path.data()));
     check(env);
+    // Watermark/LUT decodes are identical every shot; cache by path so only
+    // the first post render pays PNG decode + premultiply conversion.
+    static std::mutex cacheMutex;
+    static std::map<std::string, SdrImage> cache;
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        auto it = cache.find(path);
+        if (it != cache.end()) return it->second;
+    }
     int w = 0, h = 0;
     stbi_uc* data;
     if (path.empty()) {
@@ -169,6 +180,10 @@ SdrImage readTexture(JNIEnv* env, jobject assets, jbyteArray filename) {
         auto channel = [a](unsigned c) { return (c * a + 127) / 255; };
         pixel = channel(data[0]) | (channel(data[1]) << 8) | (channel(data[2]) << 16) | (a << 24);
         data += 4;
+    }
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        cache[path] = image;
     }
     return image;
 }
