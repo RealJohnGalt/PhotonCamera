@@ -4,6 +4,7 @@
 
 #include "PreparePipelines.hpp"
 #include "framework/kompute/PipelineCache.hpp"
+#include "framework/kompute/ComputeContext.hpp"
 #include "esd4d/Shader.hpp"
 #include "EsdShaders.hpp"
 #include "PostShaderCatalog.hpp"
@@ -122,6 +123,11 @@ size_t prepareShaders(kp::Manager& gpu, const std::vector<uint64_t>& cached, std
 } // namespace
 
 std::size_t preparePipelines(const std::filesystem::path& directory) {
-    return gpu::warmPipelineCache(directory, prepareShaders);
+    const std::size_t prepared = gpu::warmPipelineCache(directory, prepareShaders);
+    // Create the process-lifetime shared contexts now (on the warmup thread)
+    // so the first shot does not pay Manager/device construction.
+    (void)gpu::ComputeContext::shared(directory);
+    (void)gpu::ComputeContext::shared(directory, gpu::ComputeContext::QueuePriority::background);
+    return prepared;
 }
 } // namespace photon
