@@ -76,19 +76,13 @@ std::shared_ptr<CachedPass> passCacheInsert(const std::shared_ptr<PassCacheState
         if (!cache->retainedBytesByBuffer.count(buffer.get()))
             freshBytes += size_t(buffer->memorySize());
     }
-    if (cache->retainedBytes + freshBytes > maxCacheRetainedBytes) {
-        cache->entries.clear();
-        cache->retainedBytesByBuffer.clear();
-        cache->retainedBytes = 0;
-        freshBytes = 0;
-        for (const auto& buffer : pass->buffers) {
-            if (!cache->retainedBytesByBuffer.count(buffer.get()))
-                freshBytes += size_t(buffer->memorySize());
-        }
-    }
-    // Entries whose own buffers exceed the whole budget are never cached:
-    // retaining them would pin more memory than the cap allows.
-    if (freshBytes > maxCacheRetainedBytes) return pass;
+    // Never evict mid-shot: dropping CachedPass references while async
+    // chunks are still executing can return their buffers to the plane pool
+    // for reuse under in-flight work. Once the cap is reached, new passes
+    // simply stay uncached (the caller still uses the returned pass); the
+    // early, common entries keep hitting. This also subsumes the oversize
+    // case: a pass whose own buffers exceed the budget is never inserted.
+    if (cache->retainedBytes + freshBytes > maxCacheRetainedBytes) return pass;
     for (const auto& buffer : pass->buffers) {
         if (cache->retainedBytesByBuffer.emplace(buffer.get(), size_t(buffer->memorySize())).second)
             cache->retainedBytes += size_t(buffer->memorySize());
