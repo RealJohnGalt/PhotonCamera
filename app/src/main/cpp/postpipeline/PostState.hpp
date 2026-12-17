@@ -4,7 +4,9 @@
 
 #pragma once
 #include "PostPass.hpp"
+#include <cstring>
 #include <future>
+#include <type_traits>
 #include <vector>
 
 namespace photon { class GpuTimings; }
@@ -118,8 +120,23 @@ struct PostState {
     std::shared_ptr<kp::Image> postImage(Size size, unsigned channels,
         kp::Memory::DataTypes type = kp::Memory::DataTypes::eUnsignedShort) const;
     template <class T> void uploadImage(const std::vector<T>& values, const std::shared_ptr<kp::Image>& image) const {
-        auto host = gpu.tensorT(values, kp::Memory::MemoryTypes::eHost);
-        sequence->record<kp::OpCopy>(Resources{host, image});
+        // Pooled host staging for the common payloads (mirrors uploadHalf):
+        // avoids a fresh host-tensor allocation + copy per upload. The bytes
+        // copied are identical to tensorT(values), so results are unchanged.
+        if constexpr (std::is_same_v<T, float>) {
+            auto staging = std::static_pointer_cast<kp::TensorT<float>>(
+                gpu::pooledHostFloats(gpu, values.size()));
+            std::memcpy(staging->data(), values.data(), values.size() * sizeof(float));
+            sequence->record<kp::OpCopy>(Resources{staging, image});
+        } else if constexpr (std::is_same_v<T, std::uint32_t>) {
+            auto staging = std::static_pointer_cast<kp::TensorT<std::uint32_t>>(
+                gpu::pooledHostWords(gpu, values.size()));
+            std::memcpy(staging->data(), values.data(), values.size() * sizeof(std::uint32_t));
+            sequence->record<kp::OpCopy>(Resources{staging, image});
+        } else {
+            auto host = gpu.tensorT(values, kp::Memory::MemoryTypes::eHost);
+            sequence->record<kp::OpCopy>(Resources{host, image});
+        }
     }
     template <class T> std::shared_ptr<kp::TensorT<T>> readbackImage(const std::shared_ptr<kp::Image>& image,
                                                                    size_t elements, bool resumeStage);
