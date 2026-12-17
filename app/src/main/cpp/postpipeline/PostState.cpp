@@ -68,11 +68,12 @@ Sdr PostState::uploadSdr(const SdrImage& data) const {
 }
 
 Plane<Format::r32ui> PostState::uintImage(Size size) const {
-    return {postImage(size, 1, DataType::eUnsignedInt), size};
+    // Same R32_UINT backing as sdr()/sdr10(): share the pooled words pool.
+    return {std::static_pointer_cast<kp::Image>(gpu::pooledWordsImage(gpu, size.x, size.y)), size};
 }
 
 Plane<Format::r32f> PostState::fullFloat(Size size) const {
-    return {postImage(size, 1, DataType::eFloat), size};
+    return {std::static_pointer_cast<kp::Image>(gpu::pooledFloatImage(gpu, size.x, size.y, 1)), size};
 }
 
 Plane<Format::r32f> PostState::uploadR32f(const std::vector<float>& values, Size size) const {
@@ -86,7 +87,7 @@ Plane<Format::r32f> PostState::uploadR32f(const std::vector<float>& values, Size
 Plane<Format::rgba32f> PostState::uploadRgba32f(const std::vector<float>& values, Size size) const {
     if (size.x <= 0 || size.y <= 0 || values.size() % 4 || values.size() / 4 != uint64_t(size.x) * size.y)
         throw std::invalid_argument("Invalid RGBA32F pixel data");
-    auto image = postImage(size, 4, DataType::eFloat);
+    auto image = std::static_pointer_cast<kp::Image>(gpu::pooledFloatImage(gpu, size.x, size.y, 4));
     uploadImage(values, image);
     return {image, size};
 }
