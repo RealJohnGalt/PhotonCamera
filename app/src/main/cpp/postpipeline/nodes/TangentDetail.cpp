@@ -37,10 +37,12 @@ void TangentDetail::run(PostState& s) {
     subMark("TangentCounts");
 
     const auto clean = s.nextRgb();
+    subMark("TangentClean");
     auto impulse = s.passes.useProgram<tangent_impulse>();
     impulse.setVar(tangent_impulse::NoiseModel, noise);
     impulse.setVar(tangent_impulse::SensorGain, s.settings.sensorGains());
     impulse.setVar(tangent_impulse::Shift, s.kernelOrigin);
+    subMark("TangentImpulseSetup");
     impulse.bindInputs(tangent_impulse::Source(s.rgb), tangent_impulse::Counts(counts)).writeTo(clean);
     s.rgb = clean;
     // Submit counts+impulse now: the guide/scratch allocations below take
