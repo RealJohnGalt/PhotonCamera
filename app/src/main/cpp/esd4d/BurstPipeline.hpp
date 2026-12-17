@@ -2,8 +2,13 @@
 
 #include "BurstAlignment.hpp"
 #include "framework/kompute/KomputePipeline.hpp"
+#include <exception>
+#include <memory>
+#include <thread>
 
 namespace photon::esd4d {
+
+class MergeQueue;
 
 struct PackedReference {
     float exposure = 1;
@@ -21,6 +26,11 @@ struct BurstState {
     // The Halide worker repairs alternates after decode and before matching.
     FrameRepair repairFrame;
     std::optional<BurstAlignment> alignment;
+    // Merge planes pre-allocated on a background thread at burst entry
+    // (joined by MergeFrames or by processBurst's exception path).
+    std::shared_ptr<MergeQueue> mergeQueue;
+    std::thread mergeAllocator;
+    std::exception_ptr mergeAllocationError;
 
     void mark(const char* name) const {
         if (options.timings) options.timings->mark(name);

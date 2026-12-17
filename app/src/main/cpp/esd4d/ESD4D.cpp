@@ -35,7 +35,10 @@ struct Esd4dPipelineSettings {
 
 #ifndef PHOTON_DISCOVER_TUNABLES
 #include "BurstPipeline.hpp"
+#include "MergeQueue.hpp"
 #include "framework/kompute/ComputeContext.hpp"
+#include <algorithm>
+#include <exception>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -63,6 +66,36 @@ BurstResult processBurst(const BurstOptions& options, std::vector<BurstFrame> fr
     BurstState state{*context, options, frames, usesHalideAlignment(options, frames.size())};
     state.result.appliedNoise = options.sensorNoise;
 
+    // Pre-allocate the merge planes on a background thread so their
+    // allocation overlaps NormalizeFrames/PackReference/EstimateNoise instead
+    // of serializing at MergeFrames. Allocation needs only the sensor
+    // geometry and tunables; staging stays on the merge thread. Any failure
+    // to launch falls back to synchronous construction in MergeFrames.
+    try {
+        const auto& settings = options.tunables;
+        const bool phasedMode = settings.mergeType == MergeType::phased;
+        const bool rapidMode = phasedMode || settings.mergeType == MergeType::rapid;
+        const auto mode = phasedMode ? CombineMode::phased : rapidMode ? CombineMode::rapid :
+            combineMode(settings.cfaResidualRobustness, settings.mergeType == MergeType::cfaCoverage);
+        const bool track = supportsCounts(mode) && settings.exportDenoiseSupport && frames.size() > 1 &&
+            std::all_of(frames.begin(), frames.end(), [&](const BurstFrame& f) {
+                return f.layerMultiplier == frames.front().layerMultiplier;
+            });
+        const auto geometry = geometryFor(options.sensor);
+        state.mergeAllocator = std::thread([&state, context, geometry, mode, track]() {
+            try {
+                state.mergeQueue = MergeQueue::allocatePlanes(*context, geometry, mode, track,
+                                                              bool(state.options.inspectMerge));
+            } catch (...) {
+                state.mergeAllocationError = std::current_exception();
+            }
+        });
+    } catch (...) {
+        if (state.mergeAllocator.joinable()) state.mergeAllocator.join();
+        state.mergeQueue.reset();
+        state.mergeAllocationError = nullptr;
+    }
+
     BurstGraph nodes;
     nodes.add(node::NormalizeFrames);
     nodes.add(node::PackReference);
@@ -70,10 +103,16 @@ BurstResult processBurst(const BurstOptions& options, std::vector<BurstFrame> fr
     if (options.tunables.enableHotPixelCorrection) nodes.add(node::RepairHotPixels);
     nodes.add(node::StartAlignment);
     nodes.add(node::MergeFrames);
-    nodes.forEachNode([&](const char* name, auto& node) {
-        node.run(state);
-        state.mark(name);
-    });
+    try {
+        nodes.forEachNode([&](const char* name, auto& node) {
+            node.run(state);
+            state.mark(name);
+        });
+    } catch (...) {
+        // Never let a joinable allocator thread outlive the state.
+        if (state.mergeAllocator.joinable()) state.mergeAllocator.join();
+        throw;
+    }
     // Freeing the frame/reference planes costs tens of ms after the last
     // node; the result is already extracted, so destroy them off the
     // caller's critical path (the alignment worker is joined first, while

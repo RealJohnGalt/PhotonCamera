@@ -244,9 +244,26 @@ void MergeFrames::run(BurstState& state) {
         std::all_of(state.frames.begin(), state.frames.end(), [&](const BurstFrame& f) {
             return f.layerMultiplier == state.frames.front().layerMultiplier;
         });
-    auto queue = std::make_shared<MergeQueue>(state.context, geometry, std::exchange(state.reference.quads, {}),
-                     state.result.kernelMap, mode, track, float(noise.s), float(noise.o), bool(options.inspectMerge),
-                     options.timings, options.mergeGpuTimings);
+    if (state.mergeAllocator.joinable()) state.mergeAllocator.join();
+    if (state.mergeAllocationError) std::rethrow_exception(state.mergeAllocationError);
+    std::shared_ptr<MergeQueue> queue;
+    if (state.mergeQueue && state.mergeQueue->mode() == mode &&
+        state.mergeQueue->mergeGeometry().rawHalfWidth == geometry.rawHalfWidth &&
+        state.mergeQueue->mergeGeometry().rawHalfHeight == geometry.rawHalfHeight &&
+        state.mergeQueue->mergeGeometry().shiftX == geometry.shiftX &&
+        state.mergeQueue->mergeGeometry().shiftY == geometry.shiftY &&
+        state.mergeQueue->mergeGeometry().kernelWidth == geometry.kernelWidth &&
+        state.mergeQueue->mergeGeometry().kernelHeight == geometry.kernelHeight) {
+        queue = std::move(state.mergeQueue);
+        if (useRapid && options.timings) state.mark("allocateMergeImages");
+        queue->stageReference(std::exchange(state.reference.quads, {}), state.result.kernelMap,
+                              float(noise.s), float(noise.o), options.timings, options.mergeGpuTimings);
+    } else {
+        state.mergeQueue.reset();
+        queue = std::make_shared<MergeQueue>(state.context, geometry, std::exchange(state.reference.quads, {}),
+                         state.result.kernelMap, mode, track, float(noise.s), float(noise.o), bool(options.inspectMerge),
+                         options.timings, options.mergeGpuTimings);
+    }
     state.mark(useRapid ? "submitAndWaitRapidCache" : "referenceUpload");
     alignment.releaseReferenceForMerge();
     const float strength = std::exp2(options.mergeStrength);
