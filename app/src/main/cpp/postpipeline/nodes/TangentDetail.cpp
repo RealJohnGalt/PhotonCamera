@@ -1,4 +1,5 @@
 #include "postpipeline/PostGraph.hpp"
+#include "framework/kompute/GpuTimings.hpp"
 #include "tangent_impulse.hpp"
 #include "tangent_gradient.hpp"
 #include "tangent_tensor.hpp"
@@ -33,6 +34,12 @@ void TangentDetail::run(PostState& s) {
     impulse.setVar(tangent_impulse::Shift, s.kernelOrigin);
     impulse.bindInputs(tangent_impulse::Source(s.rgb), tangent_impulse::Counts(counts)).writeTo(clean);
     s.rgb = clean;
+    // Submit counts+impulse now: the guide/scratch allocations below take
+    // ~70 ms of CPU, during which the GPU would otherwise drain the AMaZE
+    // backlog and idle. Same queue, same dispatch order - only the chunk
+    // boundary moves. Re-open the GPU timing span for the remainder.
+    s.submitChunk();
+    if (s.gpuTimings) s.gpuTimings->begin("TangentDetail");
 
     // Keep clean for the final two-band reconstruction. Reuse the other RGB
     // buffer for the gradient, near pass and final output.
