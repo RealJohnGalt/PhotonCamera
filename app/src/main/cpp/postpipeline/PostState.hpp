@@ -57,7 +57,6 @@ struct PostState {
     int kernelExtentY = image.y;
     Size kernelOrigin{}; // Raw pixel offset into the packed, CFA-aligned guide.
     GpuTimings* gpuTimings = nullptr;
-    CaptureTimings* wallTimings = nullptr;
     Rgba resolveKernelMap();
     Rgba resolveFreshKernelMap();
     Size captureSize = image;
