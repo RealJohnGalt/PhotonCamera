@@ -21,10 +21,19 @@ void TangentDetail::run(PostState& s) {
     if (s.settings.noiseS <= 0 && s.settings.noiseO <= 0) return;
     // The scalar model already describes the merge. With per-quad support,
     // each noise estimate divides the single-frame variance by its local count.
+    // Diagnostic sub-marks (log-only): partition this node's CPU wall between
+    // support resolution, counts upload, impulse dispatch, scratch allocation
+    // and the remaining dispatches. The renderer's TangentDetail mark keeps
+    // only the remainder after the last sub-mark.
+    auto subMark = [&s](const char* stage) {
+        if (s.wallTimings) s.wallTimings->mark(stage);
+    };
     const auto* support = s.validDenoiseSupport();
+    subMark("TangentResolve");
     const auto noise = s.settings.denoiseVariance(support);
     const auto counts = support ? s.uploadR32f(support->effective, {support->width, support->height})
                                 : s.uploadR32f({1.f}, {1, 1});
+    subMark("TangentCounts");
 
     const auto clean = s.nextRgb();
     auto impulse = s.passes.useProgram<tangent_impulse>();
@@ -33,12 +42,14 @@ void TangentDetail::run(PostState& s) {
     impulse.setVar(tangent_impulse::Shift, s.kernelOrigin);
     impulse.bindInputs(tangent_impulse::Source(s.rgb), tangent_impulse::Counts(counts)).writeTo(clean);
     s.rgb = clean;
+    subMark("TangentImpulse");
 
     // Keep clean for the final two-band reconstruction. Reuse the other RGB
     // buffer for the gradient, near pass and final output.
     const auto output = s.nextRgb();
     const auto guide = s.rgba(s.image);
     const auto scratch = s.rgba(s.image);
+    subMark("TangentAlloc");
     s.passes.useProgram<tangent_gradient>().bindInputs(tangent_gradient::Source(clean)).writeTo(output);
     s.passes.useProgram<tangent_tensor>().bindInputs(tangent_tensor::Source(output)).writeTo(scratch);
     s.passes.useProgram<tangent_guide>().bindInputs(tangent_guide::Source(scratch)).writeTo(guide);
@@ -54,6 +65,7 @@ void TangentDetail::run(PostState& s) {
     reconstruct.bindInputs(tangent_reconstruct::Source(scratch), tangent_reconstruct::Guide(guide),
                            tangent_reconstruct::Original(clean)).writeTo(output);
     s.rgb = output;
+    subMark("TangentRecord");
 }
 
 PHOTON_NODE(TangentDetail, ());

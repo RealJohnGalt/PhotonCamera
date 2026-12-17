@@ -156,10 +156,12 @@ SdrReadback renderPostReadback(gpu::ComputeContext& context, Size image, const u
     GpuTimings stamps(gpu, *seq, p.gpuTimings);
     PostState s{gpu, seq, image, linearSettings, {}, {}, {}};
     s.gpuTimings = &stamps;
+    s.wallTimings = p.timings;
     s.freshKernelMap = std::move(freshKernelMap);
     stamps.begin("input");
     const Sdr sink = p.tenBitOutput ? Sdr{} : s.sdr(oriented);
     const Sdr10 sink10 = p.tenBitOutput ? s.sdr10(oriented) : Sdr10{};
+    if (p.timings) p.timings->mark("PostAllocSink");
     s.captureSize = capture;
     s.mergeKernelMap = &p.kernelMap;
     s.denoiseSupport = p.denoiseSupport.get();
@@ -172,6 +174,7 @@ SdrReadback renderPostReadback(gpu::ComputeContext& context, Size image, const u
     s.kernelOrigin = {shiftX - offset.x, shiftY - offset.y};
     s.kernelSigma = p.kernelSigma;
     s.rgb = s.destination = s.rgba(image);
+    if (p.timings) p.timings->mark("PostAllocDest");
     if (rgbInput) {
         std::vector<uint32_t> input(sampleCount / 3 * 2);
         for (size_t i = 0; i < sampleCount / 3; ++i) {
@@ -182,6 +185,7 @@ SdrReadback renderPostReadback(gpu::ComputeContext& context, Size image, const u
     } else {
         s.mergedBayer = {s.uploadHalf(merged, image, 1), image};
     }
+    if (p.timings) p.timings->mark("PostAllocUpload");
     s.sharpenScale = cropped ? p.graph.upscaleSharpenScale : 1.f;
     const LinearStages linear{linearSettings, &p.bayer, offset};
     const DisplayStages display{p.display, p.graph, sink, sink10, p.tenBitOutput};
