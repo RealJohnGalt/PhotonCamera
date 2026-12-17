@@ -164,7 +164,7 @@ SdrReadback renderPostReadback(gpu::ComputeContext& context, Size image, const u
     s.mergeKernelMap = &p.kernelMap;
     s.denoiseSupport = p.denoiseSupport.get();
     // Burst support shares the packed CFA origin even when post must infer its own unshifted map.
-    const bool fromMerge = !p.kernelMap.pixels.empty() || s.validDenoiseSupport();
+    const bool fromMerge = !p.kernelMap.pixels.empty() || s.denoiseSupportMeta();
     const int shiftX = fromMerge && p.bayer.cfaPattern == 1;
     const int shiftY = fromMerge && p.bayer.cfaPattern == 2;
     s.kernelExtentY = image.y + 2 * shiftY;

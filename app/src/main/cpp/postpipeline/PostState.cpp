@@ -92,10 +92,20 @@ Plane<Format::rgba32f> PostState::uploadRgba32f(const std::vector<float>& values
     return {image, size};
 }
 
-const DenoiseSupport* PostState::validDenoiseSupport() const {
+const DenoiseSupport* PostState::denoiseSupportMeta() const {
     if (!denoiseSupport || denoiseSupport->frames < 2 || denoiseSupport->width < 1 || denoiseSupport->height < 1)
         return nullptr;
+    return denoiseSupport;
+}
+
+const DenoiseSupport* PostState::validDenoiseSupport() const {
+    if (!denoiseSupportMeta()) return nullptr;
     const auto samples = std::uint64_t(denoiseSupport->width) * denoiseSupport->height;
+    // Lazy: the merge defers the support download to here (TangentDetail /
+    // sparse NLM), where it overlaps already-submitted GPU work instead of
+    // serializing at the merge tail.
+    if (denoiseSupport->effective.size() != samples && denoiseSupport->resolveEffective)
+        denoiseSupport->resolveEffective(*denoiseSupport);
     return denoiseSupport->effective.size() == samples ? denoiseSupport : nullptr;
 }
 

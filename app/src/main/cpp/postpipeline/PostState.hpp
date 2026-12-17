@@ -102,6 +102,7 @@ struct PostState {
     HistogramSamples takeHistogramSamples(HistogramSource source);
 
     const DenoiseSupport* validDenoiseSupport() const;
+    const DenoiseSupport* denoiseSupportMeta() const;
     void sparseNlm(const DenoiseSupport& support, const std::array<float, 3>& gains);
 
     Rgba nextRgb() {

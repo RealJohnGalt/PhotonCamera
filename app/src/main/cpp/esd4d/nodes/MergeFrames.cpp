@@ -332,7 +332,13 @@ void MergeFrames::run(BurstState& state) {
         info->height = geometry.rawHalfHeight + geometry.shiftY;
         info->frames = int(state.frames.size());
         info->singleFrameNoise = {float(noise.s), float(noise.o)};
-        info->effective = queue->effectiveCounts();
+        // Defer the support download: the resolver keeps the queue alive and
+        // runs at first post use (TangentDetail / sparse NLM), overlapping
+        // already-submitted post GPU work instead of stalling the merge tail.
+        info->resolveEffective = [queue](const DenoiseSupport& self) {
+            self.effective = queue->effectiveCounts();
+            self.resolveEffective = nullptr;
+        };
         state.result.denoiseSupport = std::move(info);
         state.mark("exportDenoiseSupport");
     }

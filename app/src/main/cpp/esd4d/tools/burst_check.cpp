@@ -29,6 +29,11 @@ void require(bool pass, const char* message) {
         throw std::runtime_error(message);
 }
 
+// Merge now defers the support download to first post use; resolve explicitly.
+void resolveSupport(const std::shared_ptr<photon::DenoiseSupport>& support) {
+    if (support && support->resolveEffective) support->resolveEffective(*support);
+}
+
 void testTunables() {
     require(Esd4dTunables{}.mergeType == MergeType::phased, "Unexpected default merge type");
     std::istringstream phased("mergeType=phased\n");
@@ -202,6 +207,7 @@ void testMergeReplay() {
     }
     const auto uniform = processBurst(options, frames, context);
     const auto& support = uniform.denoiseSupport;
+    resolveSupport(support);
     require(support && support->frames == int(frames.size()) &&
             support->effective.size() == base.size() / 2 &&
             std::all_of(support->effective.begin(), support->effective.end(),
@@ -238,6 +244,7 @@ void testRapidReconstruction() {
         require(same.kernelMap.empty() && same.normalizedBayer == pattern.pixels,
                 "Rapid ran KernelNet or spatially filtered static RAW");
         const auto& support = same.denoiseSupport;
+        resolveSupport(support);
         require(support && support->frames == 4 && support->width == cols && support->height == rows &&
                 support->effective.size() == size_t(cols * rows) &&
                 std::all_of(support->effective.begin(), support->effective.end(),
@@ -297,6 +304,7 @@ void testRapidReconstruction() {
         std::fill(alt.pixels.begin(), alt.pixels.end(), f32ToF16(.28125f));
         const auto edge = processBurst(opt, {base, alt}, context);
         const int last = 20 * cols + cols - 1;
+        resolveSupport(edge.denoiseSupport);
         require(edge.denoiseSupport && edge.denoiseSupport->effective[last] == 1.f &&
                 std::abs(edge.denoiseSupport->effective[last - 1] - (g.shiftX ? 4.f / 3.f : 2.f)) < 1e-4f,
                 "Rapid did not reduce valid per-site support harmonically");
@@ -322,6 +330,7 @@ void testPhased() {
     for (int cfa = 0; cfa < 4; ++cfa) {
         opt.sensor.cfa = cfa;
         const auto same = processBurst(opt, {base, base, base}, context);
+        resolveSupport(same.denoiseSupport);
         // Cosine tile weights can sum just below one before the FP16 warp store.
         require(same.kernelMap.empty() && same.normalizedBayer.size() == base.pixels.size() &&
                 std::all_of(same.normalizedBayer.begin(), same.normalizedBayer.end(),
