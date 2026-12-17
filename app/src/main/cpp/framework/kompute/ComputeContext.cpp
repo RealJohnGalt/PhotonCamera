@@ -35,6 +35,12 @@ struct PlanePool {
 constexpr size_t maxRetainedHostBytes = 32ull * 1024 * 1024;
 
 constexpr size_t maxRetainedBytes = 64ull * 1024 * 1024;
+// Trial: only small planes earn cross-shot retention. At 12.6 MP the
+// full-frame planes (25-100 MB) could never all fit the 64 MB budget, so
+// retention was a lottery that cost ~96 MB PSS for ~15 ms. Large planes now
+// return-and-destroy deterministically; small planes (motion fields, tile
+// scratch, counts) still recycle within and across shots.
+constexpr size_t maxRetainedPlaneBytes = 16ull * 1024 * 1024;
 constexpr size_t maxPerKey = 4;
 
 std::mutex& registryMutex() {
@@ -62,7 +68,7 @@ std::shared_ptr<kp::Memory> wrapPooled(std::shared_ptr<PlanePool> pool,
             auto& planes = pool->freePlanes[key];
             size_t& retained = host ? pool->retainedHostBytes : pool->retainedBytes;
             const size_t limit = host ? maxRetainedHostBytes : maxRetainedBytes;
-            if (retained + bytes <= limit && planes.size() < maxPerKey) {
+            if (bytes <= maxRetainedPlaneBytes && retained + bytes <= limit && planes.size() < maxPerKey) {
                 planes.push_back({memory, bytes});
                 retained += bytes;
             }
