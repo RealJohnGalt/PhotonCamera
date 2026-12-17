@@ -34,7 +34,7 @@ void TangentDetail::run(PostState& s) {
     impulse.setVar(tangent_impulse::Shift, s.kernelOrigin);
     impulse.bindInputs(tangent_impulse::Source(s.rgb), tangent_impulse::Counts(counts)).writeTo(clean);
     s.rgb = clean;
-    // Submit counts+impulse now: the guide/scratch allocations below take
+    // Submit counts+impulse now: the scratch/guide allocations below take
     // ~70 ms of CPU, during which the GPU would otherwise drain the AMaZE
     // backlog and idle. Same queue, same dispatch order - only the chunk
     // boundary moves. Re-open the GPU timing span for the remainder.
@@ -42,12 +42,18 @@ void TangentDetail::run(PostState& s) {
     if (s.gpuTimings) s.gpuTimings->begin("TangentDetail");
 
     // Keep clean for the final two-band reconstruction. Reuse the other RGB
-    // buffer for the gradient, near pass and final output.
+    // buffer for the gradient, near pass and final output. Allocate scratch
+    // first, record gradient+tensor and submit, then allocate guide: the
+    // ~40 ms guide allocation then overlaps the queued AMaZE/impulse/tensor
+    // GPU work instead of serializing before submission. Same buffers, peak
+    // memory and dispatch order - only the chunk boundary moves.
     const auto output = s.nextRgb();
-    const auto guide = s.rgba(s.image);
     const auto scratch = s.rgba(s.image);
     s.passes.useProgram<tangent_gradient>().bindInputs(tangent_gradient::Source(clean)).writeTo(output);
     s.passes.useProgram<tangent_tensor>().bindInputs(tangent_tensor::Source(output)).writeTo(scratch);
+    s.submitChunk();
+    if (s.gpuTimings) s.gpuTimings->begin("TangentDetail");
+    const auto guide = s.rgba(s.image);
     s.passes.useProgram<tangent_guide>().bindInputs(tangent_guide::Source(scratch)).writeTo(guide);
 
     s.passes.useProgram<tangent_line>()
