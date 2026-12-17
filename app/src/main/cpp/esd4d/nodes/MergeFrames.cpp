@@ -306,7 +306,14 @@ void MergeFrames::run(BurstState& state) {
                                  planes[0]->data(), planes[1]->data(), planes[2]->data());
         }
         state.mark("recordAndSubmit");
-        matched.reset();
+        // Freeing the ~25 MB frame plane (munmap) serialized on the merge
+        // thread for ~4 ms/frame. The pixels are already packed into slot
+        // staging and submitted, so destroy off-loop like queue teardown;
+        // thread-creation failure falls back to immediate destruction.
+        try {
+            std::thread([owned = std::move(matched)]() mutable {}).detach();
+        } catch (...) {
+        }
         state.mark("releaseFrame");
     }
     state.mark("alignmentWait");
