@@ -337,6 +337,16 @@ void MergeFrames::run(BurstState& state) {
         // already-submitted post GPU work instead of stalling the merge tail.
         info->resolveEffective = [queue](const DenoiseSupport& self) {
             self.effective = queue->effectiveCounts();
+            // Clearing the resolver below would destroy this lambda (and its
+            // queue capture) on the post thread, stalling first post use on
+            // queue teardown (fence waits + plane frees, ~40 ms). Hand the
+            // queue to a detached destroyer first, like burst teardown;
+            // thread-creation failure falls back to immediate destruction.
+            auto owned = queue;
+            try {
+                std::thread([owned = std::move(owned)]() mutable {}).detach();
+            } catch (...) {
+            }
             self.resolveEffective = nullptr;
         };
         state.result.denoiseSupport = std::move(info);
