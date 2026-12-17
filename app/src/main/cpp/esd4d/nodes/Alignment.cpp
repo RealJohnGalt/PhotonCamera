@@ -46,7 +46,11 @@ struct HalideMatcherSettings {
 #include "alignburst_f16_precise_l0.h"
 #include "halide/refineNet/refine_net.h"
 #include <cmath>
+#include <cstdio>
 #include <stdexcept>
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 
 namespace photon::esd4d {
 namespace {
@@ -122,7 +126,18 @@ PreciseAlignment::PreciseAlignment(int w, int h, const std::vector<std::uint16_t
     : state_(std::make_unique<State>(w, h, base, accurate, refine, noiseAware)) {}
 PreciseAlignment::PreciseAlignment(const BurstOptions& options, const std::vector<std::uint16_t>& base, NoiseModel noise)
     : PreciseAlignment(options.sensor.width, options.sensor.height, base, options.tunables.halideAccurateSubpixel,
-                       options.tunables.refineNet, noise.s > 0 || noise.o > 0) {}
+                       options.tunables.refineNet, noise.s > 0 || noise.o > 0) {
+    // Diagnostic (log-only): whether the AOT schedules parallelize internally
+    // decides if frame-level worker parallelism can ever scale. No Java
+    // caller sets the thread count today.
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_INFO, "PreciseAlignment", "halide threads=%d precise=%d refine=%d",
+                        halide_get_num_threads(), state_->precise ? 1 : 0, state_->refine ? 1 : 0);
+#else
+    std::fprintf(stderr, "halide threads=%d precise=%d refine=%d\n",
+                 halide_get_num_threads(), state_->precise ? 1 : 0, state_->refine ? 1 : 0);
+#endif
+}
 
 Warp PreciseAlignment::estimate(const BurstFrame& frame, const BurstOptions& options, NoiseModel noise) const {
     // Reused across calls on this thread: prewarp allocates a full plane per
