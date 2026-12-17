@@ -2,6 +2,12 @@
 #include "Alignment.hpp"
 #include "normalizeRaw.hpp"
 #include <chrono>
+#include <condition_variable>
+#include <exception>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace photon::esd4d {
@@ -46,28 +52,94 @@ Warp matchPreview(const PreciseAlignment& matcher, const BurstOptions& options, 
 } // namespace
 #endif
 
-BurstAlignment::BurstAlignment(BurstState& state, std::vector<std::size_t> order, AlignmentPreview preview)
+BurstAlignment::BurstAlignment(BurstState& state, std::vector<std::size_t> order, AlignmentPreview preview,
+                               bool launchBuilderNow)
     : motion_(state.options.motion), frames_(state.frames), order_(std::move(order)) {
 #ifdef ESD4D_HAS_PRECISE_ALIGNMENT
     if (!state.useHalide) return;
 
     std::vector<std::promise<Warp>> slots(order_.size());
     for (auto& slot : slots) fields_.push_back(slot.get_future());
-    if (!preview.repairs.valid()) preview.reference = std::move(frames_.front().pixels);
-    worker_ = std::async(std::launch::async, [this, &options = state.options, noise = state.result.appliedNoise,
-                         repair = std::move(state.repairFrame), preview = std::move(preview),
-                         slots = std::move(slots)]() mutable {
+    sharedSlots_ = std::make_shared<std::vector<std::promise<Warp>>>(std::move(slots));
+    sharedPreview_ = std::make_shared<AlignmentPreview>(std::move(preview));
+    // The builder may outlive releaseReferenceForMerge()'s clearing of the
+    // reference frame, so it reads this copy (the preview's repaired plane
+    // when staging a hot-pixel preview).
+    reference_ = sharedPreview_->repairs.valid() ? sharedPreview_->reference
+                                                  : frames_.front().pixels;
+    alignmentTimings_ = state.options.alignmentWorkerTimings;
+    if (launchBuilderNow) launchBuilder(state.options, state.result.appliedNoise);
+#endif
+}
+
+#ifdef ESD4D_HAS_PRECISE_ALIGNMENT
+void BurstAlignment::launchBuilder(const BurstOptions& options, NoiseModel noise) {
+    if (builderLaunched_.exchange(true)) return;
+    noise.s *= options.alignmentNoiseScale;
+    noise.o *= options.alignmentNoiseScale;
+    builderNoiseAware_ = noise.s > 0 || noise.o > 0;
+    // Build the shared matcher (reference pyramid) on its own thread.
+    // Building on one thread initializes the Halide runtime serially before
+    // any estimate() call. Only the noise *boolean* baked into the pyramid
+    // variant depends on the model passed here; estimate() itself always
+    // receives the final noise from startWorkers(). If the two booleans
+    // disagree, the worker rebuilds with the final model (same result as
+    // building late, just without the overlap).
+    builder_ = std::thread([this, &options, noise, reference = reference_]() mutable {
+        const auto buildStart = CaptureTimings::Clock::now();
+        try {
+            matcher_ = std::make_unique<PreciseAlignment>(options, reference, noise);
+        } catch (...) {
+            std::lock_guard lock(readyMutex_);
+            buildError_ = std::current_exception();
+        }
+        pyramidNanos_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             CaptureTimings::Clock::now() - buildStart)
+                             .count();
+        {
+            std::lock_guard lock(readyMutex_);
+            matcherReady_ = true;
+        }
+        readyCv_.notify_all();
+    });
+}
+#endif
+
+void BurstAlignment::startWorkers(const BurstOptions& options, NoiseModel noise, FrameRepair repair) {
+#ifdef ESD4D_HAS_PRECISE_ALIGNMENT
+    if (workersLaunched_ || !sharedSlots_) return;
+    workersLaunched_ = true;
+    launchBuilder(options, noise);
+    noise.s *= options.alignmentNoiseScale;
+    noise.o *= options.alignmentNoiseScale;
+    const bool finalNoiseAware = noise.s > 0 || noise.o > 0;
+
+    worker_ = std::thread([this, &options, noise, finalNoiseAware, repair = std::move(repair),
+                           sharedSlots = sharedSlots_, sharedPreview = sharedPreview_]() mutable {
+        normalizeRowThreads() = 1;
+        auto& slots = *sharedSlots;
+        auto& preview = *sharedPreview;
         std::size_t i = 0;
         try {
-            // The alignment worker already runs off the main thread; row-parallel
-            // decode inside it would oversubscribe the cores.
-            normalizeRowThreads() = 1;
-            noise.s *= options.alignmentNoiseScale;
-            noise.o *= options.alignmentNoiseScale;
-            const auto start = CaptureTimings::Clock::now();
-            PreciseAlignment matcher(options, preview.reference, noise);
-            std::vector<std::uint16_t>().swap(preview.reference);
-            const auto ready = CaptureTimings::Clock::now();
+            {
+                std::unique_lock lock(readyMutex_);
+                readyCv_.wait(lock, [&] { return matcherReady_ || stop_.load(); });
+                if (buildError_) std::rethrow_exception(buildError_);
+                if (!matcher_) throw std::runtime_error("Alignment stopped before matcher was ready");
+            }
+            std::unique_ptr<PreciseAlignment> rebuilt;
+            const PreciseAlignment* matcher = matcher_.get();
+            if (builderNoiseAware_ != finalNoiseAware) {
+                // Early build used the sensor-noise boolean; the final model
+                // disagrees, so rebuild exactly as the late path would have.
+                const auto rebuildStart = CaptureTimings::Clock::now();
+                rebuilt = std::make_unique<PreciseAlignment>(options, reference_, noise);
+                pyramidNanos_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     CaptureTimings::Clock::now() - rebuildStart)
+                                     .count();
+                matcher = rebuilt.get();
+            }
+            const auto loopStart = CaptureTimings::Clock::now();
             CaptureTimings::Duration decodeTime{}, repairWait{};
             const bool overlap = preview.repairs.valid();
             for (; i < order_.size() && !stop_.load(); ++i) {
@@ -80,7 +152,7 @@ BurstAlignment::BurstAlignment(BurstState& state, std::vector<std::size_t> order
                 std::optional<Warp> early;
                 if (preview.repairs.valid()) {
                     decodeTime += CaptureTimings::Clock::now() - decodeStart;
-                    early = matchPreview(matcher, options, noise, preview, frame, decoded);
+                    early = matchPreview(*matcher, options, noise, preview, frame, decoded);
                     const auto waitStart = CaptureTimings::Clock::now();
                     repair = preview.repairs.get();
                     decodeStart = CaptureTimings::Clock::now();
@@ -91,27 +163,38 @@ BurstAlignment::BurstAlignment(BurstState& state, std::vector<std::size_t> order
                 if (repair) repair(frame, order_[i]);
                 decodeTime += CaptureTimings::Clock::now() - decodeStart;
                 // Publishing the field hands the Bayer frame over to the merge thread.
-                slots[i].set_value(early ? std::move(*early) : matcher.estimate(frame, options, noise));
+                slots[i].set_value(early ? std::move(*early) : matcher->estimate(frame, options, noise));
             }
             if (auto* timings = options.alignmentWorkerTimings) {
                 const auto done = CaptureTimings::Clock::now();
-                timings->add("referencePyramid", ready - start);
                 if (overlap) timings->add("hotPixelWait", repairWait);
                 timings->add("decodeRaw10", decodeTime);
-                timings->add("matchFrames", done - ready - decodeTime - repairWait);
+                timings->add("matchFrames", done - loopStart - decodeTime - repairWait);
             }
         } catch (...) {
-            if (i == slots.size()) throw;
-            slots[i].set_exception(std::current_exception());
+            if (i < slots.size()) {
+                try {
+                    slots[i].set_exception(std::current_exception());
+                } catch (...) {
+                }
+            }
         }
     });
+#else
+    (void)options;
+    (void)noise;
+    (void)repair;
 #endif
 }
 
 BurstAlignment::~BurstAlignment() {
 #ifdef ESD4D_HAS_PRECISE_ALIGNMENT
     stop_.store(true);
-    if (worker_.valid()) worker_.wait();
+    readyCv_.notify_all();
+    if (builder_.joinable()) builder_.join();
+    if (worker_.joinable()) worker_.join();
+    if (alignmentTimings_)
+        alignmentTimings_->add("referencePyramid", CaptureTimings::Duration(pyramidNanos_.load()));
 #endif
 }
 
@@ -127,7 +210,7 @@ std::optional<MatchedFrame> BurstAlignment::awaitNextFrame() {
     Warp warp;
     if (motion_) warp = motion_(index, frames_.front(), frame);
 #ifdef ESD4D_HAS_PRECISE_ALIGNMENT
-    else if (worker_.valid()) warp = fields_[nextPosition_].get();
+    else if (workersLaunched_) warp = fields_[nextPosition_].get();
 #endif
     ++nextPosition_;
     return MatchedFrame{index, std::move(frame), std::move(warp)};
