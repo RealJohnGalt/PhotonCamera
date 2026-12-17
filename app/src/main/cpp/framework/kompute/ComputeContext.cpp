@@ -35,12 +35,13 @@ struct PlanePool {
 constexpr size_t maxRetainedHostBytes = 32ull * 1024 * 1024;
 
 constexpr size_t maxRetainedBytes = 128ull * 1024 * 1024;
-// Device planes above this size never earn cross-shot retention (at 12.6 MP
-// that excludes only the ~100 MB full-res RGBA16F destination); the 25/50 MB
-// planes fit under the 128 MB total and keep stable buffer identity for the
-// pass cache. Host staging is exempt from the gate (separately capped): the
-// <=16 MB trial showed gating it only reintroduced per-shot staging allocs.
-constexpr size_t maxRetainedPlaneBytes = 64ull * 1024 * 1024;
+// Device planes above this size never earn cross-shot retention. At 128 MB
+// the ~100 MB full-res RGBA16F destination becomes retainable too (one such
+// plane then fills the budget, evicting the 50 MB words planes - measured
+// trade: PostAllocDest/TangentAlloc vs Quantize10/PostAllocSink). Host
+// staging is exempt from the gate (separately capped): the <=16 MB trial
+// showed gating it only reintroduced per-shot staging allocations.
+constexpr size_t maxRetainedPlaneBytes = 128ull * 1024 * 1024;
 constexpr size_t maxPerKey = 4;
 
 std::mutex& registryMutex() {
