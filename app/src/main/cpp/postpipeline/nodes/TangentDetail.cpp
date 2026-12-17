@@ -36,6 +36,9 @@ void TangentDetail::run(PostState& s) {
                                 : s.uploadR32f({1.f}, {1, 1});
     subMark("TangentCounts");
 
+    // Background pre-allocation (alternate/scratch/guide) finishes here at
+    // the latest; TangentClean measures any remaining exposed wait.
+    s.joinTangentAllocator();
     const auto clean = s.nextRgb();
     subMark("TangentClean");
     auto impulse = s.passes.useProgram<tangent_impulse>();
@@ -60,14 +63,14 @@ void TangentDetail::run(PostState& s) {
     // GPU work instead of serializing before submission. Same buffers, peak
     // memory and dispatch order - only the chunk boundary moves.
     const auto output = s.nextRgb();
-    const auto scratch = s.rgba(s.image);
+    const auto scratch = s.tangentScratch.memory ? s.tangentScratch : s.rgba(s.image);
     subMark("TangentAllocScratch");
     s.passes.useProgram<tangent_gradient>().bindInputs(tangent_gradient::Source(clean)).writeTo(output);
     s.passes.useProgram<tangent_tensor>().bindInputs(tangent_tensor::Source(output)).writeTo(scratch);
     subMark("TangentTensorRecord");
     s.submitChunk();
     if (s.gpuTimings) s.gpuTimings->begin("TangentDetail");
-    const auto guide = s.rgba(s.image);
+    const auto guide = s.tangentGuide.memory ? s.tangentGuide : s.rgba(s.image);
     subMark("TangentAllocGuide");
     s.passes.useProgram<tangent_guide>().bindInputs(tangent_guide::Source(scratch)).writeTo(guide);
 

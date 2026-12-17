@@ -182,7 +182,24 @@ HistogramSamples PostState::takeHistogramSamples(HistogramSource source) {
     return std::move(histogramSamples);
 }
 
+void PostState::joinTangentAllocator() {
+    if (!tangentAllocator_.joinable()) return;
+    tangentAllocator_.join();
+    if (tangentAllocError_) {
+        // Background allocation failed: clear partial planes so the consumer
+        // falls back to inline allocation on this thread.
+        tangentAllocError_ = nullptr;
+        alternate = {};
+        tangentScratch = {};
+        tangentGuide = {};
+    }
+}
+
 PostState::~PostState() {
+    try {
+        joinTangentAllocator();
+    } catch (...) {
+    }
     try {
         awaitChunks();
     } catch (...) {

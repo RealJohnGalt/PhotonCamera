@@ -159,6 +159,35 @@ SdrReadback renderPostReadback(gpu::ComputeContext& context, Size image, const u
     s.wallTimings = p.timings;
     s.freshKernelMap = std::move(freshKernelMap);
     stamps.begin("input");
+    // Pre-allocate TangentDetail's three full-frame planes on a background
+    // thread so their ~125 ms of allocation overlaps the allocate segment
+    // and Bayer/Amaze recording. Joined at first use in TangentDetail
+    // (fallback: inline allocation). The alternate is only pre-allocated on
+    // the Bayer path, where nothing else writes it before TangentDetail.
+    {
+        const bool tangentWillRun = linearSettings.denoise &&
+            (linearSettings.noiseS > 0 || linearSettings.noiseO > 0) &&
+            p.graph.denoiser == settings::PostPipeline::Denoiser::tangentDetail &&
+            (linearSettings.demosaicing == Demosaicing::amaze ||
+             linearSettings.demosaicing == Demosaicing::legacy ||
+             linearSettings.demosaicing == Demosaicing::mergedRgb);
+        if (tangentWillRun) {
+            const bool preallocAlternate = linearSettings.demosaicing != Demosaicing::mergedRgb;
+            try {
+                s.tangentAllocator_ = std::thread([&s, preallocAlternate]() {
+                    try {
+                        if (preallocAlternate) s.alternate = s.rgba(s.image);
+                        s.tangentScratch = s.rgba(s.image);
+                        s.tangentGuide = s.rgba(s.image);
+                    } catch (...) {
+                        s.tangentAllocError_ = std::current_exception();
+                    }
+                });
+            } catch (...) {
+                s.tangentAllocator_ = {};
+            }
+        }
+    }
     const Sdr sink = p.tenBitOutput ? Sdr{} : s.sdr(oriented);
     const Sdr10 sink10 = p.tenBitOutput ? s.sdr10(oriented) : Sdr10{};
     if (p.timings) p.timings->mark("PostAllocSink");

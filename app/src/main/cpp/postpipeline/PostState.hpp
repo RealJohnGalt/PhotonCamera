@@ -5,7 +5,9 @@
 #pragma once
 #include "PostPass.hpp"
 #include <cstring>
+#include <exception>
 #include <future>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -111,6 +113,15 @@ struct PostState {
         if (!alternate.memory) alternate = rgba(image);
         return alternate;
     }
+
+    // TangentDetail scratch pre-allocated on a background thread at render
+    // entry (alternate/guide/scratch); joined at first use. On allocation
+    // failure the members are cleared and TangentDetail allocates inline.
+    Rgba tangentScratch{};
+    Rgba tangentGuide{};
+    std::thread tangentAllocator_;
+    std::exception_ptr tangentAllocError_;
+    void joinTangentAllocator();
 
     // Scratch planes come from the context plane pool when available (see
     // ComputeContext.cpp); the pool is keyed by storage kind and size.
