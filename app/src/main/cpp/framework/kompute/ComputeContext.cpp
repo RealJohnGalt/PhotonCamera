@@ -32,7 +32,10 @@ struct PlanePool {
     size_t retainedHostBytes = 0;
 };
 
-constexpr size_t maxRetainedHostBytes = 32ull * 1024 * 1024;
+// 64 MB lets the two 25 MB staging buffers of a 12.6 MP shot (merge slot
+// words and post upload halfs, different pool keys) both survive between
+// shots instead of evicting each other every shot. System RAM only.
+constexpr size_t maxRetainedHostBytes = 64ull * 1024 * 1024;
 
 constexpr size_t maxRetainedBytes = 128ull * 1024 * 1024;
 // Device planes above this size never earn cross-shot retention. At 128 MB
