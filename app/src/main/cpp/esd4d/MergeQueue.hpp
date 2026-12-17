@@ -25,6 +25,16 @@ class MergeQueue {
     MergeQueue(gpu::ComputeContext&, Geometry, const PackedQuads& reference, const PackedQuads& kernelMap,
                CombineMode, bool trackDenoiseSupport = false, float sensorS = 0, float sensorO = 0,
                bool inspectProxy = false, CaptureTimings* wall = nullptr, CaptureTimings* device = nullptr);
+    // Two-phase construction: allocatePlanes() checks planes out of the pool
+    // (safe to run on a background thread at burst entry); stageReference()
+    // records the reference upload + rapid cache on the calling thread.
+    static std::shared_ptr<MergeQueue> allocatePlanes(gpu::ComputeContext&, Geometry, CombineMode,
+                                                      bool trackDenoiseSupport = false, bool inspectProxy = false);
+    void stageReference(const PackedQuads& reference, const PackedQuads& kernelMap,
+                        float sensorS = 0, float sensorO = 0,
+                        CaptureTimings* wall = nullptr, CaptureTimings* device = nullptr);
+    CombineMode mode() const { return mode_; }
+    const Geometry& mergeGeometry() const { return geometry; }
     ~MergeQueue();
     MergeQueue(const MergeQueue&) = delete;
     MergeQueue& operator=(const MergeQueue&) = delete;
@@ -69,6 +79,9 @@ class MergeQueue {
     void normalizedBayerInto(CaptureTimings*, std::uint16_t* dst);
 
   private:
+    struct PlanesOnly {};
+    MergeQueue(PlanesOnly, gpu::ComputeContext&, Geometry, CombineMode,
+               bool trackDenoiseSupport = false, bool inspectProxy = false);
     struct Slot {
         TensorPass warpPass, combinePass, guardPass;
         PackedStaging upload;
@@ -83,6 +96,9 @@ class MergeQueue {
     Geometry geometry;
     size_t packedWords;
     bool trackSupport;
+    CombineMode mode_;
+    bool inspectProxy_;
+    std::vector<std::shared_ptr<kp::Memory>> writable_;
     std::array<MergeImage, 2> accumulator;
     MergeImage aligned, kernelMap, support, sourceFrame, alignedCoverage, laneSupport, squaredSupport;
     RapidCache rapid;

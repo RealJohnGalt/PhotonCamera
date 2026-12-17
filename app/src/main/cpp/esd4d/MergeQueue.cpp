@@ -63,21 +63,21 @@ auto stageRead(kp::Manager& gpu, kp::Sequence& sequence, const MergeImage& image
 void betweenDispatches(kp::Sequence& sequence, const Objects& images) {
     sequence.record<kp::OpMemoryBarrier>(images, shaderAccess, shaderAccess, Stage::eComputeShader, Stage::eComputeShader);
 }
+size_t packedWordsFor(const Geometry& g) {
+    return size_t(g.rawHalfWidth + g.shiftX) * size_t(g.rawHalfHeight + g.shiftY) * 2;
+}
 } // namespace
 
-MergeQueue::MergeQueue(gpu::ComputeContext& context, Geometry g, const PackedQuads& base,
-                       const PackedQuads& kernels, CombineMode mode, bool trackDenoiseSupport,
-                       float sensorS, float sensorO, bool inspectProxy, CaptureTimings* wall, CaptureTimings* device)
-    : gpu(context.device()), geometry(g), packedWords(base.size()),
-      trackSupport(mode == CombineMode::phased || (supportsCounts(mode) && trackDenoiseSupport)) {
+MergeQueue::MergeQueue(PlanesOnly, gpu::ComputeContext& context, Geometry g, CombineMode mode,
+                       bool trackDenoiseSupport, bool inspectProxy)
+    : gpu(context.device()), geometry(g), packedWords(packedWordsFor(g)),
+      trackSupport(mode == CombineMode::phased || (supportsCounts(mode) && trackDenoiseSupport)),
+      mode_(mode), inspectProxy_(inspectProxy) {
     const bool phased = mode == CombineMode::phased;
     const bool fused = phased || mode == CombineMode::rapid;
     const bool coverage = mode == CombineMode::coverage;
     checkMergeLimits(context, g, coverage || fused);
     const auto w = unsigned(g.rawHalfWidth + g.shiftX), h = unsigned(g.rawHalfHeight + g.shiftY);
-    if (base.size() != std::uint64_t(w) * h * 2 ||
-        (!fused && kernels.size() != std::uint64_t(g.kernelWidth) * g.kernelHeight * 2))
-        throw std::invalid_argument("Packed quad buffer size mismatch");
     auto pooledHalf = [&](int pw, int ph, int ch) {
         return std::static_pointer_cast<kp::Image>(gpu::pooledHalfImage(gpu, pw, ph, ch));
     };
@@ -88,34 +88,58 @@ MergeQueue::MergeQueue(gpu::ComputeContext& context, Geometry g, const PackedQua
     const bool robust = mode != CombineMode::scheduled;
     support = pooledFloat(robust ? int(w) : 1, robust ? int(h) : 1, fused ? 4 : 1);
     squaredSupport = pooledFloat(trackSupport ? int(w) : 1, trackSupport ? int(h) : 1, fused ? 4 : 1);
-    Objects writable{accumulator[1], support, squaredSupport};
+    writable_ = {accumulator[1], support, squaredSupport};
     if (!fused || phased || inspectProxy) {
         aligned = pooledHalf(int(w), int(h), 4);
-        writable.push_back(aligned);
+        writable_.push_back(aligned);
     }
     if (phased) {
         for (auto& acc : guarded) acc = pooledHalf(int(w), int(h), 4);
         guardSupport = pooledFloat(int(w), int(h), 1);
         guardSquares = pooledFloat(int(w), int(h), 1);
         alignedCoverage = pooledHalf(1, 1, 4); // Unused warp descriptor.
-        writable.insert(writable.end(), {guarded[0], guarded[1], guardSupport, guardSquares, alignedCoverage});
+        writable_.insert(writable_.end(), {guarded[0], guarded[1], guardSupport, guardSquares, alignedCoverage});
     }
     if (fused) {
         rapid = {pooledHalf(int(w), int(h), 4), pooledFloat(int(w), int(h), 4)};
-        writable.insert(writable.end(), {rapid.reference, rapid.stencil});
+        writable_.insert(writable_.end(), {rapid.reference, rapid.stencil});
     } else {
         kernelMap = pooledHalf(g.kernelWidth, g.kernelHeight, 4);
         // Unused shader ports still get valid, format-matched descriptors.
         alignedCoverage = pooledHalf(coverage ? int(w) : 1, coverage ? int(h) : 1, 4);
         laneSupport = pooledFloat(coverage ? int(w) : 1, coverage ? int(h) : 1, 4);
-        writable.insert(writable.end(), {alignedCoverage, laneSupport});
+        writable_.insert(writable_.end(), {alignedCoverage, laneSupport});
     }
-    if (fused && wall) wall->mark("allocateMergeImages");
+}
+
+MergeQueue::MergeQueue(gpu::ComputeContext& context, Geometry g, const PackedQuads& base,
+                       const PackedQuads& kernels, CombineMode mode, bool trackDenoiseSupport,
+                       float sensorS, float sensorO, bool inspectProxy, CaptureTimings* wall, CaptureTimings* device)
+    : MergeQueue(PlanesOnly{}, context, g, mode, trackDenoiseSupport, inspectProxy) {
+    if ((mode_ == CombineMode::phased || mode_ == CombineMode::rapid) && wall)
+        wall->mark("allocateMergeImages");
+    stageReference(base, kernels, sensorS, sensorO, wall, device);
+}
+
+std::shared_ptr<MergeQueue> MergeQueue::allocatePlanes(gpu::ComputeContext& context, Geometry g,
+                                                       CombineMode mode, bool trackDenoiseSupport,
+                                                       bool inspectProxy) {
+    return std::shared_ptr<MergeQueue>(new MergeQueue(PlanesOnly{}, context, g, mode, trackDenoiseSupport, inspectProxy));
+}
+
+void MergeQueue::stageReference(const PackedQuads& base, const PackedQuads& kernels,
+                                float sensorS, float sensorO, CaptureTimings* wall, CaptureTimings* device) {
+    const bool fused = mode_ == CombineMode::phased || mode_ == CombineMode::rapid;
+    const auto w = unsigned(geometry.rawHalfWidth + geometry.shiftX);
+    const auto h = unsigned(geometry.rawHalfHeight + geometry.shiftY);
+    if (base.size() != std::uint64_t(w) * h * 2 ||
+        (!fused && kernels.size() != std::uint64_t(geometry.kernelWidth) * geometry.kernelHeight * 2))
+        throw std::invalid_argument("Packed quad buffer size mismatch");
     auto sequence = gpu.sequence();
     auto stampsPtr = std::make_unique<GpuTimings>(gpu, *sequence, fused ? device : nullptr);
     GpuTimings& stamps = *stampsPtr;
     stamps.begin("referenceUpload");
-    sequence->record<kp::OpMemoryBarrier>(writable, Access{}, shaderAccess, Stage::eTopOfPipe, Stage::eComputeShader);
+    sequence->record<kp::OpMemoryBarrier>(writable_, Access{}, shaderAccess, Stage::eTopOfPipe, Stage::eComputeShader);
     // eval() below completes the transfer before the first alternate is packed.
     // Reuse the same mapped allocation instead of freeing and re-allocating it.
     slots[0].upload = std::static_pointer_cast<kp::TensorT<std::uint32_t>>(
@@ -130,8 +154,8 @@ MergeQueue::MergeQueue(gpu::ComputeContext& context, Geometry g, const PackedQua
         // storage is available for the reference tensor until the cache is frozen.
         using Tensor = shaders::rapid_tensor;
         auto tensor = tensorPass.useWorkgroups(gpu, *sequence, assets::rapid_tensor, {(w+15)/16, (h+7)/8, 1});
-        tensor.setVar(Tensor::rawHalf, {g.rawHalfWidth, g.rawHalfHeight});
-        tensor.setVar(Tensor::cfaShift, {g.shiftX, g.shiftY});
+        tensor.setVar(Tensor::rawHalf, {geometry.rawHalfWidth, geometry.rawHalfHeight});
+        tensor.setVar(Tensor::cfaShift, {geometry.shiftX, geometry.shiftY});
         tensor.setVar(Tensor::noiseS, sensorS);
         tensor.setVar(Tensor::noiseO, sensorO);
         tensor.bindInputs(Tensor::Base(accumulator[0])).writeTo(Tensor::Moments(support));
@@ -139,8 +163,8 @@ MergeQueue::MergeQueue(gpu::ComputeContext& context, Geometry g, const PackedQua
         // Freeze the guide before the ping-pong accumulator overwrites the reference.
         using Cache = shaders::rapid_cache;
         auto cache = cachePass.useWorkgroups(gpu, *sequence, assets::rapid_cache, {(w+15)/16, (h+7)/8, 1});
-        cache.setVar(Cache::rawHalf, {g.rawHalfWidth, g.rawHalfHeight});
-        cache.setVar(Cache::cfaShift, {g.shiftX, g.shiftY});
+        cache.setVar(Cache::rawHalf, {geometry.rawHalfWidth, geometry.rawHalfHeight});
+        cache.setVar(Cache::cfaShift, {geometry.shiftX, geometry.shiftY});
         cache.setVar(Cache::noiseS, sensorS);
         cache.setVar(Cache::noiseO, sensorO);
         cache.bindInputs(Cache::Base(accumulator[0]), Cache::Moments(support), Cache::Stencil(rapid.stencil))
@@ -195,14 +219,11 @@ MergeQueue::~MergeQueue() {
 
 void warmMergePlanes(const Geometry& geometry) {
     auto ctx = gpu::ComputeContext::shared();
-    const auto w = static_cast<std::size_t>(geometry.rawHalfWidth + geometry.shiftX);
-    const auto h = static_cast<std::size_t>(geometry.rawHalfHeight + geometry.shiftY);
-    PackedQuads base(w * h * 2);
-    PackedQuads kernels(static_cast<std::size_t>(geometry.kernelWidth) * geometry.kernelHeight * 2);
     // Warm both allocation shapes: phased is a superset of rapid (guarded
     // planes + rapid cache), robust covers the kernel-map/coverage planes.
+    // Allocation only: staging a fake reference would just waste a transfer.
     for (auto mode : {CombineMode::phased, CombineMode::robust}) {
-        MergeQueue queue(*ctx, geometry, base, kernels, mode);
+        auto queue = MergeQueue::allocatePlanes(*ctx, geometry, mode);
     }
 }
 
