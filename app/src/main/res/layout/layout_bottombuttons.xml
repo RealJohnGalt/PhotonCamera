@@ -79,26 +79,6 @@
                     tools:ignore="HardcodedText"
                     tools:text="Shot"/>
 
-            <!-- Burst/processing ring: plain (non-expressive) M3 indicator —
-                 a simple smooth arc instead of the Wavy morph animation. The
-                 track is transparent: the bar only ever spins indeterminately
-                 while processing, and at rest (determinate 0) nothing is
-                 drawn — no idle ring over the shutter disc. -->
-            <com.google.android.material.progressindicator.CircularProgressIndicator
-                    android:id="@+id/processing_progress_bar"
-                    style="@style/Widget.Material3.CircularProgressIndicator"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_gravity="center"
-                    android:indeterminate="false"
-                    android:max="100"
-                    tools:progress="50"
-                    app:indicatorSize="72dp"
-                    app:trackThickness="5dp"
-                    app:indicatorTrackGapSize="0dp"
-                    app:indicatorColor="?attr/colorOnPrimaryContainer"
-                    app:trackColor="@android:color/transparent" />
-
             <!-- The counter only shows mid-capture, when the shutter is
                  deactivated to the fixed dark-grey fill in every theme, so it
                  stays white instead of following the theme's
@@ -140,9 +120,12 @@
                     bindRotate="@{uimodel}"
                     />
 
+            <!-- Fixed 60dp (not match_parent): the container is 68dp so
+                 the processing ring below can encircle this white ring
+                 from outside without either being clipped. -->
             <ImageView
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
+                    android:layout_width="60dp"
+                    android:layout_height="60dp"
                     android:layout_gravity="center"
                     android:src="@drawable/ic_gallery_ring"
                     android:clickable="false"
@@ -150,6 +133,33 @@
                     android:contentDescription="@null"
                     android:importantForAccessibility="no"
                     />
+
+            <!-- Processing ring: plain (non-expressive) M3 indicator
+                 surrounding the white gallery ring from outside,
+                 OEM-style (68dp indicator vs the ring's ~59dp outer
+                 edge, entirely outside its band). It only ever spins
+                 indeterminately while processing; at rest (determinate
+                 0, transparent track) nothing is drawn and the static
+                 white ic_gallery_ring above is the idle outline. The
+                 accent follows the mode-selector pill / ready shutter
+                 disc (?attr/colorPrimaryContainer). -->
+            <com.google.android.material.progressindicator.CircularProgressIndicator
+                    android:id="@+id/processing_progress_bar"
+                    style="@style/Widget.Material3.CircularProgressIndicator"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center"
+                    android:clickable="false"
+                    android:focusable="false"
+                    android:importantForAccessibility="no"
+                    android:indeterminate="false"
+                    android:max="100"
+                    tools:progress="50"
+                    app:indicatorSize="68dp"
+                    app:trackThickness="4dp"
+                    app:indicatorTrackGapSize="0dp"
+                    app:indicatorColor="?attr/colorPrimaryContainer"
+                    app:trackColor="@android:color/transparent" />
         </FrameLayout>
     </androidx.constraintlayout.widget.ConstraintLayout>
 </layout>

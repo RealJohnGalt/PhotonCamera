@@ -2,7 +2,11 @@
 <resources>
     <dimen name="topbar_padding">0dp</dimen>
     <dimen name="viewfinder_top_padding">0dp</dimen>
-    <dimen name="gallery_button_size">60dp</dimen>
+    <!-- Side-button containers in the bottom row. 68dp (not 60dp) so the
+         processing ring can surround the 60dp white gallery ring from
+         outside; camera_switch_button_size aliases this, keeping the row
+         symmetric around the shutter. -->
+    <dimen name="gallery_button_size">68dp</dimen>
     <dimen name="bottombar_padding">0dp</dimen>
     <dimen name="shutter_button_size">80dp</dimen>
     <dimen name="arrow_size">35dp</dimen>
