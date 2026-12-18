@@ -50,7 +50,7 @@ struct LinearParameters {
     std::array<float, 3> sensorGains() const;
 };
 struct LinearSettings : LinearParameters {
-    Demosaicing demosaicing = Demosaicing::amaze;
+    Demosaicing demosaicing = Demosaicing::tca3fast;
     // Collapsed Bayer phase byte (Photon convention) when demosaicing == quad:
     // 0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR (block-grid rotation of the 2x2 CFA).
     int quadPhase = 0;
