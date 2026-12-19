@@ -44,8 +44,8 @@ final class NativePost {
         this.wideAspect = wideAspect;
         width = p.rawSize.x;
         height = p.rawSize.y;
-        rotation = p.cameraRotation;
         mirror = p.mirror;
+        rotation = PostPipeline.renderRotation(p.cameraRotation, mirror);
         // Quad frames are remosaiced to Bayer per frame before merge; post
         // treats them as ordinary Bayer (demosaic follows the user tunable).
         // sensorMode must not carry the Quad code here or linearSettings()
