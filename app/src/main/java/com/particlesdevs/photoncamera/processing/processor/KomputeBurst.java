@@ -87,7 +87,7 @@ public final class KomputeBurst {
             int mergeH = params.rawSize.y;
             String nativeStages = mergeWithTunables(mergeW, mergeH, params.cfaPattern, params.whiteLevel, params.blackLevel,
                     s/3, o/3, params.binned,
-                    (float)PhotonCamera.getSettings().mergeStrength, tuning,
+                    tuning,
                     PhotonCamera.getAppContext().getCacheDir().getAbsolutePath(), PhotonCamera.getAppContext().getAssets(), replayDiagnostics);
             for (java.nio.ByteBuffer rem : remosaicBuffers) Allocator.free(rem);
             remosaicBuffers.clear();
@@ -106,7 +106,7 @@ public final class KomputeBurst {
     }
 
     private native String mergeWithTunables(int w, int h, int cfa, int white, float[] black, double s, double o,
-            boolean binned, float strength, double[] tunables, String cache, AssetManager assets, Object replayDiagnostics);
+            boolean binned, double[] tunables, String cache, AssetManager assets, Object replayDiagnostics);
     private static native void nativeRemosaicQuad(java.nio.ByteBuffer in, int bits, boolean fp16,
             java.nio.ByteBuffer out, int w, int h, int phase, float gainR, float gainG, float gainB);
 
@@ -139,8 +139,7 @@ public final class KomputeBurst {
     }
 
     /** ESD4D writes normalized fp16. */
-    boolean outputIsF16 = true;
-    private static native void add(long burst, ByteBuffer raw, int bits, boolean fp16, float exposure,
+    boolean outputIsF16 = true;    private static native void add(long burst, ByteBuffer raw, int bits, boolean fp16, float exposure,
             int iso, long exposureNs, int x, int y, boolean binned, float[] homography);
 
     /** Remosaic one quad frame to a Bayer mosaic (single-frame path). */
@@ -292,6 +291,8 @@ public final class KomputeBurst {
         }
         DynamicNoiseStore store = DynamicNoiseStore.dynamicNoiseStore;
         ImageFrame reference = frames.get(0);
+        // A dropped result may have borrowed the last AE pair. Never train on it.
+        if (reference.frameGyro == null || !reference.frameGyro.hasSensorExposure()) return null;
         DynamicNoiseStore.NoiseEstimate n = commit
                 ? store.commitAndGet(params.noiseProfile(), reference.pair.iso,
                         s, o, reference.pair.exposure / 1e9, confidence)

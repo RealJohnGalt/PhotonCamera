@@ -78,7 +78,6 @@ struct BurstOptions {
     Esd4dTunables tunables;
     NoiseModel sensorNoise{};
     NoiseCalibration calibration;
-    float mergeStrength = 0;
     bool binned = false;
     // Optional external matcher (gyro, dense flow, or an existing atlas).
     // The callback receives normalized half-float Bayer pixels.
