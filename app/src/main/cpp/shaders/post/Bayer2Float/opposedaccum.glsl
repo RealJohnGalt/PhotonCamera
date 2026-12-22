@@ -25,7 +25,7 @@ layout(std430, binding = 2) buffer RowSums {
 
 int hlFcol(ivec2 p) {
     ivec2 ph = ivec2(CfaPattern % 2, CfaPattern / 2);
-    ivec2 f = (QuadBayer == 1) ? (((p - ph * 2) / 2) & 1) : ((p - ph) & 1);
+    ivec2 f = (QuadBayer == 1) ? ((((p / 2) & 1) + ph) & 1) : ((p - ph) & 1);
     return (f.x + f.y == 1) ? 1 : (f.x == 0 ? 0 : 2);
 }
 

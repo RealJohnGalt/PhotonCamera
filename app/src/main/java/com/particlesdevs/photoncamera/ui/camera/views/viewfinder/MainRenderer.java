@@ -408,6 +408,15 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         sharpHeight = Math.max(1, sharpHeight);
         // The blurred backdrop is drawn whenever the option is on: it fills the
         // letterbox areas and shows through the rounded-corner cutouts.
+        boolean hwRendered = false;
+        if (mRawHwEnabled) {
+            int macroW = mPendingHwW > 0 ? Math.max(2, mPendingHwW / 2) : sharpWidth;
+            int macroH = mPendingHwH > 0 ? Math.max(2, mPendingHwH / 2) : sharpHeight;
+            if (ensureHwFbo(macroW, macroH)) {
+                try { hwRendered = renderRawHw(mHwFbo, macroW, macroH); } catch (Throwable t) { hwRendered = false; }
+            }
+        }
+        mHwRendered = hwRendered;
         boolean edgeBlur = mEdgeBlurEnabled;
 
         // Blur first: both the panel backdrops and the edge backdrop sample it.
@@ -441,10 +450,25 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         // surface is the viewfinder, exactly as before.
         setViewportClamped(sharpLeft, sharpBottom, sharpWidth, sharpHeight, mViewW, mViewH);
         GLES20.glDisable(GLES20.GL_BLEND);
+        boolean drewHw = false;
+        if (hwRendered && ensureBlitProgram()) {
+            GLES20.glUseProgram(mBlitProgram);
+            GLES20.glUniform1i(uBlitTex, 0);
+            bindQuadAttributes(mBlitProgram);
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mHwFboTex);
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+            drewHw = true;
+        }
+        if (!drewHw) {
         GLES20.glUseProgram(mSharpProgram);
         GLES20.glUniformMatrix4fv(uTexRotateMatrix, 1, false, mTexRotateMatrix, 0);
         GLES20.glUniform1i(enablePeak, getPeakEnabled());
         GLES20.glUniform1i(mirror, mMirrorPreview ? 1 : 0);
+        GLES20.glUniform1f(uQuadFixEnabled, mQuadFixEnabled ? 1f : 0f);
+        if (mQuadFixEnabled && uQuadFix >= 0) {
+            GLES20.glUniformMatrix3fv(uQuadFix, 1, false, mQuadFixMatrix, 0);
+        }
         GLES20.glUniform2f(resolution, sharpWidth, sharpHeight);
         GLES20.glUniform1f(uCornerRadius, mRoundCorners ? mRoundCornerRadiusPx : 0f);
         GLES20.glUniform2f(uSharpOrigin, sharpLeft, sharpBottom);
@@ -463,6 +487,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, hTex[0]);
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+        }
         // GLES20.glFlush();
 
         // Snapshot the just-drawn sharp preview for the mode/aspect switch
@@ -574,6 +599,20 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         // Pass A: horizontal blur of the camera texture into FBO A, inside the
         // sharp rect only.
         GLES20.glDisable(GLES20.GL_BLEND);
+        if (mHwRendered) {
+            int dstX = Math.round(sharpLeft * fboScaleX);
+            int dstY = Math.round(sharpBottom * fboScaleY);
+            int dstW = Math.round(sharpWidth * fboScaleX);
+            int dstH = Math.round(sharpHeight * fboScaleY);
+            GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, mHwFbo);
+            GLES30.glBindFramebuffer(GLES30.GL_DRAW_FRAMEBUFFER, mFboA);
+            GLES20.glDisable(GLES20.GL_SCISSOR_TEST);
+            GLES30.glBlitFramebuffer(0, 0, mHwFboW, mHwFboH,
+                    dstX, dstY, dstX + dstW, dstY + dstH,
+                    GLES30.GL_COLOR_BUFFER_BIT, GLES30.GL_LINEAR);
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, mFboA);
+            // Skip the OES pass below by jumping to pass B via flag.
+        } else {
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, mFboA);
         setViewportClamped(Math.round(sharpLeft * fboScaleX), Math.round(sharpBottom * fboScaleY),
                 Math.round(sharpWidth * fboScaleX), Math.round(sharpHeight * fboScaleY),
@@ -591,6 +630,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, hTex[0]);
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+        }
 
         // Pass B: vertical blur of FBO A into FBO B.
         drawFboBlur(mFboB, mBlurTexA, 0f, fboOffsetY);
@@ -693,6 +733,51 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private int mirror;
     private int resolution;
 
+    // HAL preview color correction for QUAD CFA modes (all four phases):
+    // the HAL demosaics quad streams as Bayer, leaving a phase-dependent cast.
+    private volatile boolean mQuadFixEnabled;
+    private volatile float[] mQuadFixMatrix = new float[]{1, 0, 0, 0, 1, 0, 0, 0, 1};
+    private int uQuadFixEnabled;
+    private int uQuadFix;
+
+    // Meitu-style RAW viewfinder: zero-copy AHardwareBuffer -> EGLImage texture,
+    // GPU unpack + 2x2 quad reduction + Bayer demosaic at display resolution.
+    static {
+        try { System.loadLibrary("ncnnMl"); } catch (Throwable ignored) {}
+    }
+    private native int nativeTextureFromHardwareBuffer(android.hardware.HardwareBuffer hb, int existingTex);
+    private volatile boolean mRawHwEnabled;
+    private volatile int mRawHwPhase;
+    private volatile float mRawHwBlack = 64f;
+    private volatile float mRawHwWhite = 1023f;
+    private volatile float[] mRawHwWB = new float[]{1f, 1f, 1f};
+    private volatile float[] mRawHwBlack3 = new float[]{64f, 64f, 64f};
+    private volatile float[] mRawHwCCM = new float[]{1,0,0, 0,1,0, 0,0,1};
+    private volatile int mRawHwRotationDeg;
+    private volatile android.hardware.HardwareBuffer mPendingHwBuffer;
+    private volatile int mPendingHwW, mPendingHwH, mPendingHwFmt = -1;
+    private int mRawHwTex;
+    private int mRawHwProgram;
+    private int mRawHwProgramFmt = -1;
+    private int uVfRaw, uVfRawSize, uVfTexSize, uVfPhase, uVfBlack, uVfWhite, uVfWB, uVfRot, uVfMirror, uVfCCM;
+    private int uVfShading, uVfShadingOn, uVfShadingGrid;
+    private int mBayerFbo, mBayerTex, mBayerW, mBayerH;
+    private int mReduceProgram, mReduceFmt = -1;
+    private int uRedRaw, uRedRawSize, uRedTexSize, uRedPhase, uRedBlack, uRedWhite, uRedWB;
+    private int uVfBayer, uVfBayerSize;
+    private volatile int mHwConfigVersion;
+    private int mRenderedConfigVersion = -1;
+    private boolean mHwFboValid;
+    private int mRawHwTexFmt = -1;
+    private long mPerfAccumNs;
+    private int mPerfCount;
+    private int mShadingTex;
+    private volatile float[] mPendingShading;
+    private volatile int mPendingShadingCols, mPendingShadingRows;
+    private int mHwFbo, mHwFboTex, mHwFboW, mHwFboH;
+    private int mBlitProgram, uBlitTex;
+    private boolean mHwRendered;
+
     @Override
     public void onSurfaceCreated(GL10 gl, EGLConfig config) {
         // The EGL context is fresh: drop any GL resources from the previous one.
@@ -707,6 +792,13 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
 
         // Program names are context-local; the old ones died with the context.
         mSharpProgram = 0;
+        mRawHwTex = 0;
+        mShadingTex = 0;
+        mHwFbo = 0; mHwFboTex = 0; mHwFboW = 0; mHwFboH = 0; mBlitProgram = 0;
+        mBayerFbo = 0; mBayerTex = 0; mBayerW = 0; mBayerH = 0; mReduceProgram = 0; mReduceFmt = -1;
+        mHwFboValid = false; mRenderedConfigVersion = -1; mRawHwTexFmt = -1;
+        mRawHwProgram = 0;
+        mRawHwProgramFmt = -1;
         mBlurOesProgram = 0;
         mBlur2dProgram = 0;
         mPanelBlurProgram = 0;
@@ -743,6 +835,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
                 uSharpOrigin = GLES20.glGetUniformLocation(mSharpProgram, "uSharpOrigin");
                 uSnapshotAlpha = GLES20.glGetUniformLocation(mSharpProgram, "uSnapshotAlpha");
                 uSnapshotSampler = GLES20.glGetUniformLocation(mSharpProgram, "sSnapshot");
+                uQuadFixEnabled = GLES20.glGetUniformLocation(mSharpProgram, "uQuadFixEnabled");
+                uQuadFix = GLES20.glGetUniformLocation(mSharpProgram, "uQuadFix");
                 // The snapshot sampler must live on its own texture unit: two
                 // sampler types sharing a unit makes the driver reject the draw
                 // (the sharp pass would silently stop rendering, leaving only
@@ -1106,6 +1200,258 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             return 0;
         }
         return program;
+    }
+
+    /** Enables the HAL quad color correction in the sharp preview pass. */
+    public void setQuadColorFix(boolean enabled, float[] columnMajorMatrix) {
+        mQuadFixEnabled = enabled;
+        if (columnMajorMatrix != null && columnMajorMatrix.length >= 9) {
+            mQuadFixMatrix = columnMajorMatrix.clone();
+        }
+    }
+
+    /** Configures the zero-copy RAW quad viewfinder (QUAD overrides only). */
+    public void setRawQuadHwViewfinder(boolean enabled, int phaseByte, float black, float white,
+                                       float[] wb, int rotationDeg) {
+        mRawHwEnabled = enabled;
+        mRawHwPhase = phaseByte;
+        mRawHwBlack = black;
+        mRawHwWhite = white;
+        if (wb != null && wb.length >= 3) mRawHwWB = wb.clone();
+        mRawHwRotationDeg = ((rotationDeg % 360) + 360) % 360;
+        mHwConfigVersion++;
+    }
+
+    /** Per-channel black levels + CCM (column-major) for the RAW quad viewfinder. */
+    public void setRawQuadHwColor(float[] black3, float[] ccmColumnMajor) {
+        mHwConfigVersion++;
+        if (black3 != null && black3.length >= 3) mRawHwBlack3 = black3.clone();
+        if (ccmColumnMajor != null && ccmColumnMajor.length >= 9) mRawHwCCM = ccmColumnMajor.clone();
+    }
+
+    /** Queues a lens shading gain map (RGBA per texel, row-major) for upload. */
+    public void queueShadingMap(float[] rgbaGains, int cols, int rows) {
+        mHwConfigVersion++;
+        mPendingShadingCols = cols;
+        mPendingShadingRows = rows;
+        mPendingShading = rgbaGains;
+    }
+
+    /** Queues a HardwareBuffer (ownership transfers; closed after EGL upload). */
+    public void queueRawHardwareBuffer(android.hardware.HardwareBuffer hb, int width, int height, int shaderFmt) {
+        android.hardware.HardwareBuffer old = mPendingHwBuffer;
+        mPendingHwW = width;
+        mPendingHwH = height;
+        mPendingHwFmt = shaderFmt;
+        mPendingHwBuffer = hb;
+        if (old != null && old != hb) {
+            try { old.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private boolean ensureHwFbo(int w, int h) {
+        if (mHwFbo != 0 && mHwFboW == w && mHwFboH == h) return true;
+        if (mHwFboTex != 0) { GLES20.glDeleteTextures(1, new int[]{mHwFboTex}, 0); mHwFboTex = 0; }
+        if (mHwFbo != 0) { GLES20.glDeleteFramebuffers(1, new int[]{mHwFbo}, 0); mHwFbo = 0; }
+        int[] tex = new int[1];
+        GLES20.glGenTextures(1, tex, 0);
+        mHwFboTex = tex[0];
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mHwFboTex);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+        GLES30.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, w, h, 0,
+                GLES30.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null);
+        int[] fbo = new int[1];
+        GLES30.glGenFramebuffers(1, fbo, 0);
+        mHwFbo = fbo[0];
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, mHwFbo);
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+                GLES20.GL_TEXTURE_2D, mHwFboTex, 0);
+        int status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER);
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
+        if (status != GLES30.GL_FRAMEBUFFER_COMPLETE) return false;
+        mHwFboW = w; mHwFboH = h;
+        mHwFboValid = false;
+        return true;
+    }
+
+    private boolean ensureBlitProgram() {
+        if (mBlitProgram != 0) return true;
+        mBlitProgram = loadShader(loadAsset("shaders/preview/vfquad_vs.glsl"),
+                loadAsset("shaders/preview/blit_fs.glsl"));
+        if (mBlitProgram != 0) {
+            uBlitTex = GLES20.glGetUniformLocation(mBlitProgram, "uTex");
+        }
+        return mBlitProgram != 0;
+    }
+
+    private boolean ensureReduceProgram(int fmt) {
+        if (mReduceProgram != 0 && mReduceFmt == fmt) return true;
+        if (mReduceProgram != 0) {
+            GLES20.glDeleteProgram(mReduceProgram);
+            mReduceProgram = 0;
+        }
+        String vs = loadAsset("shaders/preview/vfquad_vs.glsl");
+        String fs = loadAsset("shaders/preview/vfquad_reduce_fs.glsl");
+        if (fmt == 2) fs = "#define RAW16 1\n" + fs;
+        mReduceProgram = loadShader(vs, fs);
+        mReduceFmt = fmt;
+        if (mReduceProgram == 0) return false;
+        uRedRaw = GLES20.glGetUniformLocation(mReduceProgram, "uRaw");
+        uRedRawSize = GLES20.glGetUniformLocation(mReduceProgram, "uRawSize");
+        uRedTexSize = GLES20.glGetUniformLocation(mReduceProgram, "uTexSize");
+        uRedPhase = GLES20.glGetUniformLocation(mReduceProgram, "uQuadPhase");
+        uRedBlack = GLES20.glGetUniformLocation(mReduceProgram, "uBlack");
+        uRedWhite = GLES20.glGetUniformLocation(mReduceProgram, "uWhite");
+        uRedWB = GLES20.glGetUniformLocation(mReduceProgram, "uWB");
+        return true;
+    }
+
+    private boolean ensureDemosaicProgram() {
+        if (mRawHwProgram != 0) return true;
+        mRawHwProgram = loadShader(loadAsset("shaders/preview/vfquad_vs.glsl"),
+                loadAsset("shaders/preview/vfquad_fs.glsl"));
+        if (mRawHwProgram == 0) return false;
+        uVfBayer = GLES20.glGetUniformLocation(mRawHwProgram, "uBayer");
+        uVfBayerSize = GLES20.glGetUniformLocation(mRawHwProgram, "uBayerSize");
+        uVfPhase = GLES20.glGetUniformLocation(mRawHwProgram, "uQuadPhase");
+        uVfCCM = GLES20.glGetUniformLocation(mRawHwProgram, "uCCM");
+        uVfShading = GLES20.glGetUniformLocation(mRawHwProgram, "uShading");
+        uVfShadingOn = GLES20.glGetUniformLocation(mRawHwProgram, "uShadingOn");
+        uVfShadingGrid = GLES20.glGetUniformLocation(mRawHwProgram, "uShadingGrid");
+        uVfRot = GLES20.glGetUniformLocation(mRawHwProgram, "uRot");
+        uVfMirror = GLES20.glGetUniformLocation(mRawHwProgram, "uMirror");
+        return true;
+    }
+
+    private boolean ensureBayerFbo(int w, int h) {
+        if (mBayerFbo != 0 && mBayerW == w && mBayerH == h) return true;
+        if (mBayerTex != 0) { GLES20.glDeleteTextures(1, new int[]{mBayerTex}, 0); mBayerTex = 0; }
+        if (mBayerFbo != 0) { GLES20.glDeleteFramebuffers(1, new int[]{mBayerFbo}, 0); mBayerFbo = 0; }
+        int[] tex = new int[1];
+        GLES20.glGenTextures(1, tex, 0);
+        mBayerTex = tex[0];
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mBayerTex);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+        GLES30.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, w, h, 0,
+                GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, null);
+        int[] fbo = new int[1];
+        GLES30.glGenFramebuffers(1, fbo, 0);
+        mBayerFbo = fbo[0];
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, mBayerFbo);
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+                GLES20.GL_TEXTURE_2D, mBayerTex, 0);
+        int status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER);
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
+        if (status != GLES30.GL_FRAMEBUFFER_COMPLETE) return false;
+        mBayerW = w; mBayerH = h;
+        return true;
+    }
+
+    private boolean renderRawHw(int targetFbo, int vw, int vh) {
+        long t0 = System.nanoTime();
+        boolean consumedNew = false;
+        android.hardware.HardwareBuffer hb = mPendingHwBuffer;
+        if (hb != null) {
+            mPendingHwBuffer = null;
+            int fmt = mPendingHwFmt;
+            int tex = 0;
+            try {
+                int existing = (fmt == mRawHwTexFmt) ? mRawHwTex : 0;
+                tex = nativeTextureFromHardwareBuffer(hb, existing);
+            } catch (Throwable t) {
+                android.util.Log.i("RawQuadVf", "native tex failed: " + t);
+            }
+            try { hb.close(); } catch (Throwable ignored) {}
+            if (tex != 0) {
+                if (fmt != mRawHwTexFmt && mRawHwTex != 0 && tex != mRawHwTex) {
+                    GLES20.glDeleteTextures(1, new int[]{mRawHwTex}, 0);
+                }
+                mRawHwTex = tex;
+                mRawHwTexFmt = fmt;
+                consumedNew = true;
+            }
+        }
+        if (mRawHwTex == 0 || mPendingHwFmt < 0) return false;
+        if (!consumedNew && mHwFboValid && mRenderedConfigVersion == mHwConfigVersion && mHwFboW == vw && mHwFboH == vh) {
+            return true;
+        }
+        int fmt = mPendingHwFmt;
+        int macroW = Math.max(2, mPendingHwW / 2);
+        int macroH = Math.max(2, mPendingHwH / 2);
+        if (!ensureBayerFbo(macroW, macroH)) return false;
+        if (!ensureReduceProgram(fmt) || !ensureDemosaicProgram()) return false;
+        // Pass 1: RAW -> Bayer (macro res) into mBayerFbo.
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, mBayerFbo);
+        GLES20.glViewport(0, 0, macroW, macroH);
+        GLES20.glDisable(GLES20.GL_BLEND);
+        GLES20.glUseProgram(mReduceProgram);
+        GLES20.glUniform1i(uRedRaw, 0);
+        GLES20.glUniform2f(uRedRawSize, mPendingHwW, mPendingHwH);
+        float texW = fmt == 2 ? mPendingHwW : mPendingHwW * 1.25f;
+        GLES20.glUniform2f(uRedTexSize, texW, mPendingHwH);
+        GLES20.glUniform1i(uRedPhase, mRawHwPhase);
+        float[] blk3 = mRawHwBlack3;
+        GLES20.glUniform3f(uRedBlack, blk3[0], blk3[1], blk3[2]);
+        GLES20.glUniform1f(uRedWhite, mRawHwWhite);
+        float[] wb = mRawHwWB;
+        GLES20.glUniform3f(uRedWB, wb[0], wb[1], wb[2]);
+        bindQuadAttributes(mReduceProgram);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mRawHwTex);
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+        // Pass 2: Bayer demosaic -> target FBO (macro res, = vw/vh here).
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, targetFbo);
+        GLES20.glViewport(0, 0, vw, vh);
+        GLES20.glUseProgram(mRawHwProgram);
+        GLES20.glUniform1i(uVfBayer, 0);
+        GLES20.glUniform2f(uVfBayerSize, macroW, macroH);
+        GLES20.glUniform1i(uVfPhase, mRawHwPhase);
+        if (uVfCCM >= 0) GLES20.glUniformMatrix3fv(uVfCCM, 1, false, mRawHwCCM, 0);
+        GLES20.glUniform1i(uVfRot, (mRawHwRotationDeg / 90) & 3);
+        GLES20.glUniform1f(uVfMirror, mMirrorPreview ? 1f : 0f);
+        float[] shading = mPendingShading;
+        if (shading != null) {
+            mPendingShading = null;
+            if (mShadingTex == 0) {
+                int[] tex = new int[1];
+                GLES20.glGenTextures(1, tex, 0);
+                mShadingTex = tex[0];
+            }
+            GLES20.glActiveTexture(GLES30.GL_TEXTURE1);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mShadingTex);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+            java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocateDirect(shading.length * 4)
+                    .order(java.nio.ByteOrder.nativeOrder());
+            buf.asFloatBuffer().put(shading);
+            buf.position(0);
+            GLES30.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES30.GL_RGBA32F,
+                    mPendingShadingCols, mPendingShadingRows, 0,
+                    GLES30.GL_RGBA, GLES20.GL_FLOAT, buf);
+        }
+        if (mShadingTex != 0) {
+            GLES20.glUniform1f(uVfShadingOn, 1f);
+            GLES20.glUniform2f(uVfShadingGrid, mPendingShadingCols, mPendingShadingRows);
+        } else {
+            GLES20.glUniform1f(uVfShadingOn, 0f);
+        }
+        if (uVfShading >= 0) GLES20.glUniform1i(uVfShading, 1);
+        bindQuadAttributes(mRawHwProgram);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mBayerTex);
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
+        mHwFboValid = true;
+        mRenderedConfigVersion = mHwConfigVersion;
+        return true;
     }
 
     public void setMirror(boolean mirrorPreview) {

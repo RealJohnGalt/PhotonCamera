@@ -1,0 +1,262 @@
+// Zero-copy AHardwareBuffer -> GL texture for the RAW quad viewfinder.
+// Called on the GL thread; the returned texture is owned by the caller.
+#include <jni.h>
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
+#include <android/hardware_buffer.h>
+#include <android/log.h>
+#include <dlfcn.h>
+#include "../packedRaw.hpp"
+#include <vector>
+#include <cstring>
+#include <cmath>
+
+// Declared in hardware_buffer.h only for newer API levels; resolve directly.
+extern "C" AHardwareBuffer* AHardwareBuffer_fromHardwareBuffer(JNIEnv* env, jobject hardwareBuffer);
+
+#define LOG_TAG "HwBufferTex"
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_MainRenderer_nativeTextureFromHardwareBuffer(
+        JNIEnv* env, jobject /*thiz*/, jobject hardwareBuffer, jint existingTex) {
+    if (!hardwareBuffer) return 0;
+    AHardwareBuffer* buffer = AHardwareBuffer_fromHardwareBuffer(env, hardwareBuffer);
+    if (!buffer) {
+        LOGE("AHardwareBuffer_fromHardwareBuffer failed");
+        return 0;
+    }
+    EGLDisplay display = eglGetCurrentDisplay();
+    if (display == EGL_NO_DISPLAY) {
+        LOGE("no current EGL display");
+        return 0;
+    }
+    auto pGetNativeClientBuffer = reinterpret_cast<PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC>(
+            eglGetProcAddress("eglGetNativeClientBufferANDROID"));
+    auto pCreateImage = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(
+            eglGetProcAddress("eglCreateImageKHR"));
+    auto pDestroyImage = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(
+            eglGetProcAddress("eglDestroyImageKHR"));
+    if (!pGetNativeClientBuffer || !pCreateImage || !pDestroyImage) {
+        LOGE("EGL extensions missing");
+        return 0;
+    }
+    EGLClientBuffer nativeBuf = pGetNativeClientBuffer(buffer);
+    if (!nativeBuf) {
+        LOGE("eglGetNativeClientBufferANDROID failed");
+        return 0;
+    }
+    const EGLint attrs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
+    EGLImageKHR image = pCreateImage(display, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID,
+                                     nativeBuf, attrs);
+    if (!image || image == EGL_NO_IMAGE_KHR) {
+        LOGE("eglCreateImageKHR failed: 0x%x", eglGetError());
+        return 0;
+    }
+    GLuint tex = static_cast<GLuint>(existingTex);
+    if (tex == 0) glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    auto pTarget = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
+            eglGetProcAddress("glEGLImageTargetTexture2DOES"));
+    if (!pTarget) {
+        pTarget = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
+                eglGetProcAddress("glEGLImageTargetTexture2D"));
+    }
+    if (!pTarget) {
+        void* h = dlopen("libGLESv2.so", RTLD_NOW);
+        if (h) pTarget = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
+                dlsym(h, "glEGLImageTargetTexture2DOES"));
+    }
+    if (!pTarget) {
+        static bool logged = false;
+        if (!logged) { logged = true; LOGE("glEGLImageTargetTexture2D missing"); }
+        pDestroyImage(display, image);
+        glDeleteTextures(1, &tex);
+        return 0;
+    }
+    pTarget(GL_TEXTURE_2D, image);
+    const GLenum err = glGetError();
+    pDestroyImage(display, image);
+    if (err != GL_NO_ERROR) {
+        LOGE("glEGLImageTargetTexture2D failed: 0x%x", err);
+        glDeleteTextures(1, &tex);
+        return 0;
+    }
+    return static_cast<jint>(tex);
+}
+
+static inline float halfToFloatH(uint16_t h) {
+    int exp = (h >> 10) & 31;
+    if (!exp) return float(h & 1023) * 0x1p-24f;
+    uint32_t raw = (uint32_t(h & 0x8000) << 16) | (uint32_t(exp + 112) << 23) | (uint32_t(h & 1023) << 13);
+    float v;
+    std::memcpy(&v, &raw, sizeof(v));
+    return v;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemosaicQuad(
+        JNIEnv* env, jclass /*clazz*/, jobject inBuffer, jint bits, jboolean fp16,
+        jobject outBuffer, jint w, jint h, jint phase) {
+    const uint8_t* src = static_cast<const uint8_t*>(env->GetDirectBufferAddress(inBuffer));
+    uint16_t* out = static_cast<uint16_t*>(env->GetDirectBufferAddress(outBuffer));
+    if (!src || !out || w < 4 || h < 4) return;
+    const int pixels = w * h;
+    static std::vector<uint16_t> unpacked;
+    unpacked.resize(pixels);
+    if (fp16) {
+        const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src);
+        #pragma omp parallel for schedule(static)
+        for (int p = 0; p < pixels; p++) {
+            float v = halfToFloatH(s16[p]) * 1023.f;
+            unpacked[p] = static_cast<uint16_t>(v <= 0.f ? 0 : v >= 1023.f ? 1023 : int(v + 0.5f));
+        }
+    } else if (bits > 0) {
+        photon::unpackSensorSamples(src, unpacked.data(), pixels, bits);
+    } else {
+        const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src);
+        std::memcpy(unpacked.data(), s16, pixels * sizeof(uint16_t));
+    }
+    // Coarse+detail remosaic (two-scale, cf. patent claim-10 structure):
+    // coarse RGB from macro block-mean planes bilinearly upsampled; detail =
+    // per-sample residuals (quad - coarse) interpolated over each channel's
+    // sample lattice. Output Bayer samples from the reconstructed RGB.
+    const int mw = w / 2, mh = h / 2;
+    const int px = phase & 1, py = (phase >> 1) & 1;
+    auto macroColor = [&](int mx, int my) {
+        int fx = (mx & 1) ^ px, fy = (my & 1) ^ py;
+        return (fx + fy == 1) ? 1 : (fx == 0 ? 0 : 2);
+    };
+    std::vector<float> Mblk(mw * mh);
+    #pragma omp parallel for schedule(static)
+    for (int my = 0; my < mh; my++) {
+        for (int mx = 0; mx < mw; mx++) {
+            int p00 = (2 * my) * w + 2 * mx;
+            Mblk[my * mw + mx] = 0.25f * (float(unpacked[p00]) + float(unpacked[p00 + 1]) +
+                                          float(unpacked[p00 + w]) + float(unpacked[p00 + w + 1]));
+        }
+    }
+    const int gw = mw / 2, gh = mh / 2;
+    auto upsampleSub = [&](const std::vector<float>& sub, int ox, int oy, float x, float y) -> float {
+        float u = (x - (2.f * ox + 0.5f)) * 0.25f;
+        float v = (y - (2.f * oy + 0.5f)) * 0.25f;
+        int iu = int(std::floor(u)), iv = int(std::floor(v));
+        iu = iu < 0 ? 0 : (iu > gw - 2 ? gw - 2 : iu);
+        iv = iv < 0 ? 0 : (iv > gh - 2 ? gh - 2 : iv);
+        float fu = u - iu, fv = v - iv;
+        if (fu < 0.f) fu = 0.f; else if (fu > 1.f) fu = 1.f;
+        if (fv < 0.f) fv = 0.f; else if (fv > 1.f) fv = 1.f;
+        auto at = [&](int i, int j) -> float {
+            i = i < 0 ? 0 : (i >= gh ? gh - 1 : i);
+            j = j < 0 ? 0 : (j >= gw ? gw - 1 : j);
+            return sub[i * gw + j];
+        };
+        float top = at(iv, iu) * (1 - fu) + at(iv, iu + 1) * fu;
+        float bot = at(iv + 1, iu) * (1 - fu) + at(iv + 1, iu + 1) * fu;
+        return top * (1 - fv) + bot * fv;
+    };
+    std::vector<float> subR(gw * gh), subB(gw * gh), subG1(gw * gh), subG2(gw * gh);
+    for (int j = 0; j < gh; j++) {
+        for (int i = 0; i < gw; i++) {
+            subR[j * gw + i] = Mblk[(2 * j + py) * mw + (2 * i + px)];
+            subB[j * gw + i] = Mblk[(2 * j + (py ^ 1)) * mw + (2 * i + (px ^ 1))];
+            subG1[j * gw + i] = Mblk[(2 * j + py) * mw + (2 * i + (px ^ 1))];
+            subG2[j * gw + i] = Mblk[(2 * j + (py ^ 1)) * mw + (2 * i + px)];
+        }
+    }
+    // Coarse RGB planes (full res, separable output channels computed on fly below)
+    std::vector<float> coarseR(pixels), coarseG(pixels), coarseB(pixels);
+    #pragma omp parallel for schedule(static)
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            int p = y * w + x;
+            coarseR[p] = upsampleSub(subR, px, py, float(x), float(y));
+            coarseB[p] = upsampleSub(subB, px ^ 1, py ^ 1, float(x), float(y));
+            coarseG[p] = 0.5f * (upsampleSub(subG1, px ^ 1, py, float(x), float(y)) +
+                                 upsampleSub(subG2, px, py ^ 1, float(x), float(y)));
+        }
+    }
+    // Residuals at quad sample positions
+    std::vector<float> resid(pixels, 0.f);
+    #pragma omp parallel for schedule(static)
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            int p = y * w + x;
+            int ch = macroColor(x >> 1, y >> 1);
+            float c0 = ch == 0 ? coarseR[p] : (ch == 1 ? coarseG[p] : coarseB[p]);
+            resid[p] = float(unpacked[p]) - c0;
+        }
+    }
+    auto sampleCoord = [&](float t, int o) -> float {
+        int i = int(std::floor((t - 2.f * o) / 4.f));
+        float d = t - (4.f * i + 2.f * o);
+        return 2.f * i + (d <= 0.f ? 0.f : d <= 1.f ? d : 1.f + (d - 1.f) / 3.f);
+    };
+    auto interpResid = [&](int ox, int oy, float x, float y) -> float {
+        float u = sampleCoord(x, ox), v = sampleCoord(y, oy);
+        int iu = int(std::floor(u)), iv = int(std::floor(v));
+        iu = iu < 0 ? 0 : (iu > mw - 2 ? mw - 2 : iu);
+        iv = iv < 0 ? 0 : (iv > mh - 2 ? mh - 2 : iv);
+        float fu = u - iu, fv = v - iv;
+        if (fu < 0.f) fu = 0.f; else if (fu > 1.f) fu = 1.f;
+        if (fv < 0.f) fv = 0.f; else if (fv > 1.f) fv = 1.f;
+        auto at = [&](int si, int sj) -> float {
+            int bx = 4 * (si >> 1) + 2 * ox + (si & 1);
+            int by = 4 * (sj >> 1) + 2 * oy + (sj & 1);
+            bx = bx < 0 ? 0 : (bx >= w ? w - 1 : bx);
+            by = by < 0 ? 0 : (by >= h ? h - 1 : by);
+            return resid[by * w + bx];
+        };
+        float top = at(iu, iv) * (1 - fu) + at(iu + 1, iv) * fu;
+        float bot = at(iu, iv + 1) * (1 - fu) + at(iu + 1, iv + 1) * fu;
+        return top * (1 - fv) + bot * fv;
+    };
+    // Residual soft-clipping: limit detail to a multiple of the frame noise
+    // sigma plus local coarse gradient, so isolated outlier residuals at
+    // hard edges cannot stamp dark/light pixels into the mosaic.
+    float residSigma = 0.f;
+    {
+        std::vector<float> samples;
+        samples.reserve(1u << 18);
+        for (int y = 0; y < h; y += 16)
+            for (int x = 0; x < w; x += 16)
+                samples.push_back(std::abs(resid[y * w + x]));
+        if (!samples.empty()) {
+            size_t mid = samples.size() / 2;
+            std::nth_element(samples.begin(), samples.begin() + mid, samples.end());
+            residSigma = samples[mid] / 0.6745f;
+            if (residSigma > 32.f) residSigma = 32.f;
+        }
+    }
+    auto clipDetail = [&](float d, int x, int y) -> float {
+        int xm = x > 0 ? x - 1 : 0, xp = x < w - 1 ? x + 1 : w - 1;
+        int ym = y > 0 ? y - 1 : 0, yp = y < h - 1 ? y + 1 : h - 1;
+        float gx = std::abs(coarseG[y * w + xp] - coarseG[y * w + xm]);
+        float gy = std::abs(coarseG[yp * w + x] - coarseG[ym * w + x]);
+        float L = 3.f * residSigma + 0.75f * std::max(gx, gy);
+        if (L < 1e-3f) return d;
+        return L * std::tanh(d / L);
+    };
+    #pragma omp parallel for schedule(static)
+    for (int y = 0; y < h; y++) {
+        const int fy = (y & 1) ^ py;
+        uint16_t* orow = &out[y * w];
+        for (int x = 0; x < w; x++) {
+            int fx = (x & 1) ^ px;
+            int ch = (fx + fy == 1) ? 1 : (fx == 0 ? 0 : 2);
+            float v;
+            if (ch == 0) v = coarseR[y * w + x] + clipDetail(0.8f * interpResid(px, py, float(x), float(y)), x, y);
+            else if (ch == 2) v = coarseB[y * w + x] + clipDetail(0.8f * interpResid(px ^ 1, py ^ 1, float(x), float(y)), x, y);
+            else v = coarseG[y * w + x] + clipDetail(0.5f * (interpResid(px ^ 1, py, float(x), float(y)) +
+                                                  interpResid(px, py ^ 1, float(x), float(y))), x, y);
+            int ivv = int(v + 0.5f);
+            orow[x] = static_cast<uint16_t>(ivv <= 0 ? 0 : ivv >= 65535 ? 65535 : ivv);
+        }
+    }
+}

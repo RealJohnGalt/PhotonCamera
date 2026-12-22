@@ -16,6 +16,7 @@ import com.particlesdevs.photoncamera.util.Log;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
 
 /** Collects either the rolling preview window or an on-press burst at the sensor's FPS cap. */
 final class ZslCapture {
@@ -31,6 +32,9 @@ final class ZslCapture {
     private final ArrayDeque<Image> images = new ArrayDeque<>();
     private volatile boolean awaitingRefill;
     private volatile OnDemandBurst active;
+    // Optional observer for each acquired frame (quad HW viewfinder tap).
+    // Must not close or retain the image; ownership stays with the ring.
+    private volatile Consumer<Image> previewTap;
 
     ZslCapture(Listener listener, Runnable onAbort, Runnable onRefill) {
         this.listener = listener;
@@ -40,6 +44,10 @@ final class ZslCapture {
 
     boolean awaitingRefill() {
         return awaitingRefill;
+    }
+
+    void setPreviewTap(Consumer<Image> tap) {
+        previewTap = tap;
     }
 
     void clear() {
@@ -66,10 +74,20 @@ final class ZslCapture {
         try {
             image = reader.acquireNextImage();
         } catch (IllegalStateException unavailable) {
-            // A large burst can still be copying when the preview refills. Retry next callback.
-            return;
+            // Reader exhausted (ring + in-flight burst frames hit maxImages):
+            // evict the oldest buffered frame and retry once.
+            synchronized (images) {
+                if (!images.isEmpty()) images.removeFirst().close();
+            }
+            try {
+                image = reader.acquireNextImage();
+            } catch (IllegalStateException e) {
+                return;
+            }
         }
         if (image == null) return;
+        Consumer<Image> tap = previewTap;
+        if (tap != null) tap.accept(image);
         if (onDemand) {
             OnDemandBurst burst = active;
             if (burst == null) {
