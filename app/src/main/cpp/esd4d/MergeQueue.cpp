@@ -63,17 +63,27 @@ auto stageRead(kp::Manager& gpu, kp::Sequence& sequence, const MergeImage& image
 void betweenDispatches(kp::Sequence& sequence, const Objects& images) {
     sequence.record<kp::OpMemoryBarrier>(images, shaderAccess, shaderAccess, Stage::eComputeShader, Stage::eComputeShader);
 }
+template <class Shader>
+void convertAccumulator(kp::Manager& gpu, kp::Sequence& sequence, gpu::ShaderAsset<Shader> asset,
+                        const MergeImage& input, const MergeImage& output) {
+    const auto w = input->getX(), h = input->getY();
+    TensorPass pass;
+    auto convert = pass.useProgram(gpu, sequence, asset, w, h);
+    convert.setVar(Shader::extent, {int(w), int(h)});
+    convert.bindInputs(Shader::Input(input)).writeTo(Shader::Output(output));
+}
 } // namespace
 
 MergeQueue::MergeQueue(gpu::ComputeContext& context, Geometry g, const PackedQuads& base,
                        const PackedQuads& kernels, CombineMode mode, bool trackDenoiseSupport,
-                       float sensorS, float sensorO, CaptureTimings* wall, CaptureTimings* device)
+                       float sensorS, float sensorO, CaptureTimings* wall, CaptureTimings* device, bool extended)
     : gpu(context.device()), geometry(g), packedWords(base.size()),
-      trackSupport(mode == CombineMode::phased || (supportsCounts(mode) && trackDenoiseSupport)) {
+      trackSupport(mode == CombineMode::phased || (supportsCounts(mode) && trackDenoiseSupport)),
+      extendedPrecision(extended) {
     const bool phased = mode == CombineMode::phased;
     const bool fused = phased || mode == CombineMode::rapid;
     const bool coverage = mode == CombineMode::coverage;
-    checkMergeLimits(context, g, coverage || fused);
+    checkMergeLimits(context, g, coverage || fused || extendedPrecision);
     const auto w = unsigned(g.rawHalfWidth + g.shiftX), h = unsigned(g.rawHalfHeight + g.shiftY);
     if (base.size() != std::uint64_t(w) * h * 2 ||
         (!fused && kernels.size() != std::uint64_t(g.kernelWidth) * g.kernelHeight * 2))
@@ -84,15 +94,20 @@ MergeQueue::MergeQueue(gpu::ComputeContext& context, Geometry g, const PackedQua
     auto pooledFloat = [&](int pw, int ph, int ch) {
         return std::static_pointer_cast<kp::Image>(gpu::pooledFloatImage(gpu, pw, ph, ch));
     };
-    for (auto& acc : accumulator) acc = pooledHalf(int(w), int(h), 4);
+    // extendedPrecision accumulators are RGBA32F, others RGBA16F (upstream).
+    auto estimate = [&] {
+        return extendedPrecision ? pooledFloat(int(w), int(h), 4) : pooledHalf(int(w), int(h), 4);
+    };
+    for (auto& acc : accumulator) acc = estimate();
     const bool robust = mode != CombineMode::scheduled;
     support = pooledFloat(robust ? int(w) : 1, robust ? int(h) : 1, fused ? 4 : 1);
     squaredSupport = pooledFloat(trackSupport ? int(w) : 1, trackSupport ? int(h) : 1, fused ? 4 : 1);
     // Rapid writes its comparison proxy here. Phased reuses it for the guarded warp.
     aligned = pooledHalf(int(w), int(h), 4);
     Objects writable{accumulator[1], support, squaredSupport, aligned};
+    if (extendedPrecision) writable.push_back(accumulator[0]);
     if (phased) {
-        for (auto& acc : guarded) acc = pooledHalf(int(w), int(h), 4);
+        for (auto& acc : guarded) acc = estimate();
         guardSupport = pooledFloat(int(w), int(h), 1);
         guardSquares = pooledFloat(int(w), int(h), 1);
         alignedCoverage = pooledHalf(1, 1, 4); // Unused warp descriptor.
@@ -119,7 +134,14 @@ MergeQueue::MergeQueue(gpu::ComputeContext& context, Geometry g, const PackedQua
     slots[0].upload = std::static_pointer_cast<kp::TensorT<std::uint32_t>>(
         gpu::pooledHostWords(gpu, base.size()));
     std::memcpy(slots[0].upload->data(), base.data(), base.size() * sizeof(std::uint32_t));
-    sequence->record(std::make_shared<StagedImageCopy>(accumulator[0], slots[0].upload, StagedImageCopy::upload));
+    // Use the idle FP16 warp target for the packed reference. Rapid's cache
+    // still consumes the original half image, never a mismatched storage view.
+    const auto reference = extendedPrecision ? aligned : accumulator[0];
+    sequence->record(std::make_shared<StagedImageCopy>(reference, slots[0].upload, StagedImageCopy::upload));
+    if (extendedPrecision) {
+        convertAccumulator(gpu, *sequence, assets::expand_reference, reference, accumulator[0]);
+        betweenDispatches(*sequence, {accumulator[0]});
+    }
     TensorPass tensorPass, cachePass;
     if (fused) {
         if (wall) wall->mark("stageReference");
@@ -132,7 +154,7 @@ MergeQueue::MergeQueue(gpu::ComputeContext& context, Geometry g, const PackedQua
         tensor.setVar(Tensor::cfaShift, {g.shiftX, g.shiftY});
         tensor.setVar(Tensor::noiseS, sensorS);
         tensor.setVar(Tensor::noiseO, sensorO);
-        tensor.bindInputs(Tensor::Base(accumulator[0])).writeTo(Tensor::Moments(support));
+        tensor.bindInputs(Tensor::Base(reference)).writeTo(Tensor::Moments(support));
         betweenDispatches(*sequence, {support});
         // Freeze the guide before the ping-pong accumulator overwrites the reference.
         using Cache = shaders::rapid_cache;
@@ -141,7 +163,7 @@ MergeQueue::MergeQueue(gpu::ComputeContext& context, Geometry g, const PackedQua
         cache.setVar(Cache::cfaShift, {g.shiftX, g.shiftY});
         cache.setVar(Cache::noiseS, sensorS);
         cache.setVar(Cache::noiseO, sensorO);
-        cache.bindInputs(Cache::Base(accumulator[0]), Cache::Moments(support), Cache::Stencil(rapid.stencil))
+        cache.bindInputs(Cache::Base(reference), Cache::Moments(support), Cache::Stencil(rapid.stencil))
              .writeTo(Cache::Reference(rapid.reference));
         betweenDispatches(*sequence, {rapid.reference, rapid.stencil, support});
         stamps.endBatch();
@@ -283,7 +305,7 @@ MergeQueue::Recording MergeQueue::beginFrame(const Warp* warp, float noiseS, flo
             input, accumulator[current], accumulator[1 - current], aligned, kernelMap, slot.motion, support,
             alignedCoverage, laneSupport, squaredSupport,
             frames ? guarded[current] : accumulator[0], guarded[1 - current], guardSupport, guardSquares,
-            rapid, trackSupport, frames + 1, count};
+            rapid, trackSupport, extendedPrecision, frames + 1, count};
 }
 
 void MergeQueue::submit(Recording& frame) {
@@ -299,7 +321,15 @@ PackedStaging MergeQueue::readAccumulator(CaptureTimings* timings) {
     wait();
     if (timings) timings->mark("finalQueueWait");
     auto sequence = gpu.sequence();
-    auto staging = stageRead<uint32_t>(gpu, *sequence, accumulator[frames % accumulator.size()]);
+    auto image = accumulator[frames % accumulator.size()];
+    // Phased selection already emits packed half, except for a one-frame burst
+    // (no selection). Never expose FP32 bit patterns through the packed ABI.
+    if (extendedPrecision && image != aligned) {
+        betweenDispatches(*sequence, {image, aligned});
+        convertAccumulator(gpu, *sequence, assets::pack_accumulator, image, aligned);
+        image = aligned;
+    }
+    auto staging = stageRead<uint32_t>(gpu, *sequence, image);
     sequence->eval();
     return staging;
 }
@@ -307,9 +337,18 @@ PackedStaging MergeQueue::readAccumulator(CaptureTimings* timings) {
 std::array<PackedStaging, 3> MergeQueue::inspect(const Recording& frame) {
     wait();
     auto sequence = gpu.sequence();
-    std::array<PackedStaging, 3> staging{stageRead<uint32_t>(gpu, *sequence, frame.guardNext ? frame.guardPrevious : frame.previous),
-                                        stageRead<uint32_t>(gpu, *sequence, frame.aligned),
-                                        stageRead<uint32_t>(gpu, *sequence, frame.guardNext ? frame.guardNext : frame.next)};
+    auto previous = frame.guardNext ? frame.guardPrevious : frame.previous;
+    auto next = frame.guardNext ? frame.guardNext : frame.next;
+    // Snapshot the warp first. Once copied, its image is free for both half
+    // snapshots; StagedImageCopy barriers order each transfer before reuse.
+    auto warp = stageRead<uint32_t>(gpu, *sequence, frame.aligned);
+    auto snapshot = [&](const MergeImage& image) {
+        if (!extendedPrecision) return stageRead<uint32_t>(gpu, *sequence, image);
+        betweenDispatches(*sequence, {image});
+        convertAccumulator(gpu, *sequence, assets::pack_accumulator, image, frame.aligned);
+        return stageRead<uint32_t>(gpu, *sequence, frame.aligned);
+    };
+    std::array<PackedStaging, 3> staging{snapshot(previous), warp, snapshot(next)};
     sequence->eval();
     return staging;
 }
@@ -328,15 +367,17 @@ void MergeQueue::finishPhased(float sensorS, float sensorO, CaptureTimings* wall
     betweenDispatches(*sequence, {guarded[i], accumulator[i], guardSupport, guardSquares,
                                   support, squaredSupport, rapid.stencil, aligned});
     TensorPass detailPass, horizontalPass, selectPass;
-    using Detail = shaders::phased_detail;
-    auto detail = detailPass.useProgram(gpu, *sequence, assets::phased_detail, w, h);
-    detail.setVar(Detail::rawHalf, {geometry.rawHalfWidth, geometry.rawHalfHeight});
-    detail.setVar(Detail::cfaShift, {geometry.shiftX, geometry.shiftY});
-    detail.setVar(Detail::noiseS, sensorS);
-    detail.setVar(Detail::noiseO, sensorO);
-    detail.bindInputs(Detail::Stable(guarded[i]), Detail::StableMass(guardSupport),
-                      Detail::StableSquares(guardSquares), Detail::Mass(support), Detail::Squares(squaredSupport))
-          .writeTo(Detail::Detail(rapid.stencil));
+    recordPrecision(extendedPrecision, assets::phased_detail, assets::phased_detail_fp32, [&](auto shader, auto asset) {
+        using Detail = decltype(shader);
+        auto detail = detailPass.useProgram(gpu, *sequence, asset, w, h);
+        detail.setVar(Detail::rawHalf, {geometry.rawHalfWidth, geometry.rawHalfHeight});
+        detail.setVar(Detail::cfaShift, {geometry.shiftX, geometry.shiftY});
+        detail.setVar(Detail::noiseS, sensorS);
+        detail.setVar(Detail::noiseO, sensorO);
+        detail.bindInputs(Detail::Stable(guarded[i]), Detail::StableMass(guardSupport),
+                          Detail::StableSquares(guardSquares), Detail::Mass(support), Detail::Squares(squaredSupport))
+              .writeTo(Detail::Detail(rapid.stencil));
+    });
     betweenDispatches(*sequence, {rapid.stencil, support, guardSupport});
     stamps.begin("phasedHorizontal");
     using Horizontal = shaders::phased_horizontal;
@@ -345,12 +386,14 @@ void MergeQueue::finishPhased(float sensorS, float sensorO, CaptureTimings* wall
     horizontal.bindInputs(Horizontal::InputStats(rapid.stencil)).writeTo(Horizontal::Output(support));
     betweenDispatches(*sequence, {support});
     stamps.begin("phasedSelect");
-    using Select = shaders::phased_select;
-    auto select = selectPass.useProgram(gpu, *sequence, assets::phased_select, w, h);
-    select.setVar(Select::extent, {int(w), int(h)});
-    select.bindInputs(Select::InputStats(support), Select::LocalStats(rapid.stencil),
-                      Select::Stable(guarded[i]), Select::Direct(accumulator[i]), Select::Effective(guardSupport))
-          .writeTo(Select::Output(aligned));
+    recordPrecision(extendedPrecision, assets::phased_select, assets::phased_select_fp32, [&](auto shader, auto asset) {
+        using Select = decltype(shader);
+        auto select = selectPass.useProgram(gpu, *sequence, asset, w, h);
+        select.setVar(Select::extent, {int(w), int(h)});
+        select.bindInputs(Select::InputStats(support), Select::LocalStats(rapid.stencil),
+                          Select::Stable(guarded[i]), Select::Direct(accumulator[i]), Select::Effective(guardSupport))
+              .writeTo(Select::Output(aligned));
+    });
     stamps.endBatch();
     sequence->eval();
     stamps.collect();
@@ -410,10 +453,11 @@ std::vector<float> MergeQueue::effectiveCounts() {
     return effective;
 }
 
-std::vector<std::uint16_t> MergeQueue::normalizedBayer(CaptureTimings* timings) {
+std::vector<std::uint16_t> MergeQueue::normalizedBayer(CaptureTimings* timings,
+                                                        std::vector<std::uint16_t> output) {
     const auto latest = readAccumulator(timings);
     if (timings) timings->mark("readback");
-    return unpackBayer(geometry, latest->data(), latest->size());
+    return unpackBayer(geometry, latest->data(), latest->size(), std::move(output));
 }
 
 void MergeQueue::normalizedBayerInto(CaptureTimings* timings, std::uint16_t* dst) {

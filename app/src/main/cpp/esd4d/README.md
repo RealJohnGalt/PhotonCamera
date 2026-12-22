@@ -137,10 +137,73 @@ alternate.u16 u16 1 1118
 short.u16 u16 2 1118
 ```
 
-Plane files contain contiguous little-endian 16-bit samples. Use `u16` for
-sensor counts or `f16` for normalized binary16. The C++ helper
-`unpackSensorBits` decodes PhotonCamera's contiguous LSB-first packed burst
-format before normalization. The replay output is a headerless binary16 plane.
+Use `u16` for little-endian 16-bit sensor counts or `f16` for normalized
+binary16. For Android packed RAW planes, remove row padding and use the
+matching manifest format:
+
+| Format | Pixels per group | Upper bytes | Remaining low bits |
+| --- | ---: | ---: | --- |
+| `mipi10` | 4 | 4 | 2 per pixel in 1 byte |
+| `mipi12` | 2 | 2 | 4 per pixel in 1 byte |
+| `mipi14` | 4 | 4 | 6 per pixel in 3 little-endian bytes |
+
+Each group starts with the upper eight bits of each pixel in order. The
+low bits follow, with the first pixel in the least significant bits. For a
+short final group of N samples the buffer API uses N upper bytes followed by
+`ceil(N * (depth - 8) / 8)` low bytes. `unpackSensorBits` uses contiguous
+LSB-first samples at other depths. Legacy `raw10` manifests are converted
+from LSB-first on load. Camera capture automatically repacks `RAW_SENSOR`
+into Android RAW10 or RAW12 when eligible, not RAW14.
+
+With Halide streaming, `NormalizeFrames` includes the reference decode. The
+worker timings are totals for alternates: `prepareRawPlane` covers buffer
+initialization and ownership changes, `decodeRaw` fuses unpacking and FP16
+normalization, and `repairRaw` covers final hot-pixel correction. Sum these
+three to compare against the old `decodeRaw`. `decodeBufferWait` is time
+waiting for the merge to return a plane, not CPU decode work. Worker timings
+overlap the merge and should not be added to wall time.
+
+### Indexed CRAW gallery replay
+
+The gallery uses `crawstill::IndexedReader` with a path or duplicated seekable
+file descriptor. Pipes and partial assets are staged first. The opening scan
+validates the index, reads metadata and probes the codec headers without
+reading compressed Bayer payloads. `BurstFrame::sourceIndex` stays in file
+order even when calibration or the HDR schedule selects a later reference.
+Only requested frames are fully checksummed and decoded. A failed decode or
+cancelled replay aborts publication. Unmatched video frames are not decoded.
+
+Set `BurstOptions::loader` only with metadata-only frames. Its lifetime must
+cover `processBurst`; no loader call overlaps another. The default in-memory
+API remains available. The loader produces source samples in the descriptor's
+format. The pipeline normalizes them in place. Temporal detection reads up to
+15 sample frames per batch and saves sparse neighborhoods. Eligible early
+alternates are retained for merge. File replay never updates defect history.
+
+The app uses up to three in-flight alternate planes for packed RAW and CRAW,
+including with alignment off. The ring reserves descriptors up front but grows
+pixel storage on demand. Once the pyramid is built, the first decode can reuse
+the reference. After CPU packing any returned plane can serve the next decode,
+regardless of ring position. One drained plane supplies final output storage.
+The separate Vulkan upload slots still wait for their own fences. External
+motion providers retain the reference. The file directory and per-frame metadata
+still scale with count; the 64 MiB directory ceiling, available memory and
+device limits still apply.
+
+CRAW prefetch is off: the alignment worker loads each frame before matching it.
+`CrawInputWallMs` includes the scan and cumulative read, checksum and decoder
+times. Streaming work overlaps merge; compare total wall times, not the sum of
+these counters. The `CrawReplay` log reports actual decodes and detector cache hits.
+
+The **Extended precision** merge setting (`extendedPrecision`, default off)
+retains FP32 estimates between merges, including both Phased estimates, while
+keeping packed RAW and final output FP16. Budget about 4 extra bytes per raw
+pixel (8 for Phased).
+
+### Standalone output
+
+The replay output is a headerless binary16 plane.
+>>>>>>> 86b12fd62 (Stream CRAW and packed RAW through reusable ESD4D frame buffers)
 Use `--fixed-noise` to replay the supplied noise coefficients directly and
 `--merge-strength stops` to reproduce the camera setting.
 Use `refineNet` to refine the Halide field on the raw/2 guide, `halide` for the coarse field, or `off` to disable local matching. The replay tool also accepts the older names `lk` for dense refinement and `pyramid` for Halide.

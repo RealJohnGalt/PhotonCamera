@@ -131,7 +131,7 @@ Warp PreciseAlignment::estimate(const BurstFrame& frame, const BurstOptions& opt
     thread_local std::vector<std::uint16_t> prewarpScratch;
     const std::vector<std::uint16_t>* pixels = &frame.pixels;
     if (frame.homography) {
-        prewarpBayer(options.sensor, frame.pixels, *frame.homography, prewarpScratch);
+        prewarpScratch = prewarpBayer(options.sensor, frame.pixels, *frame.homography);
         pixels = &prewarpScratch;
     }
     return estimate(*pixels, frame.exposure(),
