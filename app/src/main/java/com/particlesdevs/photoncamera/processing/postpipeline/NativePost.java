@@ -46,7 +46,11 @@ final class NativePost {
         height = p.rawSize.y;
         rotation = p.cameraRotation;
         mirror = p.mirror;
-        sensorMode = settings.cfaPattern;
+        // Quad frames are remosaiced to Bayer per frame before merge; post
+        // treats them as ordinary Bayer (demosaic follows the user tunable).
+        // sensorMode must not carry the Quad code here or linearSettings()
+        // would select DemosaicQuad for the remosaiced Bayer input.
+        sensorMode = Parameters.isQuadSensorMode(p.effectiveSensorMode) ? p.cfaPattern : p.effectiveSensorMode;
         cfa = p.cfaPattern;
         denoise = settings.hdrxNR;
         hdr = settings.ultraHdr;
@@ -72,7 +76,20 @@ final class NativePost {
         blackLevel = p.blackLevel.clone();
         for (int i = 0; i < blackLevel.length; i++)
             blackLevel[i] = blackLevel[i] / p.whiteLevel / p.whiteLevel;
-        gainMap = p.gainMap;
+        {
+            float[] gm = p.gainMap;
+            if (Parameters.isQuadSensorMode(p.effectiveSensorMode) && gm != null && gm.length >= 4) {
+                // Per-parity (G1/G2) shading gain differences stamp period-2 row
+                // striping on remosaiced frames; average the two greens.
+                gm = gm.clone();
+                for (int i = 1; i + 2 < gm.length; i += 4) {
+                    float g = 0.5f * (gm[i] + gm[i + 1]);
+                    gm[i] = g;
+                    gm[i + 1] = g;
+                }
+            }
+            gainMap = gm;
+        }
         mapWidth = p.mapSize.x;
         mapHeight = p.mapSize.y;
         sensorMatrix = p.sensorToProPhoto;

@@ -42,6 +42,22 @@ public class Parameters {
     public int iso;
     public double exposureTime = 1.0/30.0; // Default to 1/30s if not available
     public byte cfaPattern;
+    /** Effective CFA sensor mode: -1 auto, 0..4 Bayer/MONO, -2..-5 QUAD RGGB/BGGR/GRBG/GBRG. */
+    public int effectiveSensorMode = -1;
+
+    /** Collapsed Bayer phase byte (Photon convention) for a QUAD sensor-mode code. */
+    public static int quadBayerPhase(int sensorMode) {
+        switch (sensorMode) {
+            case -3: return 3; // QUAD BGGR
+            case -4: return 1; // QUAD GRBG
+            case -5: return 2; // QUAD GBRG
+            default: return 0; // -2 QUAD RGGB (legacy)
+        }
+    }
+
+    public static boolean isQuadSensorMode(int sensorMode) {
+        return sensorMode <= -2 && sensorMode >= -5;
+    }
     public Point rawSize;
     /** Buffer's capture-time software-binning mode; independent of the current setting. */
     public boolean binned;
@@ -165,6 +181,14 @@ public class Parameters {
     )
     public int quadBayerFrameCountDivisor = 0;
 
+    @SensorConfig(title = "Quad Bayer Pattern Override",
+            description = "Quad CFA phase for this sensor's full-res Quad Bayer stream. Only applies when the Quad Bayer toggle is ON; AUTO uses metadata/global preference (-1 = auto)",
+            entries = {"AUTO", "QUAD RGGB", "QUAD BGGR", "QUAD GRBG", "QUAD GBRG"},
+            entryValues = {"-1", "-2", "-3", "-4", "-5"},
+            defaultValue = -1
+    )
+    public int bayerPatternOverride = -1;
+
     public void FillConstParameters(CameraCharacteristics characteristics, Point size) {
         com.particlesdevs.photoncamera.settings.TunableInjector.inject(this);
         cameraID = PhotonCamera.getSettings().mCameraID;
@@ -179,6 +203,16 @@ public class Parameters {
             logicalID = Integer.parseInt(cameraID);
         }
         com.particlesdevs.photoncamera.settings.SensorConfigInjector.applyToSensor(String.valueOf(physicalID), this);
+        // cameraID format varies by mode (logical-physical only in some modes);
+        // re-apply per-sensor config with the session's true physical id.
+        try {
+            String pid = PhotonCamera.getCaptureController().getTunablePhysicalId();
+            if (pid != null && !pid.isEmpty() && !pid.equals(String.valueOf(physicalID))) {
+                physicalID = Integer.parseInt(pid);
+                com.particlesdevs.photoncamera.settings.SensorConfigInjector.applyToSensor(pid, this);
+            }
+        } catch (Exception ignored) {
+        }
 
         rawSize = size;
         cropOrigin = null;
@@ -197,8 +231,17 @@ public class Parameters {
         tonemapStrength = (float) PhotonCamera.getSettings().compressor;
         Object ptr = characteristics.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT);
         if (ptr != null) cfaPattern = (byte) (int) ptr;
-        if (PhotonCamera.getSettings().cfaPattern >= 0) {
-            cfaPattern = (byte) PhotonCamera.getSettings().cfaPattern;
+        int effectiveMode = isQuadSensorMode(bayerPatternOverride) && PhotonCamera.getSettings().QuadBayer
+                ? bayerPatternOverride
+                : PhotonCamera.getSettings().cfaPattern;
+        if (isQuadSensorMode(effectiveMode) && !PhotonCamera.getSettings().QuadBayer) {
+            effectiveMode = -1;
+        }
+        effectiveSensorMode = effectiveMode;
+        if (effectiveMode >= 0) {
+            cfaPattern = (byte) effectiveMode;
+        } else if (isQuadSensorMode(effectiveMode)) {
+            cfaPattern = (byte) quadBayerPhase(effectiveMode);
         }
         float[] flen = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
         if (flen == null || flen.length <= 0) {
@@ -702,6 +745,8 @@ public class Parameters {
     protected Parameters Build() {
         Parameters params = new Parameters();
         params.cfaPattern = cfaPattern;
+        params.effectiveSensorMode = effectiveSensorMode;
+        params.bayerPatternOverride = bayerPatternOverride;
         params.binned = binned;
         params.sourceWidth = sourceWidth;
         params.sourceHeight = sourceHeight;

@@ -226,7 +226,13 @@ void checkTunables() {
     shot.mergedRgb = true;
     require(shot.linearSettings().demosaicing == Demosaicing::mergedRgb, "merged RGB input");
     shot.sensorMode = -2;
-    require(shot.linearSettings().demosaicing == Demosaicing::quad, "quad sensor override");
+    require(shot.linearSettings().demosaicing == Demosaicing::quad && shot.linearSettings().quadPhase == 0, "quad RGGB sensor override");
+    shot.sensorMode = -3;
+    require(shot.linearSettings().demosaicing == Demosaicing::quad && shot.linearSettings().quadPhase == 3, "quad BGGR sensor override");
+    shot.sensorMode = -4;
+    require(shot.linearSettings().demosaicing == Demosaicing::quad && shot.linearSettings().quadPhase == 1, "quad GRBG sensor override");
+    shot.sensorMode = -5;
+    require(shot.linearSettings().demosaicing == Demosaicing::quad && shot.linearSettings().quadPhase == 2, "quad GBRG sensor override");
     shot.sensorMode = 4;
     require(shot.linearSettings().demosaicing == Demosaicing::monochrome, "monochrome sensor override");
     require(shot.bayer.gainMap.data() == gainMap, "tunable load replaced the shot gain map");

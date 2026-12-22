@@ -49,6 +49,9 @@ struct LinearParameters {
 };
 struct LinearSettings : LinearParameters {
     Demosaicing demosaicing = Demosaicing::amaze;
+    // Collapsed Bayer phase byte (Photon convention) when demosaicing == quad:
+    // 0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR (block-grid rotation of the 2x2 CFA).
+    int quadPhase = 0;
 };
 
 struct RgbaImage {

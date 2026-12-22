@@ -37,8 +37,11 @@ struct DngMetadata {
     
     // CFA pattern
     int cfa = 0;
-    unsigned char cfa_pattern[4] = {1, 0, 2, 1}; // Default RGGB
+    // Entries 0..3 always hold the collapsed 2x2 Bayer pattern; a quad CFA
+    // fills all 16 entries row-major over the 4x4 repeating pattern.
+    unsigned char cfa_pattern[16] = {1, 0, 2, 1};
     unsigned short cfa_repeat_pattern_dim[2] = {2, 2};
+    bool quad_cfa = false;
     
     // Flags to track what has been set
     bool has_color_matrix1 = false;

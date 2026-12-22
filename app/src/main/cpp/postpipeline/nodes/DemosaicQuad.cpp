@@ -21,12 +21,13 @@ void DemosaicQuad::run(PostState& s) {
     auto green = s.scalar(s.image);
     s.passes.useProgram<demosaicp0quad>().bindInputs(demosaicp0quad::RawBuffer(s.cfa)).writeTo(grad);
     auto program = s.passes.useProgram<demosaicp12quad>();
-    program.setVar(demosaicp12quad::GRADSIZE, s.settings.quadGradSize);
+    program.setVar(demosaicp12quad::CfaPattern, s.settings.quadPhase);
     program.setVar(demosaicp12quad::NOISEO, s.settings.noiseO);
     program.setVar(demosaicp12quad::NOISES, s.settings.noiseS);
     program.bindInputs(demosaicp12quad::RawBuffer(s.cfa), demosaicp12quad::GradBuffer(grad)).writeTo(green);
-    s.passes.useProgram<demosaicp2quad>()
-        .bindInputs(demosaicp2quad::RawBuffer(s.cfa), demosaicp2quad::GreenBuffer(green))
+    auto finalProgram = s.passes.useProgram<demosaicp2quad>();
+    finalProgram.setVar(demosaicp2quad::CfaPattern, s.settings.quadPhase);
+    finalProgram.bindInputs(demosaicp2quad::RawBuffer(s.cfa), demosaicp2quad::GreenBuffer(green))
         .writeTo(s.rgb);
 }
 

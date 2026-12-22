@@ -261,6 +261,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     )
     public int oisMode = 1;
 
+
     @SensorConfig(
             title = "Exposure Balance",
             description = "Shift balance between shutter speed and ISO. Photo and Night modes only",
@@ -508,8 +509,20 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
 //            msg.obj = reader;
 //            mImageSaver.processingHandler.sendMessage(msg);
             if (isZslMode()) {
-                Image img = reader.acquireNextImage();
+                Image img;
+                try {
+                    img = reader.acquireNextImage();
+                } catch (IllegalStateException e) {
+                    // Reader exhausted (ring + in-flight burst frames hit maxImages):
+                    // evict the oldest buffered frame and retry once.
+                    synchronized (mZslBufferLock) {
+                        Image old = mZslRingBuffer.pollFirst();
+                        if (old != null) old.close();
+                    }
+                    img = reader.acquireNextImage();
+                }
                 if (img == null) return;
+                feedQuadViewfinder(img);
                 if (isZslOnDemand()) {
                     // Continuous buffering is off (the preview runs above this
                     // sensor's cap): collect the frames of the on-press burst.
@@ -540,6 +553,18 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             if (onUnlimited && !unlimitedStarted) {
                 return;
             }
+            // Quad viewfinder (Photo/Night): consume preview RAW frames for the
+            // HW viewfinder only when no still capture is in flight.
+            if (isQuadViewfinderActive() && !mStillCapturePending && !isProcessing
+                    && mPendingRawMeteringCallback == null) {
+                Image vfImg = reader.acquireLatestImage();
+                if (vfImg != null) {
+                    feedQuadViewfinder(vfImg);
+                    vfImg.close();
+                }
+                return;
+            }
+            mStillCapturePending = false;
 
             //This code creates single frame bugs
             //taskResults.removeIf(Future::isDone); //remove already completed results
@@ -562,6 +587,248 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         }
 
     };
+
+    /** True when the RAW quad viewfinder should stream in the current mode. */
+    public boolean isQuadViewfinderActive() {
+        return android.os.Build.VERSION.SDK_INT >= 31
+                && com.particlesdevs.photoncamera.processing.render.Parameters.isQuadSensorMode(effectiveCfaModeForPreview());
+    }
+
+    /** Effective CFA mode for preview: per-sensor override pref, else global pref. */
+    private int effectiveCfaModeForPreview() {
+        int eff = PhotonCamera.getSettings().cfaPattern;
+        try {
+            String key = "pref_sensorconfig_" + getTunablePhysicalId() + "_bayerpatternoverride";
+            String v = com.particlesdevs.photoncamera.settings.SettingsManagerExtensions.getString(
+                    PhotonCamera.getSettingsManagerStatic(),
+                    com.particlesdevs.photoncamera.settings.SettingsManager.SCOPE_GLOBAL, key, null);
+            if (v != null && !v.trim().isEmpty()) {
+                int ov = Integer.parseInt(v.trim());
+                // Quad override only applies with the Quad Bayer toggle ON (binned otherwise).
+                if (com.particlesdevs.photoncamera.processing.render.Parameters.isQuadSensorMode(ov)
+                        && PhotonCamera.getSettings().QuadBayer) {
+                    eff = ov;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        if (com.particlesdevs.photoncamera.processing.render.Parameters.isQuadSensorMode(eff)
+                && !PhotonCamera.getSettings().QuadBayer) {
+            return -1;
+        }
+        return eff;
+    }
+
+    /**
+     * Column-major correction for the HAL preview's Bayer demosaic of a quad
+     * stream, per QUAD phase. Initial estimates (swap + gains); tune by eye
+     * against a neutral target per phase.
+     */
+    private static float[] quadColorFixMatrix(int sensorMode) {
+        switch (sensorMode) {
+            case -3: // QUAD BGGR: R<->B swap + linear gains
+                return new float[]{0, 0, 0.33f, 0, 2.0f, 0, 0.38f, 0, 0};
+            case -4: // QUAD GRBG: G<->R swap + linear gains
+                return new float[]{0, 2.0f, 0, 0.38f, 0, 0, 0, 0, 0.38f};
+            case -5: // QUAD GBRG: G<->B swap + linear gains
+                return new float[]{0.33f, 0, 0, 0, 0, 0.38f, 0, 2.0f, 0};
+            default: // QUAD RGGB: linear gains (HAL G deficit ~6x, measured)
+                return new float[]{0.33f, 0, 0, 0, 2.0f, 0, 0, 0, 0.38f};
+        }
+    }
+
+    private void updateQuadColorFix() {
+        if (mTextureView == null) return;
+        int eff = effectiveCfaModeForPreview();
+        boolean quad = com.particlesdevs.photoncamera.processing.render.Parameters.isQuadSensorMode(eff);
+        mTextureView.setQuadColorFix(quad, quad ? quadColorFixMatrix(eff) : null);
+        if (quad) {
+            // Defaults here; feedQuadViewfinder pushes format-exact levels/WB per frame.
+            mTextureView.setRawQuadHwViewfinder(true,
+                    com.particlesdevs.photoncamera.processing.render.Parameters.quadBayerPhase(eff),
+                    64f, 1023f, new float[]{1f, 1f, 1f}, quadViewfinderRotationDeg());
+        } else {
+            mTextureView.setRawQuadHwViewfinder(false, 0, 64f, 1023f, null, 0);
+        }
+    }
+
+    private String mQuadVfCfgKey;
+    private float[] mLastShadingGains;
+    private volatile boolean mStillCapturePending;
+
+    /** Zero-copy RAW quad viewfinder feed: hands the frame HardwareBuffer to GL. */
+    private void feedQuadViewfinder(Image img) {
+        if (mTextureView == null || android.os.Build.VERSION.SDK_INT < 31) return;
+        int eff = effectiveCfaModeForPreview();
+        if (!com.particlesdevs.photoncamera.processing.render.Parameters.isQuadSensorMode(eff)) return;
+        int fmt = img.getFormat();
+        int shaderFmt;
+        if (fmt == ImageFormat.RAW_SENSOR) shaderFmt = 2;
+        else if (fmt == ImageFormat.RAW10) shaderFmt = 0;
+        else return;
+        android.hardware.HardwareBuffer hb;
+        try {
+            hb = img.getHardwareBuffer();
+        } catch (Exception e) {
+            return;
+        }
+        if (hb == null) return;
+        // Lens shading gains from the preview result (skip fake all-ones maps).
+        try {
+            android.hardware.camera2.params.LensShadingMap lensMap = mPreviewCaptureResult == null ? null
+                    : mPreviewCaptureResult.get(android.hardware.camera2.CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP);
+            if (lensMap != null && lensMap.getColumnCount() > 0 && lensMap.getRowCount() > 0) {
+                float[] gains = new float[lensMap.getGainFactorCount()];
+                lensMap.copyGainFactors(gains, 0);
+                boolean anyNonOne = false;
+                for (float g : gains) if (g != 1.0f) { anyNonOne = true; break; }
+                if (anyNonOne && !java.util.Arrays.equals(gains, mLastShadingGains)) {
+                    mLastShadingGains = gains;
+                    mTextureView.queueShadingMap(gains, lensMap.getColumnCount(), lensMap.getRowCount());
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        // Metadata-correct levels/WB/CCM (Photon stills derivations), pushed on change.
+        int phase = com.particlesdevs.photoncamera.processing.render.Parameters.quadBayerPhase(eff);
+        float[] wb = new float[]{1f, 1f, 1f};
+        float[] neutral = null;
+        try {
+            android.util.Rational[] nn = mPreviewCaptureResult == null ? null
+                    : mPreviewCaptureResult.get(android.hardware.camera2.CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
+            if (nn != null && nn.length >= 3 && nn[0] != null && nn[1] != null && nn[2] != null) {
+                float nr = nn[0].floatValue(), ng = nn[1].floatValue(), nb = nn[2].floatValue();
+                if (nr > 0 && ng > 0 && nb > 0) {
+                    neutral = new float[]{nr, ng, nb};
+                    wb = new float[]{ng / nr, 1f, ng / nb};
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        // Exposure + residual vs binned HAL reference (measured on LYT808 RGGB).
+        if (shaderFmt == 2) {
+            wb[0] *= 0.84f;
+            wb[1] *= 1.90f;
+            wb[2] *= 1.04f;
+        }
+        String cfgKey = phase + "|" + shaderFmt + "|" + Math.round(wb[0] * 100) + "|" + Math.round(wb[2] * 100);
+        if (!cfgKey.equals(mQuadVfCfgKey)) {
+            mQuadVfCfgKey = cfgKey;
+            float wht = shaderFmt == 2 ? quadViewfinderWhiteLevel() : 1023f;
+            mTextureView.setRawQuadHwViewfinder(true, phase, 64f, wht, wb, quadViewfinderRotationDeg());
+            mTextureView.setRawQuadHwColor(quadViewfinderBlack3(phase),
+                    quadViewfinderCcm(neutral));
+        }
+        mTextureView.queueRawHardwareBuffer(hb, img.getWidth(), img.getHeight(), shaderFmt);
+    }
+
+    private float quadViewfinderWhiteLevel() {
+        try {
+            Integer w = mCameraCharacteristics == null ? null
+                    : mCameraCharacteristics.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL);
+            if (w != null && w > 0) return w.floatValue();
+        } catch (Exception ignored) {
+        }
+        return 1023f;
+    }
+
+    private float[] quadViewfinderBlack3(int phase) {
+        float[] black3 = new float[]{64f, 64f, 64f};
+        try {
+            android.hardware.camera2.params.BlackLevelPattern blp = mCameraCharacteristics == null ? null
+                    : mCameraCharacteristics.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN);
+            if (blp != null) {
+                int px = phase % 2, py = phase / 2;
+                int[] offs = new int[4];
+                blp.copyTo(offs, 0);
+                float[] acc = new float[3];
+                int[] cnt = new int[3];
+                int[][] pos = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
+                for (int i = 0; i < 4; i++) {
+                    int fx = (pos[i][0] + px) & 1, fy = (pos[i][1] + py) & 1;
+                    int ch = (fx + fy == 1) ? 1 : (fx == 0 ? 0 : 2);
+                    acc[ch] += offs[i];
+                    cnt[ch]++;
+                }
+                for (int c = 0; c < 3; c++) if (cnt[c] > 0) black3[c] = acc[c] / cnt[c];
+            }
+        } catch (Exception ignored) {
+        }
+        return black3;
+    }
+
+    /** Column-major total CCM (sensor+WB -> sRGB) via Photon's Converter interpolation. */
+    private float[] quadViewfinderCcm(float[] neutral) {
+        float[] identity = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        try {
+            if (mCameraCharacteristics == null || neutral == null) return identity;
+            android.hardware.camera2.params.ColorSpaceTransform calib1 = mCameraCharacteristics.get(
+                    CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM1);
+            android.hardware.camera2.params.ColorSpaceTransform calib2 = mCameraCharacteristics.get(
+                    CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM2);
+            android.hardware.camera2.params.ColorSpaceTransform color1 = mCameraCharacteristics.get(
+                    CameraCharacteristics.SENSOR_COLOR_TRANSFORM1);
+            android.hardware.camera2.params.ColorSpaceTransform color2 = mCameraCharacteristics.get(
+                    CameraCharacteristics.SENSOR_COLOR_TRANSFORM2);
+            android.hardware.camera2.params.ColorSpaceTransform fwd1 = mCameraCharacteristics.get(
+                    CameraCharacteristics.SENSOR_FORWARD_MATRIX1);
+            android.hardware.camera2.params.ColorSpaceTransform fwd2 = mCameraCharacteristics.get(
+                    CameraCharacteristics.SENSOR_FORWARD_MATRIX2);
+            if (calib1 == null || color1 == null || fwd1 == null) return identity;
+            float[] c1 = new float[9], c2 = new float[9], m1 = new float[9], m2 = new float[9];
+            float[] f1 = new float[9], f2 = new float[9];
+            com.particlesdevs.photoncamera.processing.render.Converter.convertColorspaceTransform(calib1, c1);
+            com.particlesdevs.photoncamera.processing.render.Converter.convertColorspaceTransform(color1, m1);
+            com.particlesdevs.photoncamera.processing.render.Converter.convertColorspaceTransform(fwd1, f1);
+            if (calib2 != null) com.particlesdevs.photoncamera.processing.render.Converter.convertColorspaceTransform(calib2, c2);
+            else System.arraycopy(c1, 0, c2, 0, 9);
+            if (color2 != null) com.particlesdevs.photoncamera.processing.render.Converter.convertColorspaceTransform(color2, m2);
+            else System.arraycopy(m1, 0, m2, 0, 9);
+            if (fwd2 != null) com.particlesdevs.photoncamera.processing.render.Converter.convertColorspaceTransform(fwd2, f2);
+            else System.arraycopy(f1, 0, f2, 0, 9);
+            Object ref1o = mCameraCharacteristics.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1);
+            Object ref2o = mCameraCharacteristics.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2);
+            int ref1 = ref1o instanceof Number ? ((Number) ref1o).intValue() : 0;
+            int ref2 = ref2o instanceof Number ? ((Number) ref2o).intValue() : ref1;
+            float[] sensorToProPhoto = new float[9];
+            float[] proPhotoToSRGB = new float[9];
+            com.particlesdevs.photoncamera.processing.render.Converter.interpolateColor(
+                    ref1, ref2, c1, c2, m1, m2, f1, f2, neutral, sensorToProPhoto, proPhotoToSRGB);
+            // total = proPhotoToSRGB * sensorToProPhoto (row-major), emit column-major.
+            float[] colMajor = new float[9];
+            for (int r = 0; r < 3; r++) {
+                for (int c = 0; c < 3; c++) {
+                    float v = 0;
+                    for (int k = 0; k < 3; k++) v += proPhotoToSRGB[r * 3 + k] * sensorToProPhoto[k * 3 + c];
+                    colMajor[c * 3 + r] = v;
+                }
+            }
+            return colMajor;
+        } catch (Exception e) {
+            return identity;
+        }
+    }
+
+    private int quadViewfinderRotationDeg() {
+        int sensorOri = 90;
+        try {
+            Integer ori = mCameraCharacteristics == null ? null
+                    : mCameraCharacteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
+            if (ori != null) sensorOri = ori;
+        } catch (Exception ignored) {
+        }
+        int displayDeg = 0;
+        try {
+            android.view.WindowManager wm = (android.view.WindowManager)
+                    PhotonCamera.getAppContext().getSystemService(android.content.Context.WINDOW_SERVICE);
+            if (wm != null && wm.getDefaultDisplay() != null) {
+                displayDeg = wm.getDefaultDisplay().getRotation() * 90;
+            }
+        } catch (Exception ignored) {
+        }
+        return ((sensorOri - displayDeg) % 360 + 360) % 360;
+    }
+
     private Range<Integer> FpsRangeAuto;
     private int[] mCameraAfModes;
     private int mPreviewWidth;
@@ -2255,7 +2522,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
      * the active logical member in video logical mode, else the session
      * physical id.
      */
-    private String getTunablePhysicalId() {
+    public String getTunablePhysicalId() {
         try {
             if (isVideoLogicalActive() && mLogicalMemberPhysical != null
                     && !mLogicalMemberPhysical.isEmpty()) {
@@ -2967,7 +3234,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         final int sessionToken = openToken.get();
         cancelLogicalZoom();
         try {
-            SensorConfigInjector.applyToSensor(getTunablePhysicalId(), this);
+            SensorConfigInjector.applyToSensor(getTunablePhysicalId(), this); updateQuadColorFix();
             SurfaceTexture texture = mTextureView.getSurfaceTexture();
             if (texture == null) {
                 Log.w(TAG, "createCameraPreviewSession(): SurfaceTexture not ready, waiting for surface");
@@ -3649,7 +3916,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             // Per-sensor settings (including the OIS mode) follow the newly
             // active member instead of staying on the previous lens.
             try {
-                SensorConfigInjector.applyToSensor(getTunablePhysicalId(), this);
+                SensorConfigInjector.applyToSensor(getTunablePhysicalId(), this); updateQuadColorFix();
             } catch (Exception e) {
                 Log.w(TAG, "member sensor config refresh failed", e);
             }
@@ -3747,7 +4014,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 while ((stale = mImageReaderRaw.acquireNextImage()) != null) stale.close();
             } catch (Exception ignored) {}
         }
-        if (isZslStreamingEnabled()) {
+        if (isZslStreamingEnabled() || isQuadViewfinderActive()) {
             mPreviewRequestBuilder.addTarget(mImageReaderRaw.getSurface());
         }
         mInitialMeteringAF = mPreviewRequestBuilder.get(CONTROL_AF_REGIONS);
@@ -4460,11 +4727,12 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             if (null == mCameraDevice) {
                 return;
             }
-            SensorConfigInjector.applyToSensor(getTunablePhysicalId(), this);
+            SensorConfigInjector.applyToSensor(getTunablePhysicalId(), this); updateQuadColorFix();
             if (isZslMode()) {
                 triggerZslCapture();
                 return;
             }
+            mStillCapturePending = true;
             // This is the CaptureRequest.Builder that we use to take a picture.
             final CaptureRequest.Builder captureBuilder;
             if(PhotonCamera.getSettings().selectedMode.equals(CameraMode.RAWVIDEO)) {

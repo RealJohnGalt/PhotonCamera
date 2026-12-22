@@ -17,6 +17,9 @@ uniform vec2 uSharpOrigin;
 // surface resizes.
 uniform sampler2D sSnapshot;
 uniform float uSnapshotAlpha;
+// HAL quad color correction (column-major), enabled for QUAD CFA overrides.
+uniform float uQuadFixEnabled;
+uniform mat3 uQuadFix;
 out vec4 Output;
 in vec2 texCoord;
 void main() {
@@ -33,6 +36,12 @@ void main() {
     if(mirror)
         uv.y = 1.0 - uv.y;
     vec4 color = texture(sTexture, uv);
+    if (uQuadFixEnabled > 0.5) {
+        // HAL quad error is multiplicative in linear space; correct there.
+        vec3 lin = pow(max(color.rgb, vec3(0.0)), vec3(2.2));
+        lin = uQuadFix * lin;
+        color.rgb = pow(clamp(lin, vec3(0.0), vec3(1.0)), vec3(1.0/2.2));
+    }
     if (uSnapshotAlpha > 0.001) {
         // Map the current sharp rect onto the snapshot: the previous capture is
         // stretched into the animating rect while it crossfades away.

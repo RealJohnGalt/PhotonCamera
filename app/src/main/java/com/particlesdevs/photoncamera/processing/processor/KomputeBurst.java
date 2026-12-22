@@ -29,6 +29,7 @@ final class KomputeBurst {
     private final Parameters params;
     ByteBuffer bayer;
     private ByteBuffer kernels;
+    private final java.util.ArrayList<ByteBuffer> remosaicBuffers = new java.util.ArrayList<>();
     private Point kernelSize;
     private float kernelSigma;
 
@@ -68,12 +69,20 @@ final class KomputeBurst {
         double s = 0, o = 0;
         for (Pair<Double,Double> n : params.noiseModeler.baseModel) { s += n.first; o += n.second; }
         boolean success = false;
+        boolean quad = Parameters.isQuadSensorMode(params.effectiveSensorMode)
+                && (params.rawSize.x & 1) == 0 && (params.rawSize.y & 1) == 0;
         try {
             long prepareNs = android.os.SystemClock.elapsedRealtimeNanos() - prepareStart;
-            String nativeStages = mergeWithTunables(params.rawSize.x, params.rawSize.y, params.cfaPattern, params.whiteLevel, params.blackLevel,
+            long mergeStartNs = System.nanoTime();
+            int mergeW = params.rawSize.x;
+            int mergeH = params.rawSize.y;
+            String nativeStages = mergeWithTunables(mergeW, mergeH, params.cfaPattern, params.whiteLevel, params.blackLevel,
                     s/3, o/3, params.binned,
                     (float)PhotonCamera.getSettings().mergeStrength, tuning,
                     PhotonCamera.getAppContext().getCacheDir().getAbsolutePath(), PhotonCamera.getAppContext().getAssets(), replayDiagnostics);
+            for (java.nio.ByteBuffer rem : remosaicBuffers) Allocator.free(rem);
+            remosaicBuffers.clear();
+
             params.mergeStages = String.format(java.util.Locale.US, " javaSetup=%.1f", prepareNs / 1e6) + nativeStages;
             Log.d("CaptureTiming", "Vulkan merge wall ms (" + frames.size() + " frames)" + params.mergeStages);
             success = true;
@@ -81,14 +90,30 @@ final class KomputeBurst {
             if (!success) {
                 if (bayer != null) Allocator.free(bayer);
                 releaseKernels();
+                for (java.nio.ByteBuffer rem : remosaicBuffers) Allocator.free(rem);
+                remosaicBuffers.clear();
             }
         }
     }
 
     private native String mergeWithTunables(int w, int h, int cfa, int white, float[] black, double s, double o,
             boolean binned, float strength, double[] tunables, String cache, AssetManager assets, Object replayDiagnostics);
+    private static native void nativeRemosaicQuad(java.nio.ByteBuffer in, int bits, boolean fp16,
+            java.nio.ByteBuffer out, int w, int h, int phase);
+
+    /** ESD4D writes normalized fp16. */
+    boolean outputIsF16 = true;
     private static native void add(long burst, ByteBuffer raw, int bits, boolean fp16, float exposure,
             int iso, long exposureNs, int x, int y, boolean binned, float[] homography);
+
+    /** Remosaic one quad frame to a Bayer mosaic (single-frame path). */
+    static ByteBuffer remosaicSingle(ImageFrame frame, Parameters params) {
+        System.loadLibrary("ncnnMl");
+        ByteBuffer rem = Allocator.allocate(Math.multiplyExact(frame.width, frame.height) * 2);
+        nativeRemosaicQuad(frame.buffer, frame.packedBits, frame.fp16, rem, frame.width, frame.height,
+                Parameters.quadBayerPhase(params.effectiveSensorMode));
+        return rem;
+    }
 
     private String hotPixelDirectory() {
         ImageFrame ref = frames.get(0);
@@ -100,11 +125,31 @@ final class KomputeBurst {
         // Packed10 frames are borrowed by native code as spans (zero-copy);
         // their buffers must stay alive until the burst finishes, so collect
         // never closes frames -- merge()'s finally block does.
+        boolean quad = Parameters.isQuadSensorMode(params.effectiveSensorMode);
         for (ImageFrame frame : frames) {
             float[] h = useGyro && frame != ref ? GyroAlignment.between(ref, frame, params) : null;
-            add(burst, frame.buffer, frame.packedBits, frame.fp16, frame.pair.layerMpy,
-                    frame.pair.iso, frame.pair.exposure, frame.cropOriginX, frame.cropOriginY, frame.binned,
-                    h == null ? null : GyroAlignment.columnMajor(h));
+            java.nio.ByteBuffer srcBuf = frame.buffer;
+            int srcBits = frame.packedBits;
+            boolean srcFp16 = frame.fp16;
+            boolean srcBinned = frame.binned;
+            int frameCropX = frame.cropOriginX;
+            int frameCropY = frame.cropOriginY;
+            float[] frameHomography = h == null ? null : GyroAlignment.columnMajor(h);
+            if (quad) {
+                // Per-frame software remosaic (quad -> Bayer mosaic), then the
+                // pre-existing ESD4D merge + Bayer processing apply unchanged.
+                java.nio.ByteBuffer rem = Allocator.allocate(Math.multiplyExact(frame.width, frame.height) * 2);
+                nativeRemosaicQuad(srcBuf, srcBits, srcFp16, rem, frame.width, frame.height,
+                        Parameters.quadBayerPhase(params.effectiveSensorMode));
+                remosaicBuffers.add(rem);
+                srcBuf = rem;
+                srcBits = 0;
+                srcFp16 = false;
+                srcBinned = false;
+            }
+            add(burst, srcBuf, srcBits, srcFp16, frame.pair.layerMpy,
+                    frame.pair.iso, frame.pair.exposure, frameCropX, frameCropY, srcBinned,
+                    frameHomography);
         }
     }
 

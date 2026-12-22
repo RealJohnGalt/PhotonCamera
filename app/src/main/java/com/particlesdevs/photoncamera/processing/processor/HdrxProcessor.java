@@ -172,9 +172,9 @@ public class HdrxProcessor extends ProcessorBase {
         long frameSelectT = System.currentTimeMillis();
         // sort by timestamp first
         mImageFramesToProcess.sort(Comparator.comparingLong(ImageFrame::getTimestamp));
-        double minExpo = exposures.get(mImageFramesToProcess.get(0).getTimestamp());
+        double minExpo = expoFor(exposures, mImageFramesToProcess.get(0).getTimestamp());
         for (int i = 1; i < mImageFramesToProcess.size(); i++) {
-            minExpo = Math.min(minExpo, exposures.get(mImageFramesToProcess.get(i).getTimestamp()));
+            minExpo = Math.min(minExpo, expoFor(exposures, mImageFramesToProcess.get(i).getTimestamp()));
         }
         Log.d(TAG, "Wrapper.init");
         ArrayList<ImageFrame> images = new ArrayList<>();
@@ -198,7 +198,7 @@ public class HdrxProcessor extends ProcessorBase {
             //frame.pair = IsoExpoSelector.pairs.get(i % IsoExpoSelector.patternSize);
             frame.pair = IsoExpoSelector.fullpairs.get(i);
             frame.number = i;
-            frame.pair.layerMpy = (float) (exposures.get(mImageFramesToProcess.get(i).getTimestamp()) / minExpo);
+            frame.pair.layerMpy = (float) (expoFor(exposures, mImageFramesToProcess.get(i).getTimestamp()) / minExpo);
             if (frame.pair.layerMpy > 1.0) {
                 frame.pair.curlayer = IsoExpoSelector.ExpoPair.exposureLayer.High;
             } else {
@@ -380,7 +380,13 @@ public class HdrxProcessor extends ProcessorBase {
             Allocator.logProc(TAG, "post-merge");
             Log.d(TAG, "Stage[post-merge-logging] elapsed:" + (System.currentTimeMillis() - postMergeT) + " ms");
             IncreaseWLBL(processingParameters);
-            outputF16 = true;
+            outputF16 = nativeBurst.outputIsF16;
+        } else if (Parameters.isQuadSensorMode(processingParameters.effectiveSensorMode)) {
+            // Single-frame (non-ZSL) quad: remosaic the one frame so the
+            // Bayer post/DNG contract holds (packed input handled natively).
+            ImageFrame single = images.get(0);
+            output = KomputeBurst.remosaicSingle(single, processingParameters);
+            single.close();
         } else if (images.get(0).packedBits > 0) {
             // Rare: burst setting packed frames at arrival but only one frame
             // survived filtering. Restore the single-frame path's 16-bit
@@ -413,12 +419,12 @@ public class HdrxProcessor extends ProcessorBase {
             if (ImageFormatConfig.savesRaw(saveMode)) {
                 // DNG carries uint16 raw counts: re-encode the fp16 merge back to
                 // the IncreasedWL scale (FAKE_WL, black 0) just for the save.
+                boolean imageSaved;
                 ByteBuffer dngOut = output;
                 if (outputF16) {
                     dngOut = Allocator.createU16FromF16(output, width, height,
                             processingParameters.whiteLevel, processingParameters.blackLevel);
                 }
-                boolean imageSaved;
                 try {
                     imageSaved = ImageSaver.Util.saveStackedRaw(dngFile, dngOut, processingParameters);
                 } finally {
@@ -447,6 +453,7 @@ public class HdrxProcessor extends ProcessorBase {
 
             if (nativeBurst != null) nativeBurst.handOffKernels(pipeline);
 
+            long postStartNs = System.nanoTime();
             pipeline.runCapture(output, processingParameters, rendered);
             Allocator.logStage(TAG, "post-render");
             Allocator.logProc(TAG, "post-render");
@@ -486,6 +493,13 @@ public class HdrxProcessor extends ProcessorBase {
 
         Allocator.logStage(TAG, "hdrx-end");
         callback.onFinished();
+    }
+
+    /** Exposure lookup tolerant of timestamp-key mismatches (non-ZSL results). */
+    private static double expoFor(HashMap<Long, Double> exposures, long ts) {
+        Double v = exposures != null ? exposures.get(ts) : null;
+        if (v == null && exposures != null && !exposures.isEmpty()) v = exposures.values().iterator().next();
+        return v != null && v > 0 ? v : 1.0;
     }
 
     private boolean saveBurstArchive(BurstSaveMode burstMode, ArrayList<ImageFrame> images,

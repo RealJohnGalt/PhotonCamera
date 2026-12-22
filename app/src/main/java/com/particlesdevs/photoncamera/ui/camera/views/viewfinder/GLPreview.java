@@ -190,6 +190,47 @@ public class GLPreview extends GLSurfaceView {
         requestRender();
     }
 
+    /** Configures the zero-copy RAW quad viewfinder (QUAD overrides only). */
+    public void setRawQuadHwViewfinder(boolean enabled, int phaseByte, float black, float white,
+                                       float[] wb, int rotationDeg) {
+        if (mRenderer != null) {
+            queueEvent(() -> mRenderer.setRawQuadHwViewfinder(enabled, phaseByte, black, white, wb, rotationDeg));
+            requestRender();
+        }
+    }
+
+    /** Per-channel black levels + CCM for the RAW quad viewfinder. */
+    public void setRawQuadHwColor(float[] black3, float[] ccmColumnMajor) {
+        if (mRenderer != null) {
+            queueEvent(() -> mRenderer.setRawQuadHwColor(black3, ccmColumnMajor));
+            requestRender();
+        }
+    }
+
+    /** Queues a lens shading gain map (RGBA per texel) for the RAW quad viewfinder. */
+    public void queueShadingMap(float[] rgbaGains, int cols, int rows) {
+        if (mRenderer != null) {
+            queueEvent(() -> mRenderer.queueShadingMap(rgbaGains, cols, rows));
+            requestRender();
+        }
+    }
+
+    /** Queues a HardwareBuffer for zero-copy RAW viewfinder rendering. */
+    public void queueRawHardwareBuffer(android.hardware.HardwareBuffer hb, int width, int height, int shaderFmt) {
+        if (mRenderer != null) {
+            queueEvent(() -> mRenderer.queueRawHardwareBuffer(hb, width, height, shaderFmt));
+            requestRender();
+        }
+    }
+
+    /** Enables the HAL quad color correction in the viewfinder sharp pass. */
+    public void setQuadColorFix(boolean enabled, float[] columnMajorMatrix) {
+        if (mRenderer != null) {
+            queueEvent(() -> mRenderer.setQuadColorFix(enabled, columnMajorMatrix));
+            requestRender();
+        }
+    }
+
     /**
      * Begins settle tracking for an ISZ lens-switch mask (freezes the
      * presented frame until the sensor settles, then resumes live rendering

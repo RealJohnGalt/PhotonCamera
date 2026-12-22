@@ -74,7 +74,13 @@ std::array<float, 3> LinearParameters::sensorGains() const {
 }
 
 LinearSettings PostPipelineSettings::linearSettings() const {
-    if (sensorMode == -2) return {linear, Demosaicing::quad};
+    if (sensorMode <= -2 && sensorMode >= -5) {
+        // Quad frames arrive here already remosaiced to Bayer per frame, so
+        // demosaic follows the normal Bayer method selection below.
+        LinearSettings settings{linear, Demosaicing::quad};
+        settings.quadPhase = sensorMode == -3 ? 3 : sensorMode == -4 ? 1 : sensorMode == -5 ? 2 : 0;
+        return settings;
+    }
     if (sensorMode == 4) return {linear, Demosaicing::monochrome};
     if (mergedRgb) return {linear, Demosaicing::mergedRgb};
     using Method = settings::PostPipeline::BayerMethod;

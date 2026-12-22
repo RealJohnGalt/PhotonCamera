@@ -51,7 +51,7 @@ uniform vec3 Chrominance;
 // channel (0=R,1=G,2=B) of the raw photosite p, same anchoring as main()
 int hlFcol(ivec2 p) {
     ivec2 ph = ivec2(CfaPattern % 2, CfaPattern / 2);
-    ivec2 f = (QuadBayer == 1) ? (((p - ph * 2) / 2) & 1) : ((p - ph) & 1);
+    ivec2 f = (QuadBayer == 1) ? ((((p / 2) & 1) + ph) & 1) : ((p - ph) & 1);
     return (f.x + f.y == 1) ? 1 : (f.x == 0 ? 0 : 2);
 }
 
@@ -100,11 +100,14 @@ float hlRefavg(ivec2 p, int c) {
 
 void main() {
     ivec2 xy = ivec2(gl_FragCoord.xy) + ivec2(0, yOffset) - ivec2(OFFSET);
-    ivec2 fact = (xy)%2;
-    xy+=ivec2(CfaPattern%2,CfaPattern/2);
+    ivec2 fact;
     if (QuadBayer == 1) {
-        fact = (xy/2)%2;
-        xy+=ivec2(CfaPattern%2,CfaPattern/2)*2;
+        // Quad: classify by 2x2 block with phase rotation, fetch unshifted
+        // (the quad demosaic shaders work in raw coordinates).
+        fact = ((xy/2)%2 + ivec2(CfaPattern%2, CfaPattern/2)) % 2;
+    } else {
+        fact = xy%2;
+        xy+=ivec2(CfaPattern%2,CfaPattern/2);
     }
     float balance;
     vec4 gains;

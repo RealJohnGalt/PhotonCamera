@@ -407,7 +407,8 @@ public class DngCreator {
      * @param pattern CFA pattern type (use CFA_PATTERN_* constants)
      */
     public void setCFAPattern(int pattern) {
-        if (pattern < CFA_PATTERN_RGGB || pattern > CFA_PATTERN_BGGR) {
+        boolean quad = pattern <= -2 && pattern >= -5;
+        if (!quad && (pattern < CFA_PATTERN_RGGB || pattern > CFA_PATTERN_BGGR)) {
             throw new IllegalArgumentException("Invalid CFA pattern. Use CFA_PATTERN_* constants.");
         }
         setCFAPattern(nativePtr, pattern);

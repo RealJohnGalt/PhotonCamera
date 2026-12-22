@@ -479,6 +479,26 @@ public:
     }
 
     void setCFAPattern(int pattern) {
+        if (pattern <= -2 && pattern >= -5) {
+            // Quad Bayer codes: -2 RGGB, -3 BGGR, -4 GRBG, -5 GBRG.
+            const int phase = pattern == -3 ? 3 : pattern == -4 ? 1 : pattern == -5 ? 2 : 0;
+            metadata.cfa = phase;
+            metadata.quad_cfa = true;
+            const int px = phase % 2, py = phase / 2;
+            auto bayerColor = [](int fx, int fy) -> unsigned char {
+                return (fx + fy == 1) ? 1 : (fx == 0 ? 0 : 2); // G=1, R=0, B=2
+            };
+            for (int by = 0; by < 2; by++) {
+                for (int bx = 0; bx < 2; bx++) {
+                    const unsigned char c = bayerColor((bx + px) % 2, (by + py) % 2);
+                    for (int dy = 0; dy < 2; dy++)
+                        for (int dx = 0; dx < 2; dx++)
+                            metadata.cfa_pattern[(by * 2 + dy) * 4 + (bx * 2 + dx)] = c;
+                }
+            }
+            return;
+        }
+        metadata.quad_cfa = false;
         // Define CFA patterns based on enum values
         metadata.cfa = pattern;
         switch (metadata.cfa) {
@@ -689,7 +709,12 @@ public:
             }
             for (int i = 0; i < 4; i++) {
                 uint32_t bl;
-                if (metadata.cfa_pattern[i] == 1)
+                // For a quad CFA, entries 0..3 are the first pattern row, not the
+                // collapsed Bayer cell; derive collapsed green from the phase byte.
+                const bool isGreen = metadata.quad_cfa
+                        ? (((i % 2) + (metadata.cfa % 2)) % 2 + ((i / 2) + (metadata.cfa / 2)) % 2 == 1)
+                        : (metadata.cfa_pattern[i] == 1);
+                if (isGreen)
                     bl = useAverage ? (gsum + 1) / 2 : 2u * gsum;
                 else
                     bl = useAverage ? blackLevel[i]
@@ -721,9 +746,16 @@ public:
                 ? TINYDNG_COMPRESSION_NEW_JPEG : TINYDNG_COMPRESSION_NONE;
 
         cfa.present = 1;
-        cfa.pattern_size = 4;
-        cfa.pattern_dim[0] = cfa.pattern_dim[1] = 2;
-        memcpy(cfa.pattern, metadata.cfa_pattern, 4);
+        if (metadata.quad_cfa && !binnedData) {
+            cfa.pattern_size = 16;
+            cfa.pattern_dim[0] = cfa.pattern_dim[1] = 4;
+            memcpy(cfa.pattern, metadata.cfa_pattern, 16);
+        } else {
+            // Binned quad data collapses to Bayer: entries 0..3 hold that pattern.
+            cfa.pattern_size = 4;
+            cfa.pattern_dim[0] = cfa.pattern_dim[1] = 2;
+            memcpy(cfa.pattern, metadata.cfa_pattern, 4);
+        }
         raw.has_dng_version = 1;
         raw.dng_version[0] = 1;
         raw.dng_version[1] = 3;
