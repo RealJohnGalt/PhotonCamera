@@ -855,6 +855,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                     64f, 1023f, new float[]{1f, 1f, 1f}, rawVfRotationDeg(), phaseBin[1]);
             mTextureView.setRawHwZoomFrac(rawVfZoomFrac());
             mLastVfZoomFrac = rawVfZoomFrac();
+            if (zoomController != null) {
+                mLastVfFocusX = zoomController.getFocusX();
+                mLastVfFocusY = zoomController.getFocusY();
+                mTextureView.setRawHwFocus(mLastVfFocusX, mLastVfFocusY);
+            }
             if (!mRawVfLinearRegistered) {
                 mRawVfLinearRegistered = true;
                 mTextureView.setRawHwLinearCallback(this::onRawVfLinearFrame);
@@ -889,8 +894,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     private float[] mLastHsvUploaded;
     private String mLastLutKey;
     private long mLastTonePushMs;
-    private float mRawVfShadingMean = 1f;
     private boolean mRawVfLinearRegistered;
+    private float mLastVfFocusX = 0.5f, mLastVfFocusY = 0.5f;
+    private float[] mRawVfCurveWp;
     private float[] mRawVfCurveSmooth;
     private float mRawVfAwpSmooth = 1f;
     private boolean mRawVfCurveInit;
@@ -929,24 +935,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 int n = lensMap.getGainFactorCount();
                 if (mShadingScratch == null || mShadingScratch.length < n) mShadingScratch = new float[n];
                 lensMap.copyGainFactors(mShadingScratch, 0);
-                // Stills normalize shading by its per-pixel mean (Bayer2Float);
-                // match that here so finder exposure tracks the still. The
-                // map-wide mean also feeds the tone Reinhard white point.
-                double meanSum = 0;
-                int meanCnt = 0;
-                for (int i = 0; i + 3 < n; i += 4) {
-                    float mean = (mShadingScratch[i]
-                            + (mShadingScratch[i + 1] + mShadingScratch[i + 2]) * 0.5f
-                            + mShadingScratch[i + 3]) / 3f;
-                    meanSum += mean;
-                    meanCnt++;
-                    if (mean > 1e-4f) {
-                        mShadingScratch[i] /= mean;
-                        mShadingScratch[i + 1] /= mean;
-                        mShadingScratch[i + 2] /= mean;
-                        mShadingScratch[i + 3] /= mean;
-                    }
-                }
+                // Uploaded unnormalized: shaders derive the mean-normalized
+                // gains for values and the unnormalized mean for the
+                // Reinhard white point, mirroring Bayer2Float + Initial.
                 boolean anyNonOne = false;
                 for (int i = 0; i < n; i++) if (mShadingScratch[i] != 1.0f) { anyNonOne = true; break; }
                 boolean unchanged = mLastShadingGains != null && mLastShadingGains.length == n;
@@ -955,12 +946,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                         if (mLastShadingGains[i] != mShadingScratch[i]) { unchanged = false; break; }
                     }
                 }
-                if (meanCnt > 0) mRawVfShadingMean = (float) (meanSum / meanCnt);
                 if (anyNonOne && !unchanged) {
                     // Copy: the renderer holds the reference until its GL-thread upload.
                     mLastShadingGains = java.util.Arrays.copyOf(mShadingScratch, n);
                     mTextureView.queueShadingMap(mLastShadingGains, lensMap.getColumnCount(), lensMap.getRowCount());
-                    mTextureView.setRawHwShadingMean(mRawVfShadingMean);
                 }
             }
         } catch (Exception ignored) {
@@ -1008,6 +997,13 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         if (Math.abs(zoomFrac - mLastVfZoomFrac) > 0.001f) {
             mLastVfZoomFrac = zoomFrac;
             mTextureView.setRawHwZoomFrac(zoomFrac);
+        }
+        float focusX = zoomController == null ? 0.5f : zoomController.getFocusX();
+        float focusY = zoomController == null ? 0.5f : zoomController.getFocusY();
+        if (Math.abs(focusX - mLastVfFocusX) > 0.001f || Math.abs(focusY - mLastVfFocusY) > 0.001f) {
+            mLastVfFocusX = focusX;
+            mLastVfFocusY = focusY;
+            mTextureView.setRawHwFocus(focusX, focusY);
         }
         long toneNowMs = SystemClock.elapsedRealtime();
         if (toneNowMs - mLastTonePushMs > 1000) {
@@ -1193,6 +1189,14 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 if (t.toneModel == 0) return;
                 float[] wp = mRawVfParams != null && mRawVfParams.whitePoint != null
                         ? mRawVfParams.whitePoint : new float[]{1f, 1f, 1f};
+                // WB/lens change: reset EMA so the curve re-converges immediately.
+                if (mRawVfCurveWp == null
+                        || Math.abs(wp[0] - mRawVfCurveWp[0]) > 0.02f
+                        || Math.abs(wp[1] - mRawVfCurveWp[1]) > 0.02f
+                        || Math.abs(wp[2] - mRawVfCurveWp[2]) > 0.02f) {
+                    mRawVfCurveInit = false;
+                    mRawVfCurveWp = wp.clone();
+                }
                 RawVfExposureCurve.Result r = RawVfExposureCurve.compute(
                         copy, w, h, wp, rawVfNoiseVariance(), t);
                 if (!mRawVfCurveInit) {
@@ -1247,7 +1251,6 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             mTextureView.setRawHwTone(t.toneModel, t.saturation, t.contrast, t.shadows,
                     t.baseContrast, t.highlightRange, t.tonemapX1, t.tonemapX2, t.tonemapX3,
                     t.saturationRed, t.toneMix);
-            mTextureView.setRawHwShadingMean(mRawVfShadingMean);
             if (mRawVfParams != null && mRawVfParams.HSVMap != null) {
                 float[] hsv = mRawVfParams.HSVMap;
                 if (!java.util.Arrays.equals(hsv, mLastHsvUploaded)) {
