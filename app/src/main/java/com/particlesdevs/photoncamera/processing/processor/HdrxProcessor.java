@@ -37,6 +37,7 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.Map;
 
 public class HdrxProcessor extends ProcessorBase {
     private static final String TAG = "HdrxProcessor";
@@ -495,10 +496,19 @@ public class HdrxProcessor extends ProcessorBase {
         callback.onFinished();
     }
 
-    /** Exposure lookup tolerant of timestamp-key mismatches (non-ZSL results). */
+    /** Exposure lookup tolerant of timestamp-key mismatches (non-ZSL results):
+     *  falls back to the nearest-timestamp entry so per-frame layer
+     *  multipliers stay approximately correct for stacking. */
     private static double expoFor(HashMap<Long, Double> exposures, long ts) {
         Double v = exposures != null ? exposures.get(ts) : null;
-        if (v == null && exposures != null && !exposures.isEmpty()) v = exposures.values().iterator().next();
+        if (v == null && exposures != null && !exposures.isEmpty()) {
+            long bestD = Long.MAX_VALUE;
+            for (Map.Entry<Long, Double> e : exposures.entrySet()) {
+                long d = Math.abs(e.getKey() - ts);
+                if (d < bestD) { bestD = d; v = e.getValue(); }
+            }
+            Log.w(TAG, "expoFor: timestamp " + ts + " not in exposures, using nearest (dt=" + bestD + ")");
+        }
         return v != null && v > 0 ? v : 1.0;
     }
 
