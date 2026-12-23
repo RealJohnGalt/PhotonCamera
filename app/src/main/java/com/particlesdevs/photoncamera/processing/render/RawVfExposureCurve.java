@@ -32,6 +32,8 @@ public final class RawVfExposureCurve {
         public final float[] hist;     // 3*n curve histogram counts
         public final float[] ablcHist; // 3*ab ABLC histogram counts, or null
         public final int n, ab;
+        /** Raw pixels per readback block (maxpool white-search mass scaling). */
+        public float blockFactor = 1f;
 
         public Histograms(float[] hist, float[] ablcHist, int n, int ab) {
             this.hist = hist;
@@ -56,7 +58,7 @@ public final class RawVfExposureCurve {
     }
 
     /** Half-float bits -> float (matches HwBufferTex halfToFloatH). */
-    static float halfToFloat(int h) {
+    public static float halfToFloat(int h) {
         int exp = (h >> 10) & 31;
         if (exp == 0) return (h & 1023) * 0x1p-24f;
         int raw = ((h & 0x8000) << 16) | ((exp + 112) << 23) | ((h & 1023) << 13);
@@ -75,7 +77,36 @@ public final class RawVfExposureCurve {
     }
 
     private static final class Estimate {
-        float gain, white;
+        float gain, white, avg;
+    }
+
+    /** Top-mass white search (stills estimate() second half), factored out
+     *  so it can run on the max-pooled histogram (see evaluate). */
+    private static float whiteSearch(float[] hist, float[] mapped, int n, RawVfToneSettings t, float gain) {
+        return whiteSearch(hist, mapped, n, t, gain, .005f);
+    }
+
+    private static float whiteSearch(float[] hist, float[] mapped, int n, RawVfToneSettings t, float gain,
+                                     float massFrac) {
+        float white = Float.MAX_VALUE;
+        float sum = 0;
+        double count = 0;
+        for (int c = 0; c < 3; ++c) {
+            double mass = 0;
+            for (int i = 0; i < n; i++) mass += hist[c * n + i];
+            count = 0;
+            sum = 0;
+            float lo = Math.max(n * 2.f / 3.f, n / (gain + .001f));
+            for (int i = n - 1; i > lo; --i) {
+                float h = hist[c * n + i];
+                sum += h * mapped[c * n + i];
+                count += h;
+                if (count > mass * massFrac) break;
+            }
+            float wc = (count > 0 ? sum / (float) count : n - 1.f) / n;
+            white = Math.min(white, wc);
+        }
+        return white;
     }
 
     private static Estimate estimate(float[] hist, float[] mapped, int n, RawVfToneSettings t, double variance) {
@@ -96,24 +127,11 @@ public final class RawVfExposureCurve {
         float avg = count > 0 ? sum / (float) count : target;
         float gain = Math.min(target / Math.max(avg, 1e-4f),
                 Math.min(t.aeGainMax, Math.max(1.f, (float) (t.aeNoiseMax / Math.sqrt(Math.max(variance, 1e-12))))));
-        float white = Float.MAX_VALUE;
-        for (int c = 0; c < 3; ++c) {
-            double mass = 0;
-            for (int i = 0; i < n; i++) mass += hist[c * n + i];
-            count = 0;
-            sum = 0;
-            float lo = Math.max(n * 2.f / 3.f, n / (gain + .001f));
-            for (int i = n - 1; i > lo; --i) {
-                float h = hist[c * n + i];
-                sum += h * mapped[c * n + i];
-                count += h;
-                if (count > mass * .005f) break;
-            }
-            white = Math.min(white, (count > 0 ? sum / (float) count : n - 1.f) / n);
-        }
+        float white = whiteSearch(hist, mapped, n, t, gain);
         Estimate e = new Estimate();
         e.gain = gain;
         e.white = white;
+        e.avg = avg;
         return e;
     }
 
@@ -155,11 +173,49 @@ public final class RawVfExposureCurve {
         return new Histograms(hist, ablcHist, n, ab);
     }
 
-    /**
-     * @param variance noise variance as in stills (noiseS*.5 + noiseO)
-     * @param noiseO single-frame offset variance (ABLC noise term)
-     */
+    /** Histogram of (value - blackB2F) per channel, via integer bin shift. */
+    private static float[] shiftedHist(float[] hist, float[] blackB2f, float[] extent, int n) {
+        float[] out = new float[hist.length];
+        for (int c = 0; c < 3; c++) {
+            int shift = Math.round(blackB2f[c] * (1.f / extent[c]) * (n - 1));
+            if (shift <= 0) {
+                System.arraycopy(hist, c * n, out, c * n, n);
+            } else {
+                for (int i = 0; i < n; i++) {
+                    int src = i + shift;
+                    out[c * n + i] = src < n ? hist[c * n + src] : 0f;
+                }
+            }
+        }
+        return out;
+    }
+
+    private static float[] buildMapped(float[] extent, float adaptiveWP, int n) {
+        float[] mapped = new float[3 * n];
+        for (int c = 0; c < 3; c++) {
+            for (int i = 0; i < n; i++) {
+                mapped[c * n + i] = encode((i + .5f) / (n - 1) * extent[c] / adaptiveWP) * (n - 1);
+            }
+        }
+        return mapped;
+    }
+
+    /** Single-histogram evaluation (white search on the averaged histogram). */
     public static Result evaluate(Histograms hs, float[] whitePoint,
+                                  double variance, double noiseO, RawVfToneSettings t) {
+        return evaluate(hs, null, whitePoint, variance, noiseO, t);
+    }
+
+    /**
+     * @param hs averaged histograms (gain + ABLC)
+     * @param hsMax max-pooled histograms for the white search, or null to
+     *              search on hs. Stills see full-res specular peaks; the
+     *              area-averaged finder readback dilutes them, deflating
+     *              awp and brightening the finder in specular scenes.
+     * @param variance noise variance as in stills (noiseS*.5 + noiseO)
+     * @param noiseO offset variance for the ABLC term (histogram-scale)
+     */
+    public static Result evaluate(Histograms hs, Histograms hsMax, float[] whitePoint,
                                   double variance, double noiseO, RawVfToneSettings t) {
         int n = hs.n;
         int ab = hs.ab;
@@ -176,6 +232,7 @@ public final class RawVfExposureCurve {
         double ablcGain = 1.0 / (16.0 * ablcNoise + ablcFloor);
 
         float[] blackAdjRaw = new float[3];
+        float[] blackB2f = new float[3];
         if (hs.ablcHist != null && safeNoiseO > 0) {
             float[] ablcHist = hs.ablcHist;
             for (int c = 0; c < 3; c++) {
@@ -189,6 +246,7 @@ public final class RawVfExposureCurve {
                         double black = (double) i / (ab - 1) - (4.0 - 2.326) * ablcNoise * ablcGain;
                         double hi = t.ablcMinExposureMpy * (ablcNoise + ablcFloor) * ablcGain;
                         double blackB2F = Math.max(0.0, Math.min(black, hi)) / ablcGain;
+                        blackB2f[c] = (float) blackB2F;
                         float wp = whitePoint != null && whitePoint.length > c ? whitePoint[c] : 1f;
                         blackAdjRaw[c] = (float) (blackB2F * wp);
                         break;
@@ -197,25 +255,36 @@ public final class RawVfExposureCurve {
             }
         }
 
+        // Curve estimation runs on the ABLC-shifted histogram (stills gather
+        // the curve histogram after the ABLC node; the finder readback is
+        // pre-ABLC so both ABLC estimation and curve estimation see the
+        // same domain stills use at each stage).
+        float[] curveHist = hist;
+        float[] maxHist = hsMax != null ? hsMax.hist : null;
+        if (blackB2f[0] > 0 || blackB2f[1] > 0 || blackB2f[2] > 0) {
+            curveHist = shiftedHist(hist, blackB2f, extent, n);
+            if (maxHist != null && hsMax.n == n) {
+                maxHist = shiftedHist(maxHist, blackB2f, extent, n);
+            }
+        }
+
         float adaptiveWP = 1f;
-        float[] mapped = new float[3 * n];
-        Estimate scene = null;
-        for (int pass = 0; pass < 2; pass++) {
-            for (int c = 0; c < 3; c++) {
-                for (int i = 0; i < n; i++) {
-                    mapped[c * n + i] = encode((i + .5f) / (n - 1) * extent[c] / adaptiveWP) * (n - 1);
-                }
+        float[] mapped = buildMapped(extent, adaptiveWP, n);
+        Estimate scene = estimate(curveHist, mapped, n, t, variance);
+        if (t.aeAdaptiveWP && t.aeEnableWP) {
+            // White search on the max-pooled histogram when available
+            // (specular peaks survive max-pooling; the averaged readback
+            // dilutes them and deflates awp). No hard clamp here: the
+            // caller temporally median-filters the raw estimate.
+            float white = maxHist != null && hsMax.n == n
+                    ? whiteSearch(maxHist, mapped, n, t, scene.gain,
+                            .005f / Math.max(1f, hsMax.blockFactor))
+                    : scene.white;
+            if (white > 1) {
+                adaptiveWP = (float) Math.pow((white + .055f) / 1.055f, 2.4f);
+                mapped = buildMapped(extent, adaptiveWP, n);
+                scene = estimate(curveHist, mapped, n, t, variance);
             }
-            scene = estimate(hist, mapped, n, t, variance);
-            if (pass == 0 && t.aeAdaptiveWP && t.aeEnableWP && scene.white > 1) {
-                // No hard clamp here: the caller temporally median-filters
-                // the raw estimate (stills are unclamped but stable via the
-                // merged histogram; histogram averaging + median gives the
-                // finder equivalent stability without the <=2 bright bias).
-                adaptiveWP = (float) Math.pow((scene.white + .055f) / 1.055f, 2.4f);
-                continue;
-            }
-            break;
         }
 
         float gain = scene.gain, left = 0, right = 0;
@@ -230,11 +299,11 @@ public final class RawVfExposureCurve {
         float knee = 1f;
         if (t.aeHighlightCompression) {
             double clipped = 0, total = 0;
-            for (int i = 0; i < hist.length; i++) {
-                total += hist[i];
+            for (int i = 0; i < curveHist.length; i++) {
+                total += curveHist[i];
                 float resp = reinhard(mix(mapped[i] / (n - 1), (float) Math.sqrt(mapped[i] / (n - 1)),
                         t.aeApplyGammaMix) * gain, white);
-                if (resp > 1 + t.aeClipTolerance) clipped += hist[i];
+                if (resp > 1 + t.aeClipTolerance) clipped += curveHist[i];
             }
             float frac = total > 0 ? (float) (clipped / total) : 0;
             knee = mix(t.aeKneeMax, Math.min(t.aeKneeMin, t.aeKneeMax),

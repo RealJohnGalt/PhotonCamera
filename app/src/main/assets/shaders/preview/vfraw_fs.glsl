@@ -97,7 +97,15 @@ float normAt(ivec2 px) {
     // Clipping every channel at raw white instead skews clipped colours
     // into pink/magenta highlights that stills do not show.
     float ntrl = max(neutralOf(c), 1e-4);
+#ifdef OUTPUT_LINEAR
+    // Estimation domain must match stills' histogram input (Bayer2Float +
+    // convert output, WP-divided but NOT WP-clipped): clipping at WP here
+    // compressed the readback histogram (avg ~40% low -> curve gain
+    // cap-bound at 4.06 vs stills' 2.43 in bright scenes -> VF hot).
+    return max(v, 0.0);
+#else
     return clamp(v / ntrl, 0.0, 1.0) * ntrl;
+#endif
 }
 
 float lumAt(ivec2 px) {
@@ -338,16 +346,29 @@ void main() {
                                                 int((float(j) + 0.5) * step.y)));
                 int ch = channelAt(tp);
                 float v = normAt(tp);
+#ifdef MAXPOOL
+                // Max-pool variant (linear analysis only): per-channel
+                // footprint max, so speculars survive downscaling for the
+                // estimator's white search (stills see full-res peaks).
+                if (ch == 0) { acc.r = max(acc.r, v); cnt.r += 1.0; }
+                else if (ch == 1) { acc.g = max(acc.g, v); cnt.g += 1.0; }
+                else { acc.b = max(acc.b, v); cnt.b += 1.0; }
+#else
                 if (ch == 0) { acc.r += v; cnt.r += 1.0; }
                 else if (ch == 1) { acc.g += v; cnt.g += 1.0; }
                 else { acc.b += v; cnt.b += 1.0; }
+#endif
                 if (uPeak > 0.5) {
                     float lum = v / max(neutralOf(ch), 1e-4);
                     lsum += lum; lsq += lum * lum; ln++;
                 }
             }
         }
+#ifdef MAXPOOL
+        col = acc;
+#else
         col = acc / max(cnt, vec3(1.0));
+#endif
         ivec2 pc = clampPx(ivec2(floor(center)));
         if (cnt.r < 0.5) col.r = normAt(nearestOfChannel(0, pc));
         if (cnt.g < 0.5) col.g = normAt(nearestOfChannel(1, pc));

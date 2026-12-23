@@ -866,13 +866,20 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private int mFusedDisabledFmt = -1;
     // Linear analysis (exposure curve) + adaptive render scale.
     public interface LinearFrameCallback {
-        /** Buffer is renderer-owned and reused; copy if retaining asynchronously. */
-        void onLinearFrame(short[] halfRgba, int width, int height);
+        /** Buffers are renderer-owned and reused; copy if retaining asynchronously.
+         *  maxpool may be null until the first max-pooled frame lands. */
+        void onLinearFrame(short[] halfRgba, short[] maxpoolRgba, int width, int height);
     }
     private volatile LinearFrameCallback mLinearCallback;
     private int mFusedLinearProgram;
     private int mFusedLinearFmt = -1;
+    private int mFusedLinearMaxProgram;
+    private int mFusedLinearMaxFmt = -1;
     private int mLinearFbo, mLinearTex;
+    private int mLinearMaxFbo, mLinearMaxTex;
+    private short[] mLinearMaxBuffer;
+    private java.nio.ByteBuffer mLinearMaxByteBuffer;
+    private short[] mLinearMaxLatest;
     private short[] mLinearBuffer;
     private int[] mLinearPbos;
     private long[] mLinearFences;
@@ -985,6 +992,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         mRawHwProgramFmt = -1;
         mFusedProgram = 0; mFusedFmt = -1; mFusedFailCount = 0; mFusedDisabledFmt = -1;
         mFusedLinearProgram = 0; mFusedLinearFmt = -1; mLinearFbo = 0; mLinearTex = 0;
+        mFusedLinearMaxProgram = 0; mFusedLinearMaxFmt = -1; mLinearMaxFbo = 0; mLinearMaxTex = 0;
+        mLinearMaxLatest = null;
         mLinearPbos = null; mLinearFences = null; mLinearPending = null; mLinearNextSlot = 0;
         mCurveTex = 0; mHsvTex = 0; mLutTex = 0; mPendingHsv = null;
         mPendingLutBitmap = null; mPendingCurve = null; mExposureOn = 0;
@@ -1433,6 +1442,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         mRawHwBin = Math.max(1, binFactor);
         mRawHwBlack = black;
         mRawHwWhite = white;
+        android.util.Log.i("RawVfWhiteLvl", "white=" + white + " black=" + black + " bin=" + binFactor);
         if (wb != null && wb.length >= 3) mRawHwWB = wb.clone();
         mRawHwRotationDeg = ((rotationDeg % 360) + 360) % 360;
         mHwConfigVersion++;
@@ -2315,6 +2325,50 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         return mFusedLinearProgram != 0;
     }
 
+    /** Max-pooled linear variant (specular-preserving white search). */
+    private boolean ensureFusedLinearMaxProgram(int fmt) {
+        if (mFusedLinearMaxProgram != 0 && mFusedLinearMaxFmt == fmt) return true;
+        if (mFusedLinearMaxProgram != 0) {
+            GLES20.glDeleteProgram(mFusedLinearMaxProgram);
+            mFusedLinearMaxProgram = 0;
+        }
+        String vs = loadAsset("shaders/preview/vfquad_vs.glsl");
+        String fs = "#define OUTPUT_LINEAR 1\n#define MAXPOOL 1\n"
+                + (fmt == 2 ? "#define RAW16 1\n" : "")
+                + loadAsset("shaders/preview/vfraw_fs.glsl");
+        mFusedLinearMaxProgram = loadShader(vs, fs);
+        mFusedLinearMaxFmt = fmt;
+        return mFusedLinearMaxProgram != 0;
+    }
+
+    private boolean ensureLinearMaxFbo() {
+        if (mLinearMaxFbo != 0 && mLinearMaxTex != 0) return true;
+        if (mLinearMaxTex == 0) {
+            int[] tex = new int[1];
+            GLES20.glGenTextures(1, tex, 0);
+            mLinearMaxTex = tex[0];
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mLinearMaxTex);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+            GLES30.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, LINEAR_W, LINEAR_H, 0,
+                    GLES20.GL_RGBA, GLES30.GL_HALF_FLOAT, null);
+        }
+        if (mLinearMaxFbo == 0) {
+            int[] fbo = new int[1];
+            GLES30.glGenFramebuffers(1, fbo, 0);
+            mLinearMaxFbo = fbo[0];
+        }
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, mLinearMaxFbo);
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+                GLES20.GL_TEXTURE_2D, mLinearMaxTex, 0);
+        boolean complete = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
+                == GLES30.GL_FRAMEBUFFER_COMPLETE;
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
+        return complete;
+    }
+
     private boolean ensureLinearFbo() {
         if (mLinearFbo != 0 && mLinearTex != 0) return true;
         if (mLinearTex == 0) {
@@ -2399,6 +2453,11 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             java.nio.ByteBuffer data = (java.nio.ByteBuffer) GLES30.glMapBufferRange(
                     GLES30.GL_PIXEL_PACK_BUFFER, 0, size, GLES30.GL_MAP_READ_BIT);
             if (data != null) {
+                // glMapBufferRange's ByteBuffer defaults to BIG_ENDIAN order;
+                // without this the half-floats byte-swap into garbage (the
+                // curve/ABLC estimates were silently garbage-driven: dim
+                // scenes matched only because gain was cap-bound either way).
+                data.order(java.nio.ByteOrder.nativeOrder());
                 data.asShortBuffer().get(mLinearBuffer);
                 ok = true;
                 GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER);
@@ -2409,25 +2468,13 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             mLinearPending[slot] = false;
             if (ok) {
                 LinearFrameCallback cb = mLinearCallback;
-                if (cb != null) cb.onLinearFrame(mLinearBuffer, LINEAR_W, LINEAR_H);
+                if (cb != null) cb.onLinearFrame(mLinearBuffer, mLinearMaxLatest, LINEAR_W, LINEAR_H);
             }
         }
     }
 
-    /** Renders the LINEAR variant at 256x192; readback is async via ping-pong PBOs. GL thread. */
-    private void runLinearAnalysis() {
-        harvestLinearReadbacks();
-        if (mRawHwTex == 0 || mPendingHwFmt < 0) return;
-        int fmt = mPendingHwFmt;
-        if (!ensureFusedLinearProgram(fmt) || !ensureLinearFbo()) return;
-        ensureLinearPbos();
-        int slot = mLinearNextSlot;
-        mLinearNextSlot = (slot + 1) % mLinearPbos.length;
-        if (mLinearPending[slot]) return; // both slots in flight; harvested next cadence
-        int prog = mFusedLinearProgram;
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, mLinearFbo);
-        GLES20.glViewport(0, 0, LINEAR_W, LINEAR_H);
-        GLES20.glDisable(GLES20.GL_BLEND);
+    /** Shared uniform setup for both linear-analysis program variants. GL thread. */
+    private void setLinearUniforms(int prog, int fmt) {
         GLES20.glUseProgram(prog);
         uploadPendingShading();
         uni1i(prog, "uRaw", 0);
@@ -2440,12 +2487,14 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         uni1f(prog, "uWhite", mRawHwWhite);
         uni1i(prog, "uRot", (mRawHwRotationDeg / 90) & 3);
         uni1f(prog, "uMirror", mMirrorPreview ? 1f : 0f);
-        float cropWpx = mPendingHwW * mHwCropFracX;
-        float cropHpx = mPendingHwH * mHwCropFracY;
-        float ccx = Math.max(cropWpx * 0.5f, Math.min(mPendingHwW - cropWpx * 0.5f, mRawHwFocusX * mPendingHwW));
-        float ccy = Math.max(cropHpx * 0.5f, Math.min(mPendingHwH - cropHpx * 0.5f, mRawHwFocusY * mPendingHwH));
-        uni2f(prog, "uCropCenter", ccx, ccy);
-        uni2f(prog, "uCropSize", mPendingHwW * mHwCropFracX, mPendingHwH * mHwCropFracY);
+        // Estimation domain = full sensor frame (zoom crop only), NOT the
+        // display aspect crop: stills estimate curve/ABLC from the full
+        // merged frame. Using the display crop here biased the curve gain
+        // whenever the crop excluded bright/dark frame edges (e.g. windows
+        // at the frame edge -> avg too low -> gain too high -> VF hot).
+        float zf = Math.max(0.05f, Math.min(1f, mRawHwZoomFrac));
+        uni2f(prog, "uCropCenter", mPendingHwW * 0.5f, mPendingHwH * 0.5f);
+        uni2f(prog, "uCropSize", mPendingHwW * zf, mPendingHwH * zf);
         uni2f(prog, "uOutSize", LINEAR_W, LINEAR_H);
         float[] neutral = mRawHwNeutral;
         uni3f(prog, "uNeutral", neutral[0], neutral[1], neutral[2]);
@@ -2462,6 +2511,24 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mRawHwTex);
         GLES20.glActiveTexture(GLES30.GL_TEXTURE1);
         if (mShadingTex != 0) GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mShadingTex);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+    }
+
+    /** Renders the LINEAR variant at 512x384; readback is async via ping-pong PBOs. GL thread. */
+    private void runLinearAnalysis() {
+        harvestLinearReadbacks();
+        if (mRawHwTex == 0 || mPendingHwFmt < 0) return;
+        int fmt = mPendingHwFmt;
+        if (!ensureFusedLinearProgram(fmt) || !ensureLinearFbo()) return;
+        ensureLinearPbos();
+        int slot = mLinearNextSlot;
+        mLinearNextSlot = (slot + 1) % mLinearPbos.length;
+        if (mLinearPending[slot]) return; // both slots in flight; harvested next cadence
+        int prog = mFusedLinearProgram;
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, mLinearFbo);
+        GLES20.glViewport(0, 0, LINEAR_W, LINEAR_H);
+        GLES20.glDisable(GLES20.GL_BLEND);
+        setLinearUniforms(prog, fmt);
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
         GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, mLinearPbos[slot]);
         GLES30.glReadPixels(0, 0, LINEAR_W, LINEAR_H, GLES20.GL_RGBA, GLES30.GL_HALF_FLOAT, 0);
@@ -2476,6 +2543,9 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             mLinearPending[slot] = true; // reuse harvest path with a never-signaling fence below
             mLinearFences[slot] = -1L; // sentinel: harvest maps unconditionally
         }
+        // (Max-pooled white search removed: with the readback WP-clip fixed
+        // the averaged histogram's white matches stills; the maxpool mass
+        // fraction semantics made it worse. mLinearMaxLatest stays null.)
     }
 
     private boolean renderRawHw(int targetFbo, int vw, int vh) {
