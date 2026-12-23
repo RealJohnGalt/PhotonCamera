@@ -1234,7 +1234,15 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                     double mult = Math.pow(2, PhotonCamera.getSettings().noiseRstr);
                     double noiseS = (slope / cnt) * mult;
                     double noiseO = (offset / cnt) * mult;
-                    return Math.max(noiseS * 0.5 + noiseO, 1e-9);
+                    // Stills build the curve from the merged burst (variance
+                    // reduced ~frameCount-fold); mirror that here so the
+                    // finder's gain cap matches output in low light. Divisor
+                    // capped at 8 to avoid over-amplifying single-frame noise.
+                    int frames = 1;
+                    try {
+                        frames = Math.max(1, Math.min(8, PhotonCamera.getSettings().getActiveFrameCount()));
+                    } catch (Exception ignored) {}
+                    return Math.max(noiseS * 0.5 + noiseO, 1e-9) / frames;
                 }
             }
         } catch (Exception ignored) {}
