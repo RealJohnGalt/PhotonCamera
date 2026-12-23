@@ -849,6 +849,32 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         // stale key (previously the finder stayed in the reset state until
         // WB drifted — visible as a tint that cleared only after capture).
         mQuadVfCfgKey = null;
+        // Session (re)start (initial open, lens/mode switch, return from
+        // gallery): the GL context may have been recreated while away,
+        // killing every uploaded texture. Clear the process-lifetime
+        // upload dedupe caches so HSV/PostLut/shading/LLF-LUT force a
+        // re-upload on this session's pushes instead of the fused pass
+        // sampling dead textures (wrong colors, pulsing vignette, very
+        // dark finder after gallery return).
+        mLastHsvUploaded = null;
+        mLastLutKey = null;
+        mLastShadingGains = null;
+        mLlfLutCache = null;
+        mLlfLutSig = 0;
+        // Fresh curve EMA: a stale smooth/awp carried across sessions (or
+        // seeded by first garbage frames) caused bright/dark swings.
+        mRawVfCurveInit = false;
+        mRawVfCurveWp = null;
+        mRawVfAwpSmooth = 1f;
+        // Transient native-import failures during the previous session's
+        // teardown must not blacklist this buffer key for the process
+        // lifetime (that silently demoted the whole next session to HAL).
+        try {
+            if (mImageReaderRaw != null) {
+                String key = rawVfKey(mTargetFormat, mImageReaderRaw.getWidth(), mImageReaderRaw.getHeight());
+                synchronized (RAW_VF_FAILED) { RAW_VF_FAILED.remove(key); }
+            }
+        } catch (Exception ignored) {}
         if (phaseBin != null) {
             // Defaults here; feedRawViewfinder pushes format-exact levels/WB per frame.
             mTextureView.setRawHwViewfinder(true, phaseBin[0],
