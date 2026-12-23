@@ -103,7 +103,7 @@ static inline float halfToFloatH(uint16_t h) {
 extern "C" JNIEXPORT void JNICALL
 Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemosaicQuad(
         JNIEnv* env, jclass /*clazz*/, jobject inBuffer, jint bits, jboolean fp16,
-        jobject outBuffer, jint w, jint h, jint phase) {
+        jobject outBuffer, jint w, jint h, jint phase, jfloat gainR, jfloat gainG, jfloat gainB) {
     const uint8_t* src = static_cast<const uint8_t*>(env->GetDirectBufferAddress(inBuffer));
     uint16_t* out = static_cast<uint16_t*>(env->GetDirectBufferAddress(outBuffer));
     if (!src || !out || w < 4 || h < 4) return;
@@ -287,9 +287,9 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
             int fx = (x & 1) ^ px;
             int ch = (fx + fy == 1) ? 1 : (fx == 0 ? 0 : 2);
             float v;
-            if (ch == 0) v = coarseR[y * w + x] + clipDetail(0.8f * interpResid(px, py, float(x), float(y)), x, y);
-            else if (ch == 2) v = coarseB[y * w + x] + clipDetail(0.8f * interpResid(px ^ 1, py ^ 1, float(x), float(y)), x, y);
-            else v = coarseG[y * w + x] + clipDetail(0.5f * (interpResid(px ^ 1, py, float(x), float(y)) +
+            if (ch == 0) v = coarseR[y * w + x] + clipDetail(gainR * interpResid(px, py, float(x), float(y)), x, y);
+            else if (ch == 2) v = coarseB[y * w + x] + clipDetail(gainB * interpResid(px ^ 1, py ^ 1, float(x), float(y)), x, y);
+            else v = coarseG[y * w + x] + clipDetail(gainG * 0.5f * (interpResid(px ^ 1, py, float(x), float(y)) +
                                                   interpResid(px, py ^ 1, float(x), float(y))), x, y);
             int ivv = int(v + 0.5f);
             orow[x] = static_cast<uint16_t>(ivv <= 0 ? 0 : ivv >= 65535 ? 65535 : ivv);
