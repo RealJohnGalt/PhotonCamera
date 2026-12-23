@@ -117,7 +117,7 @@ void checkContextSampling(photon::gpu::ComputeContext& context) {
     for (bool preferLinear : {false, true}) {
         auto seq = gpu.sequence();
         LinearSettings settings;
-        PostState state{gpu, *seq, size, settings, {}, {}, {}};
+        PostState state{gpu, seq, size, settings, {}, {}, {}};
         auto src = state.uploadRgba(source), map = state.uploadRgba({{1, 1}, {0x3c003c00u, 0u}});
         auto grid = state.fullFloat({2, 2}, preferLinear);
         auto data = gpu.tensorT<float>(std::vector<float>{0.f, .5f, .25f, .75f}, kp::Memory::MemoryTypes::eHost);
@@ -168,7 +168,7 @@ void checkPackedBayer2Float(photon::gpu::ComputeContext& context) {
         settings.whitePoint = {.25f, .5f, 1.f};
         auto& gpu = context.device();
         auto seq = gpu.sequence();
-        PostState s{gpu, *seq, size, settings, {}, {}, {}};
+        PostState s{gpu, seq, size, settings, {}, {}, {}};
         s.mergedBayer = s.uploadPacked(raw.data(), size);
         PostGraph graph;
         graph.add(node::Bayer2Float, sensor, test.offset);
@@ -386,7 +386,7 @@ void checkPostLifetimes(photon::gpu::ComputeContext& context) {
     const std::vector<uint16_t> raw(size.x * size.y, f32ToF16(.25f));
     auto& gpu = context.device();
     auto seq = gpu.sequence();
-    PostState s{gpu, *seq, size, settings, {}, {}, {}};
+    PostState s{gpu, seq, size, settings, {}, {}, {}};
     s.rgb = s.destination = s.rgba(size);
     s.mergedBayer = s.uploadPacked(raw.data(), size);
     std::weak_ptr<kp::Image> input = s.mergedBayer.memory, calibrated;
@@ -429,7 +429,7 @@ void checkPackedGradients(photon::gpu::ComputeContext& context) {
     auto& gpu = context.device();
     auto seq = gpu.sequence();
     LinearSettings settings;
-    PostState state{gpu, *seq, size, settings, {}, {}, {}};
+    PostState state{gpu, seq, size, settings, {}, {}, {}};
     auto src = state.uploadRgba(input);
     auto dst = state.packedPair(size);
     using Pass = shaders::convdiff;
@@ -458,7 +458,7 @@ void checkPackedLuma(photon::gpu::ComputeContext& context) {
     auto& gpu = context.device();
     auto seq = gpu.sequence();
     LinearSettings settings;
-    PostState state{gpu, *seq, size, settings, {}, {}, {}};
+    PostState state{gpu, seq, size, settings, {}, {}, {}};
     auto input = state.uploadPacked(pixels.data(), size);
     auto dst = state.packedScalar(reduced);
     using Pass = shaders::down_luma;
@@ -512,7 +512,7 @@ void checkLocalLaplacian(photon::gpu::ComputeContext& context) {
         auto& gpu = context.device();
         auto seq = gpu.sequence();
         const auto linear = shot.linearSettings();
-        PostState state{gpu, *seq, size, linear, {}, {}, {}};
+        PostState state{gpu, seq, size, linear, {}, {}, {}};
         state.rgb = state.uploadRgba(input);
         state.destination = state.rgba(size);
         PostGraph graph;

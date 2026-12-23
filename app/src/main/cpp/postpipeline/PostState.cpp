@@ -237,14 +237,6 @@ void PostState::awaitChunks() {
     outstandingChunks.clear();
 }
 
-Scalar PostState::scalar(Size size) const {
-    return {std::static_pointer_cast<kp::Image>(gpu::pooledHalfImage(gpu, size.x, size.y, 1)), size};
-}
-
-Plane<Format::rg16f> PostState::rg(Size size) const {
-    return {std::static_pointer_cast<kp::Image>(gpu::pooledHalfImage(gpu, size.x, size.y, 2)), size};
-}
-
 Rgba PostState::rgba(Size size) const {
     return {std::static_pointer_cast<kp::Image>(gpu::pooledHalfImage(gpu, size.x, size.y, 4)), size};
 }

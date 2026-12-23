@@ -118,8 +118,6 @@ struct PostState {
 
     // Scratch planes come from the context plane pool when available (see
     // ComputeContext.cpp); the pool is keyed by storage kind and size.
-    Scalar scalar(Size size) const;
-    Plane<Format::rg16f> rg(Size size) const;
     Rgba rgba(Size size) const;
 
   private:

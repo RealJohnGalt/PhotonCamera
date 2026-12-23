@@ -10,6 +10,7 @@ uniform float uShadingOn;
 uniform vec2 uShadingGrid;
 uniform int uRot;            // 0..3 quarter-turns: display uv -> sensor uv
 uniform float uMirror;
+uniform vec2 uCropFrac;      // fraction of the Bayer frame covered (aspect crop * zoom), centred
 out vec4 Output;
 in vec2 vUv;
 
@@ -54,6 +55,8 @@ void main() {
     else suv = vec2(-c.y, c.x);
     if (uMirror > 0.5) suv.x = -suv.x;
     suv += 0.5;
+    // Centre crop (preview aspect + digital zoom), in sensor-oriented space.
+    suv = (1.0 - uCropFrac) * 0.5 + suv * uCropFrac;
 
     ivec2 m = ivec2(floor(suv * uBayerSize));
     int ch = macroColor(m);

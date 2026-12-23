@@ -12,6 +12,7 @@ uniform int uQuadPhase;      // collapsed Bayer byte: 0 RGGB, 1 GRBG, 2 GBRG, 3 
 uniform vec3 uBlack;
 uniform float uWhite;
 uniform vec3 uWB;
+uniform int uBin;            // 1 = native Bayer (single sample), 2 = quad 2x2 mean
 out vec4 Output;
 in vec2 vUv;
 
@@ -38,16 +39,18 @@ int macroColor(ivec2 m) {
 
 void main() {
     // FBO row 0 is GL bottom (vUv.y=1 there); flip so texture row 0 = sensor top.
-    ivec2 m = ivec2(floor(vec2(vUv.x, 1.0 - vUv.y) * uRawSize * 0.5));
+    ivec2 m = ivec2(floor(vec2(vUv.x, 1.0 - vUv.y) * uRawSize / float(uBin)));
     int ch = macroColor(m);
     float blk = (ch == 0) ? uBlack.r : (ch == 1 ? uBlack.g : uBlack.b);
     float gain = (ch == 0) ? uWB.r : (ch == 1 ? uWB.g : uWB.b);
-    ivec2 b = m * 2;
+    ivec2 b = m * uBin;
     float inv = 1.0 / max(uWhite - blk, 1.0);
-    float s = 0.0;
-    s += clamp((float(sampleRaw(b)) - blk) * inv, 0.0, 1.0);
-    s += clamp((float(sampleRaw(b + ivec2(1, 0))) - blk) * inv, 0.0, 1.0);
-    s += clamp((float(sampleRaw(b + ivec2(0, 1))) - blk) * inv, 0.0, 1.0);
-    s += clamp((float(sampleRaw(b + ivec2(1, 1))) - blk) * inv, 0.0, 1.0);
-    Output = vec4(s * 0.25 * gain, 0.0, 0.0, 1.0);
+    float s = clamp((float(sampleRaw(b)) - blk) * inv, 0.0, 1.0);
+    if (uBin == 2) {
+        s += clamp((float(sampleRaw(b + ivec2(1, 0))) - blk) * inv, 0.0, 1.0);
+        s += clamp((float(sampleRaw(b + ivec2(0, 1))) - blk) * inv, 0.0, 1.0);
+        s += clamp((float(sampleRaw(b + ivec2(1, 1))) - blk) * inv, 0.0, 1.0);
+        s *= 0.25;
+    }
+    Output = vec4(s * gain, 0.0, 0.0, 1.0);
 }
