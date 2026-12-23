@@ -336,6 +336,25 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     )
     public int adrcDisabled = 0;
 
+    @SensorConfig(
+            title = "Disable raw viewfinder",
+            description = "Disable the raw viewfinder on this sensor in all modes (the HAL viewfinder is used instead)",
+            entries = {"Off", "On"},
+            entryValues = {"0", "1"},
+            defaultValue = 0
+    )
+    public int disableRawViewfinder = 0;
+
+    @SensorConfig(
+            title = "Disable raw viewfinder on quad",
+            description = "Disable the raw viewfinder on this sensor only when the Quad Bayer "
+                    + "(full resolution) toggle is on. The quad arrangement override alone does not trigger this",
+            entries = {"Off", "On"},
+            entryValues = {"0", "1"},
+            defaultValue = 0
+    )
+    public int disableRawViewfinderOnQuad = 0;
+
     private static int mTargetFormat = RAW_FORMAT;
     private ManualModeConsole manualModeConsole;
     private final ParamController paramController;
@@ -616,6 +635,12 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             if (isDualSession || mIsRecordingVideo || mImageReaderRaw == null) return false;
             int fmt = mTargetFormat;
             if (fmt != ImageFormat.RAW_SENSOR && fmt != ImageFormat.RAW10) return false;
+            // Per-sensor sensor-config switches (injected by applyToSensor at
+            // session creation): unconditional opt-out, plus an opt-out that
+            // only applies with the Quad Bayer full-resolution toggle on
+            // (Settings.QuadBayer here — not the quad arrangement override).
+            if (disableRawViewfinder != 0) return false;
+            if (disableRawViewfinderOnQuad != 0 && settings.QuadBayer) return false;
             String key = rawVfKey(fmt, mImageReaderRaw.getWidth(), mImageReaderRaw.getHeight());
             synchronized (RAW_VF_FAILED) {
                 if (RAW_VF_FAILED.contains(key)) return false;
