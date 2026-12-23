@@ -542,6 +542,15 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
                 GLES20.glUniform1i(uBlitLlfRecon, 1);
                 GLES20.glActiveTexture(GLES30.GL_TEXTURE1);
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mLlfReconTexArr[0]);
+                // Gain denominator: pyramid level-1 luma (binomial-filtered,
+                // denoised). Falls back to recon itself (gain 1) if the
+                // pyramid has a single level.
+                int g1Tex = (mLlfLevels >= 2 && mLlfGTex != null && mLlfGTex[1] != 0)
+                        ? mLlfGTex[1] : mLlfReconTexArr[0];
+                GLES20.glUniform1i(uBlitLlfG1, 3);
+                GLES20.glActiveTexture(GLES30.GL_TEXTURE3);
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, g1Tex);
+                GLES20.glUniform1f(uBlitLlfEps, mLlfEps);
                 GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             }
             bindQuadAttributes(mBlitProgram);
@@ -923,7 +932,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private volatile int mPendingShadingCols, mPendingShadingRows;
     private int mHwFbo, mHwFboTex, mHwFboW, mHwFboH;
     private int mBlitProgram, uBlitTex, uBlitCornerRadius, uBlitSharpOrigin, uBlitResolution,
-            uBlitSnapshot, uBlitSnapshotAlpha, uBlitLlfRecon, uBlitLlfOn;
+            uBlitSnapshot, uBlitSnapshotAlpha, uBlitLlfRecon, uBlitLlfG1, uBlitLlfEps, uBlitLlfOn;
+    private volatile float mLlfEps = 1f / 4096f;
     private volatile boolean mLlfEnabled;
     private int mLlfTex; // remap LUT texture (RGBA16F)
     private volatile float[] mPendingLlfLut;
@@ -1493,6 +1503,11 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     }
 
     /** LLF remap LUT (512x24 floats) + enable flag for the Tier-B pyramid. */
+    /** LLF gain epsilon (noise-adaptive; guards near-black gain spikes). */
+    public void setRawHwLlfEps(float eps) {
+        mLlfEps = Math.max(1f / 4096f, Math.min(0.015f, eps));
+    }
+
     public void setRawHwLlf(boolean enabled, float[] lut512x24) {
         mLlfEnabled = enabled;
         if (enabled && lut512x24 != null && lut512x24.length >= 512 * 24
@@ -1876,6 +1891,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             uBlitSnapshot = GLES20.glGetUniformLocation(mBlitProgram, "uSnapshot");
             uBlitSnapshotAlpha = GLES20.glGetUniformLocation(mBlitProgram, "uSnapshotAlpha");
             uBlitLlfRecon = GLES20.glGetUniformLocation(mBlitProgram, "uLlfRecon");
+            uBlitLlfG1 = GLES20.glGetUniformLocation(mBlitProgram, "uLlfG1");
+            uBlitLlfEps = GLES20.glGetUniformLocation(mBlitProgram, "uLlfEps");
             uBlitLlfOn = GLES20.glGetUniformLocation(mBlitProgram, "uLlfOn");
         }
         return mBlitProgram != 0;

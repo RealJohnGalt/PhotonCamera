@@ -7,8 +7,13 @@ uniform sampler2D uSnapshot;
 uniform float uSnapshotAlpha;
 // LLF Tier-B: multi-level pyramid reconstruction (stills algorithm with
 // the per-tap remap hoisted per coarse texel). uLlfRecon holds the
-// reconstructed luma at HwFbo texel correspondence; gain = recon/luma.
+// reconstructed luma at HwFbo texel correspondence. The gain denominator
+// is the pyramid level-1 (binomial-downsampled, hence denoised) luma —
+// using the noisy per-pixel luma instead amplifies shadow speckle into
+// foggy lifted blacks. Epsilon adapts to the noise model (uniform).
 uniform sampler2D uLlfRecon;
+uniform sampler2D uLlfG1;
+uniform float uLlfEps;
 uniform float uLlfOn;
 out vec4 Output;
 in vec2 vUv;
@@ -24,9 +29,10 @@ void main() {
     }
     vec4 sampled = texture(uTex, vec2(vUv.x, 1.0 - vUv.y));
     if (uLlfOn > 0.5) {
-        float recon = texture(uLlfRecon, vec2(vUv.x, 1.0 - vUv.y)).r;
-        float luma = dot(sampled.rgb, vec3(0.2126, 0.7152, 0.0722));
-        float gain = clamp((recon + 1.0 / 4096.0) / (luma + 1.0 / 4096.0), 0.25, 4.0);
+        vec2 huv = vec2(vUv.x, 1.0 - vUv.y);
+        float recon = texture(uLlfRecon, huv).r;
+        float denom = texture(uLlfG1, huv).r;
+        float gain = clamp((recon + uLlfEps) / (denom + uLlfEps), 0.25, 4.0);
         sampled.rgb *= gain;
     }
     // Mode/aspect switch crossfade (same mapping as main_fs).
