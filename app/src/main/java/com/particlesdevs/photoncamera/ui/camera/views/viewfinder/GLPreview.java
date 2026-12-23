@@ -190,11 +190,19 @@ public class GLPreview extends GLSurfaceView {
         requestRender();
     }
 
-    /** Configures the zero-copy RAW quad viewfinder (QUAD overrides only). */
-    public void setRawQuadHwViewfinder(boolean enabled, int phaseByte, float black, float white,
-                                       float[] wb, int rotationDeg) {
+    /** Configures the zero-copy RAW viewfinder. binFactor 1 = native Bayer, 2 = quad 2x2 bin. */
+    public void setRawHwViewfinder(boolean enabled, int phaseByte, float black, float white,
+                                   float[] wb, int rotationDeg, int binFactor) {
         if (mRenderer != null) {
-            queueEvent(() -> mRenderer.setRawQuadHwViewfinder(enabled, phaseByte, black, white, wb, rotationDeg));
+            queueEvent(() -> mRenderer.setRawHwViewfinder(enabled, phaseByte, black, white, wb, rotationDeg, binFactor));
+            requestRender();
+        }
+    }
+
+    /** Centre-crop fraction (1/digitalZoom) for the RAW viewfinder geometry. */
+    public void setRawHwZoomFrac(float frac) {
+        if (mRenderer != null) {
+            queueEvent(() -> mRenderer.setRawHwZoomFrac(frac));
             requestRender();
         }
     }

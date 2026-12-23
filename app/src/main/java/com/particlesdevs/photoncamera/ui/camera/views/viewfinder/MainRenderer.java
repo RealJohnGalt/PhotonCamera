@@ -410,10 +410,28 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         // letterbox areas and shows through the rounded-corner cutouts.
         boolean hwRendered = false;
         if (mRawHwEnabled) {
-            int macroW = mPendingHwW > 0 ? Math.max(2, mPendingHwW / 2) : sharpWidth;
-            int macroH = mPendingHwH > 0 ? Math.max(2, mPendingHwH / 2) : sharpHeight;
-            if (ensureHwFbo(macroW, macroH)) {
-                try { hwRendered = renderRawHw(mHwFbo, macroW, macroH); } catch (Throwable t) { hwRendered = false; }
+            int bin = Math.max(1, mRawHwBin);
+            int macroFullW = mPendingHwW > 0 ? Math.max(2, mPendingHwW / bin) : sharpWidth;
+            int macroFullH = mPendingHwH > 0 ? Math.max(2, mPendingHwH / bin) : sharpHeight;
+            // Centre-crop the sensor frame to the sharp-rect aspect (in
+            // sensor space, accounting for the quarter-turn), then zoom.
+            float srcAspect = macroFullW / (float) Math.max(1, macroFullH);
+            float dstAspectDisplay = sharpHeight > 0 ? sharpWidth / (float) sharpHeight : srcAspect;
+            boolean rotOdd = (((mRawHwRotationDeg / 90) & 1) == 1);
+            float dstAspectSensor = rotOdd ? 1f / Math.max(dstAspectDisplay, 1e-3f) : dstAspectDisplay;
+            float cfX = srcAspect > dstAspectSensor ? dstAspectSensor / srcAspect : 1f;
+            float cfY = srcAspect > dstAspectSensor ? 1f : srcAspect / Math.max(dstAspectSensor, 1e-3f);
+            float zoom = Math.max(0.05f, Math.min(1f, mRawHwZoomFrac));
+            mHwCropFracX = cfX * zoom;
+            mHwCropFracY = cfY * zoom;
+            // FBO dims follow the aspect crop only (zoom lives in the crop
+            // uniform), so pinch zoom does not realloc the target per frame.
+            int cropW = Math.max(2, (int) (macroFullW * cfX));
+            int cropH = Math.max(2, (int) (macroFullH * cfY));
+            int fboW = rotOdd ? cropH : cropW;
+            int fboH = rotOdd ? cropW : cropH;
+            if (ensureHwFbo(fboW, fboH)) {
+                try { hwRendered = renderRawHw(mHwFbo, fboW, fboH); } catch (Throwable t) { hwRendered = false; }
             }
         }
         mHwRendered = hwRendered;
@@ -454,6 +472,9 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         if (hwRendered && ensureBlitProgram()) {
             GLES20.glUseProgram(mBlitProgram);
             GLES20.glUniform1i(uBlitTex, 0);
+            GLES20.glUniform1f(uBlitCornerRadius, mRoundCorners ? mRoundCornerRadiusPx : 0f);
+            GLES20.glUniform2f(uBlitSharpOrigin, sharpLeft, sharpBottom);
+            GLES20.glUniform2f(uBlitResolution, sharpWidth, sharpHeight);
             bindQuadAttributes(mBlitProgram);
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mHwFboTex);
@@ -748,6 +769,11 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private native int nativeTextureFromHardwareBuffer(android.hardware.HardwareBuffer hb, int existingTex);
     private volatile boolean mRawHwEnabled;
     private volatile int mRawHwPhase;
+    private volatile int mRawHwBin = 2; // 1 native Bayer, 2 quad 2x2
+    private volatile float mRawHwZoomFrac = 1f; // centre-crop fraction from digital zoom
+    private float mHwCropFracX = 1f, mHwCropFracY = 1f; // per-frame, GL thread
+    private int mRawHwFailCount;
+    private boolean mRawHwFailNotified;
     private volatile float mRawHwBlack = 64f;
     private volatile float mRawHwWhite = 1023f;
     private volatile float[] mRawHwWB = new float[]{1f, 1f, 1f};
@@ -763,8 +789,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private int uVfShading, uVfShadingOn, uVfShadingGrid;
     private int mBayerFbo, mBayerTex, mBayerW, mBayerH;
     private int mReduceProgram, mReduceFmt = -1;
-    private int uRedRaw, uRedRawSize, uRedTexSize, uRedPhase, uRedBlack, uRedWhite, uRedWB;
-    private int uVfBayer, uVfBayerSize;
+    private int uRedRaw, uRedRawSize, uRedTexSize, uRedPhase, uRedBlack, uRedWhite, uRedWB, uRedBin;
+    private int uVfBayer, uVfBayerSize, uVfCropFrac;
     private volatile int mHwConfigVersion;
     private int mRenderedConfigVersion = -1;
     private boolean mHwFboValid;
@@ -775,7 +801,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private volatile float[] mPendingShading;
     private volatile int mPendingShadingCols, mPendingShadingRows;
     private int mHwFbo, mHwFboTex, mHwFboW, mHwFboH;
-    private int mBlitProgram, uBlitTex;
+    private int mBlitProgram, uBlitTex, uBlitCornerRadius, uBlitSharpOrigin, uBlitResolution;
     private boolean mHwRendered;
 
     @Override
@@ -1048,12 +1074,23 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, mAnalysisFbo);
         GLES30.glViewport(0, 0, ANALYSIS_WIDTH, ANALYSIS_HEIGHT);
         GLES20.glDisable(GLES20.GL_BLEND);
-        GLES20.glUseProgram(mAnalysisProgram);
-        GLES20.glUniformMatrix4fv(uAnalysisTexRotateMatrix, 1, false, mTexRotateMatrix, 0);
-        GLES20.glUniform1i(uAnalysisMirror, mMirrorPreview ? 1 : 0);
-        bindQuadAttributes(mAnalysisProgram);
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
-        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, hTex[0]);
+        if (mHwRendered && mHwFboTex != 0 && ensureBlitProgram()) {
+            // RAW VF: scopes sample the already-oriented HW frame (blit flip
+            // matches the presentation path), not the idle HAL texture.
+            GLES20.glUseProgram(mBlitProgram);
+            GLES20.glUniform1i(uBlitTex, 0);
+            GLES20.glUniform1f(uBlitCornerRadius, 0f);
+            bindQuadAttributes(mBlitProgram);
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mHwFboTex);
+        } else {
+            GLES20.glUseProgram(mAnalysisProgram);
+            GLES20.glUniformMatrix4fv(uAnalysisTexRotateMatrix, 1, false, mTexRotateMatrix, 0);
+            GLES20.glUniform1i(uAnalysisMirror, mMirrorPreview ? 1 : 0);
+            bindQuadAttributes(mAnalysisProgram);
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, hTex[0]);
+        }
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
 
         int bytes = ANALYSIS_WIDTH * ANALYSIS_HEIGHT * 4;
@@ -1210,15 +1247,26 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         }
     }
 
-    /** Configures the zero-copy RAW quad viewfinder (QUAD overrides only). */
-    public void setRawQuadHwViewfinder(boolean enabled, int phaseByte, float black, float white,
-                                       float[] wb, int rotationDeg) {
+    /** Configures the zero-copy RAW viewfinder. binFactor 1 = native Bayer, 2 = quad. */
+    public void setRawHwViewfinder(boolean enabled, int phaseByte, float black, float white,
+                                   float[] wb, int rotationDeg, int binFactor) {
+        if (enabled && !mRawHwEnabled) {
+            mRawHwFailCount = 0;
+            mRawHwFailNotified = false;
+        }
         mRawHwEnabled = enabled;
         mRawHwPhase = phaseByte;
+        mRawHwBin = Math.max(1, binFactor);
         mRawHwBlack = black;
         mRawHwWhite = white;
         if (wb != null && wb.length >= 3) mRawHwWB = wb.clone();
         mRawHwRotationDeg = ((rotationDeg % 360) + 360) % 360;
+        mHwConfigVersion++;
+    }
+
+    /** Centre-crop fraction (1/digitalZoom) applied after the aspect crop. */
+    public void setRawHwZoomFrac(float frac) {
+        mRawHwZoomFrac = Math.max(0.05f, Math.min(1f, frac));
         mHwConfigVersion++;
     }
 
@@ -1283,6 +1331,9 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
                 loadAsset("shaders/preview/blit_fs.glsl"));
         if (mBlitProgram != 0) {
             uBlitTex = GLES20.glGetUniformLocation(mBlitProgram, "uTex");
+            uBlitCornerRadius = GLES20.glGetUniformLocation(mBlitProgram, "uCornerRadius");
+            uBlitSharpOrigin = GLES20.glGetUniformLocation(mBlitProgram, "uSharpOrigin");
+            uBlitResolution = GLES20.glGetUniformLocation(mBlitProgram, "uResolution");
         }
         return mBlitProgram != 0;
     }
@@ -1306,6 +1357,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         uRedBlack = GLES20.glGetUniformLocation(mReduceProgram, "uBlack");
         uRedWhite = GLES20.glGetUniformLocation(mReduceProgram, "uWhite");
         uRedWB = GLES20.glGetUniformLocation(mReduceProgram, "uWB");
+        uRedBin = GLES20.glGetUniformLocation(mReduceProgram, "uBin");
         return true;
     }
 
@@ -1316,6 +1368,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         if (mRawHwProgram == 0) return false;
         uVfBayer = GLES20.glGetUniformLocation(mRawHwProgram, "uBayer");
         uVfBayerSize = GLES20.glGetUniformLocation(mRawHwProgram, "uBayerSize");
+        uVfCropFrac = GLES20.glGetUniformLocation(mRawHwProgram, "uCropFrac");
         uVfPhase = GLES20.glGetUniformLocation(mRawHwProgram, "uQuadPhase");
         uVfCCM = GLES20.glGetUniformLocation(mRawHwProgram, "uCCM");
         uVfShading = GLES20.glGetUniformLocation(mRawHwProgram, "uShading");
@@ -1375,6 +1428,16 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
                 mRawHwTex = tex;
                 mRawHwTexFmt = fmt;
                 consumedNew = true;
+                mRawHwFailCount = 0;
+                mRawHwFailNotified = false;
+            } else if (++mRawHwFailCount >= 3 && !mRawHwFailNotified) {
+                // Persistent EGL import failure: ask CaptureController to fall
+                // back to the HAL surface (still configured in the session).
+                mRawHwFailNotified = true;
+                mView.post(() -> {
+                    try { PhotonCamera.getCaptureController().onRawViewfinderFailed(); }
+                    catch (Throwable ignored) {}
+                });
             }
         }
         if (mRawHwTex == 0 || mPendingHwFmt < 0) return false;
@@ -1382,8 +1445,9 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             return true;
         }
         int fmt = mPendingHwFmt;
-        int macroW = Math.max(2, mPendingHwW / 2);
-        int macroH = Math.max(2, mPendingHwH / 2);
+        int bin = Math.max(1, mRawHwBin);
+        int macroW = Math.max(2, mPendingHwW / bin);
+        int macroH = Math.max(2, mPendingHwH / bin);
         if (!ensureBayerFbo(macroW, macroH)) return false;
         if (!ensureReduceProgram(fmt) || !ensureDemosaicProgram()) return false;
         // Pass 1: RAW -> Bayer (macro res) into mBayerFbo.
@@ -1401,6 +1465,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         GLES20.glUniform1f(uRedWhite, mRawHwWhite);
         float[] wb = mRawHwWB;
         GLES20.glUniform3f(uRedWB, wb[0], wb[1], wb[2]);
+        GLES20.glUniform1i(uRedBin, bin);
         bindQuadAttributes(mReduceProgram);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mRawHwTex);
@@ -1411,6 +1476,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         GLES20.glUseProgram(mRawHwProgram);
         GLES20.glUniform1i(uVfBayer, 0);
         GLES20.glUniform2f(uVfBayerSize, macroW, macroH);
+        GLES20.glUniform2f(uVfCropFrac, mHwCropFracX, mHwCropFracY);
         GLES20.glUniform1i(uVfPhase, mRawHwPhase);
         if (uVfCCM >= 0) GLES20.glUniformMatrix3fv(uVfCCM, 1, false, mRawHwCCM, 0);
         GLES20.glUniform1i(uVfRot, (mRawHwRotationDeg / 90) & 3);
