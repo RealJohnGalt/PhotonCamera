@@ -3634,9 +3634,15 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 || Build.BRAND.equalsIgnoreCase("google")
         ))
         ) {
-            mImageReaderRaw = ImageReader.newInstance(target.getWidth(), target.getHeight(), mTargetFormat, maxjpg, 0x00100000);
+            // 0x100 = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE: required for
+            // EGLImage import on Mali/MediaTek gralloc (R16 buffers without
+            // it fail eglCreateImageKHR with BAD_ALLOC). Keep the legacy
+            // 0x100000 private bit Adreno allocations expect alongside it,
+            // and always request sampled-image usage (the unflagged branch
+            // previously got none, demoting the finder to HAL on such devices).
+            mImageReaderRaw = ImageReader.newInstance(target.getWidth(), target.getHeight(), mTargetFormat, maxjpg, 0x00100000 | 0x100);
         } else {
-            mImageReaderRaw = ImageReader.newInstance(target.getWidth(), target.getHeight(), mTargetFormat, maxjpg);
+            mImageReaderRaw = ImageReader.newInstance(target.getWidth(), target.getHeight(), mTargetFormat, maxjpg, 0x100);
         }
         mImageReaderRaw.setOnImageAvailableListener(mOnRawImageAvailableListener, mBackgroundHandler);
         CameraMode mode = PhotonCamera.getSettings().selectedMode;
