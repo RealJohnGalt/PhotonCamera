@@ -847,7 +847,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private volatile float mRawHwWhite = 1023f;
     private volatile float[] mRawHwWB = new float[]{1f, 1f, 1f};
     private volatile float[] mRawHwNeutral = new float[]{1f, 1f, 1f}; // peaking luma only
-    private float mRawHwRenderScale = 1f; // fused FBO scale vs sharp rect (adaptive later)
+    private float mRawHwRenderScale = 1f; // fused FBO scale vs sharp rect (governor-adapted)
+    private float mRawHwUserScaleMax = 1f; // user ceiling from General settings slider
     private int mFusedProgram;
     private int mFusedFmt = -1;
     private int mFusedFailCount;
@@ -1795,6 +1796,19 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         mHwConfigVersion++;
     }
 
+    /** User render-scale ceiling (General settings slider, 0.4..1.0, default 1.0). */
+    public void setRawHwUserScale(float frac) {
+        float v = Math.max(0.4f, Math.min(1f, frac));
+        if (Math.abs(v - mRawHwUserScaleMax) < 0.001f) return;
+        mRawHwUserScaleMax = v;
+        if (mRawHwRenderScale > v) {
+            mRawHwRenderScale = v;
+            mHwFboValid = false;
+        }
+        if (v >= 1f) mLlfHalfStart = false;
+        mHwConfigVersion++;
+    }
+
     /** Per-channel black levels + CCM (column-major) for the RAW quad viewfinder. */
     public void setRawQuadHwColor(float[] black3, float[] ccmColumnMajor) {
         mHwConfigVersion++;
@@ -2208,8 +2222,9 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private void adaptRenderScale(double avgMs) {
         if (avgMs > 22.0) {
             mRawHwFastWindows = 0;
-            if (++mRawHwSlowWindows >= 2 && mRawHwRenderScale > 0.5f) {
-                mRawHwRenderScale = Math.max(0.5f, mRawHwRenderScale * 0.75f);
+            float floor = Math.min(0.5f, mRawHwUserScaleMax);
+            if (++mRawHwSlowWindows >= 2 && mRawHwRenderScale > floor) {
+                mRawHwRenderScale = Math.max(floor, mRawHwRenderScale * 0.75f);
                 mRawHwSlowWindows = 0;
                 mHwFboValid = false;
                 // Under sustained pressure, quarter the LLF pyramid cost
@@ -2218,11 +2233,11 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             }
         } else if (avgMs < 11.0) {
             mRawHwSlowWindows = 0;
-            if (++mRawHwFastWindows >= 10 && mRawHwRenderScale < 1f) {
-                mRawHwRenderScale = Math.min(1f, mRawHwRenderScale * 1.25f);
+            if (++mRawHwFastWindows >= 10 && mRawHwRenderScale < mRawHwUserScaleMax) {
+                mRawHwRenderScale = Math.min(mRawHwUserScaleMax, mRawHwRenderScale * 1.25f);
                 mRawHwFastWindows = 0;
                 mHwFboValid = false;
-                if (mRawHwRenderScale >= 1f) mLlfHalfStart = false;
+                if (mRawHwRenderScale >= mRawHwUserScaleMax) mLlfHalfStart = false;
             }
         } else {
             mRawHwSlowWindows = 0;

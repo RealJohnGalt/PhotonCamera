@@ -280,6 +280,14 @@ public class GLPreview extends GLSurfaceView {
         }
     }
 
+    /** User render-scale ceiling (0.4..1.0) for the RAW viewfinder governor. */
+    public void setRawHwUserScale(float frac) {
+        if (mRenderer != null) {
+            queueEvent(() -> mRenderer.setRawHwUserScale(frac));
+            requestRender();
+        }
+    }
+
     /** Per-channel black levels + CCM for the RAW quad viewfinder. */
     public void setRawQuadHwColor(float[] black3, float[] ccmColumnMajor) {
         if (mRenderer != null) {
