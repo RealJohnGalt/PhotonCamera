@@ -12,6 +12,7 @@ import com.particlesdevs.photoncamera.app.PhotonCamera;
 import com.particlesdevs.photoncamera.pro.SensorSpecifics;
 import com.particlesdevs.photoncamera.pro.SpecificSetting;
 import com.particlesdevs.photoncamera.processing.render.SpecificSettingSensor;
+import com.particlesdevs.photoncamera.settings.PreferenceKeys;
 import com.particlesdevs.photoncamera.settings.SettingsManager;
 import com.particlesdevs.photoncamera.ui.camera.data.CameraLensData;
 
@@ -318,16 +319,48 @@ public final class CameraManager2 {
      * <p>The overlay is regenerated on every construction so it stays in sync with
      * any edited/fetched SensorSpecifics config; it is not persisted.</p>
      */
+    /** True when the sensor has a QUAD arrangement override in sensor config. */
+    public static boolean hasQuadArrangementOverride(int physicalId) {
+        try {
+            String key = "pref_sensorconfig_" + physicalId + "_bayerpatternoverride";
+            String v = com.particlesdevs.photoncamera.settings.SettingsManagerExtensions.getString(
+                    PhotonCamera.getSettingsManagerStatic(), SettingsManager.SCOPE_GLOBAL, key, null);
+            if (v != null && !v.trim().isEmpty()) {
+                int ov = Integer.parseInt(v.trim());
+                return ov <= -2 && ov >= -5;
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
     private void injectIszVirtualLenses() {
         try {
             SensorSpecifics specifics = PhotonCamera.getSpecificSensor();
             if (specifics == null) return;
+            // TEMP: if the persisted lens is a now-disabled ISZ virtual lens
+            // for a QUAD-override sensor, restore its base lens so cold
+            // start does not reopen it.
+            try {
+                String currentId = PreferenceKeys.getCameraID();
+                if (isIszVirtual(currentId)
+                        && hasQuadArrangementOverride(physicalIdFrom(currentId))) {
+                    String baseId = currentId.substring(0,
+                            currentId.length() - IszLensUtil.ISZ_VIRTUAL_SUFFIX.length());
+                    PreferenceKeys.setCameraID(baseId);
+                    log("Disabled ISZ virtual lens for QUAD-override sensor, restored base lens: " + baseId);
+                }
+            } catch (Exception ignored) {}
             // Snapshot to avoid ConcurrentModification on the backing map.
             List<CameraLensData> real = new ArrayList<>(mCameraLensDataMap.values());
             for (CameraLensData base : real) {
                 int physicalId = physicalIdFrom(base.getCameraId());
                 SpecificSettingSensor isz = specifics.getIszForSensor(physicalId);
                 if (isz == null || isz.iszKey == null || isz.iszZoomRatio <= 0f) continue;
+                // TEMP: no ISZ virtual lenses for QUAD-override sensors (their
+                // ISZ streams are sensor-cropped quad and are not remosaiced
+                // correctly yet; see hasQuadArrangementOverride guard below
+                // in applyIszIfActive as the belt-and-braces check).
+                if (hasQuadArrangementOverride(physicalId)) continue;
                 String virtualId = composeIszVirtualId(base.getCameraId());
                 if (mCameraLensDataMap.containsKey(virtualId)) continue;
 

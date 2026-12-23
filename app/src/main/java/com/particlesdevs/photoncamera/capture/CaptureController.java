@@ -2572,6 +2572,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             } catch (NumberFormatException ignored) {
                 return;
             }
+            // TEMP: never apply the ISZ key on QUAD-override sensors (their
+            // ISZ virtual lenses are disabled at injection; see CameraManager2).
+            if (CameraManager2.hasQuadArrangementOverride(sensorId)) return;
             SpecificSettingSensor isz = PhotonCamera.getSpecificSensor().getIszForSensor(sensorId);
             if (isz == null || isz.iszKey == null) return;
             // Apply a copy so the shared SensorSpecifics config is not mutated.
