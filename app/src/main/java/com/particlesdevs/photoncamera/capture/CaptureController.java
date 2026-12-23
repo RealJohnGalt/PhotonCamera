@@ -96,6 +96,7 @@ import com.particlesdevs.photoncamera.processing.parameters.FrameNumberSelector;
 import com.particlesdevs.photoncamera.processing.parameters.IsoExpoSelector;
 import com.particlesdevs.photoncamera.processing.parameters.ResolutionSolution;
 import com.particlesdevs.photoncamera.processing.parameters.ColorTemperatureConverter;
+import com.particlesdevs.photoncamera.processing.render.Parameters;
 import com.particlesdevs.photoncamera.settings.PreferenceKeys;
 import com.particlesdevs.photoncamera.settings.SensorConfigInjector;
 import com.particlesdevs.photoncamera.settings.annotations.SensorConfig;
@@ -870,6 +871,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     private volatile int mRawVfSettleFrames;
     private float mLastVfZoomFrac = 1f;
     private final HashMap<Long, CaptureResult> mCaptureResultsByTimestamp = new HashMap<>();
+    // Parameters snapshot for finder color (CCM/black), refreshed throttled.
+    private Parameters mRawVfParams;
+    private String mRawVfParamsKey;
+    private long mRawVfParamsRefreshMs;
+    private float[] mRawVfParamsCcmColumnMajor;
 
     /** Zero-copy RAW viewfinder feed: hands the frame HardwareBuffer to GL. */
     private void feedRawViewfinder(Image img) {
@@ -896,6 +902,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             return;
         }
         if (hb == null) return;
+        refreshRawVfParams(vfResult, img.getWidth(), img.getHeight());
         // Lens shading gains from the preview result (skip fake all-ones maps).
         try {
             android.hardware.camera2.params.LensShadingMap lensMap = vfResult == null ? null
@@ -904,6 +911,19 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 int n = lensMap.getGainFactorCount();
                 if (mShadingScratch == null || mShadingScratch.length < n) mShadingScratch = new float[n];
                 lensMap.copyGainFactors(mShadingScratch, 0);
+                // Stills normalize shading by its per-pixel mean (Bayer2Float);
+                // match that here so finder exposure tracks the still.
+                for (int i = 0; i + 3 < n; i += 4) {
+                    float mean = (mShadingScratch[i]
+                            + (mShadingScratch[i + 1] + mShadingScratch[i + 2]) * 0.5f
+                            + mShadingScratch[i + 3]) / 3f;
+                    if (mean > 1e-4f) {
+                        mShadingScratch[i] /= mean;
+                        mShadingScratch[i + 1] /= mean;
+                        mShadingScratch[i + 2] /= mean;
+                        mShadingScratch[i + 3] /= mean;
+                    }
+                }
                 boolean anyNonOne = false;
                 for (int i = 0; i < n; i++) if (mShadingScratch[i] != 1.0f) { anyNonOne = true; break; }
                 boolean unchanged = mLastShadingGains != null && mLastShadingGains.length == n;
@@ -971,8 +991,14 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             mQuadVfCfgKey = cfgKey;
             float wht = shaderFmt == 2 ? rawVfWhiteLevel() : 1023f;
             mTextureView.setRawHwViewfinder(true, phase, 64f, wht, new float[]{1f, 1f, 1f}, rotationDeg, bin);
-            mTextureView.setRawQuadHwColor(rawVfBlack3(phase),
-                    rawVfCcm(neutral));
+            // CCM/black from the shared Parameters snapshot when available
+            // (inherits wrong-calibration/custom-CCT handling); the direct
+            // derivations remain as fallback.
+            float[] blk3 = mRawVfParams != null
+                    ? rawVfBlack3(phase, mRawVfParams.blackLevel) : rawVfBlack3(phase);
+            float[] ccm = mRawVfParamsCcmColumnMajor != null
+                    ? mRawVfParamsCcmColumnMajor : rawVfCcm(neutral);
+            mTextureView.setRawQuadHwColor(blk3, ccm);
         }
         mTextureView.queueRawHardwareBuffer(hb, img.getWidth(), img.getHeight(), shaderFmt);
     }
@@ -988,21 +1014,32 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     }
 
     private float[] rawVfBlack3(int phase) {
+        return rawVfBlack3(phase, null);
+    }
+
+    /** Per-channel black levels from a pattern-anchored level array (or characteristics). */
+    private float[] rawVfBlack3(int phase, float[] levels4) {
         float[] black3 = new float[]{64f, 64f, 64f};
         try {
-            android.hardware.camera2.params.BlackLevelPattern blp = mCameraCharacteristics == null ? null
-                    : mCameraCharacteristics.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN);
-            if (blp != null) {
+            float[] src = levels4;
+            if (src == null) {
+                android.hardware.camera2.params.BlackLevelPattern blp = mCameraCharacteristics == null ? null
+                        : mCameraCharacteristics.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN);
+                if (blp != null) {
+                    int[] offs = new int[4];
+                    blp.copyTo(offs, 0);
+                    src = new float[]{offs[0], offs[1], offs[2], offs[3]};
+                }
+            }
+            if (src != null && src.length >= 4) {
                 int px = phase % 2, py = phase / 2;
-                int[] offs = new int[4];
-                blp.copyTo(offs, 0);
                 float[] acc = new float[3];
                 int[] cnt = new int[3];
                 int[][] pos = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
                 for (int i = 0; i < 4; i++) {
                     int fx = (pos[i][0] + px) & 1, fy = (pos[i][1] + py) & 1;
                     int ch = (fx + fy == 1) ? 1 : (fx == 0 ? 0 : 2);
-                    acc[ch] += offs[i];
+                    acc[ch] += src[i];
                     cnt[ch]++;
                 }
                 for (int c = 0; c < 3; c++) if (cnt[c] > 0) black3[c] = acc[c] / cnt[c];
@@ -1010,6 +1047,61 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         } catch (Exception ignored) {
         }
         return black3;
+    }
+
+    /**
+     * Refreshes the Parameters snapshot used for finder CCM/black (the same
+     * derivation stills use, incl. wrong-calibration and sensor-specific
+     * CCT handling), throttled to 150 ms. NOTE: params.binned stays false
+     * (setRawSource is never called), so blackLevel remains in stream
+     * sample units rather than the stills' 16-bit binned scaling.
+     */
+    private void refreshRawVfParams(CaptureResult res, int w, int h) {
+        try {
+            if (res == null || mCameraCharacteristics == null || w <= 0 || h <= 0) return;
+            String key = rawVfKey(mTargetFormat, w, h);
+            long now = SystemClock.elapsedRealtime();
+            boolean newLens = mRawVfParams == null || !key.equals(mRawVfParamsKey);
+            if (!newLens && now - mRawVfParamsRefreshMs < 150) return;
+            if (newLens) {
+                mRawVfParams = new Parameters();
+                mRawVfParams.FillConstParameters(mCameraCharacteristics, new Point(w, h));
+                mRawVfParamsKey = key;
+                mRawVfParamsCcmColumnMajor = null;
+            }
+            Integer isoObj = res.get(CaptureResult.SENSOR_SENSITIVITY);
+            int iso = isoObj != null ? isoObj : mPreviewIso;
+            mRawVfParams.FillDynamicParameters(res, mPreviewCaptureRequest, iso);
+            mRawVfParamsRefreshMs = now;
+            float[] ccm = paramsCcmColumnMajor(mRawVfParams);
+            if (ccm != null) mRawVfParamsCcmColumnMajor = ccm;
+        } catch (Exception e) {
+            Log.w(TAG, "RawVf params refresh failed, using fallback color", e);
+            mRawVfParams = null;
+            mRawVfParamsKey = null;
+            mRawVfParamsCcmColumnMajor = null;
+        }
+    }
+
+    /** Column-major total CCM (display x sensor, row-major inputs) from a Parameters snapshot. */
+    private static float[] paramsCcmColumnMajor(Parameters p) {
+        try {
+            float[] display = p.CCT == null ? p.proPhotoToSRGB : p.CCT.matrixFor(p.whitePoint);
+            float[] sensor = p.sensorToProPhoto;
+            if (display == null || sensor == null || display.length < 9 || sensor.length < 9) return null;
+            float[] colMajor = new float[9];
+            for (int r = 0; r < 3; r++) {
+                for (int c = 0; c < 3; c++) {
+                    float v = 0;
+                    for (int k = 0; k < 3; k++) v += display[r * 3 + k] * sensor[k * 3 + c];
+                    if (!Float.isFinite(v)) return null;
+                    colMajor[c * 3 + r] = v;
+                }
+            }
+            return colMajor;
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     /** Column-major total CCM (sensor+WB -> sRGB) via Photon's Converter interpolation. */
