@@ -171,7 +171,12 @@ final class KomputeBurst {
                     }
                 }
             }
-            if (cnt > 0) return new double[]{ss / cnt, oo / cnt};
+            if (cnt > 0) {
+                // Remosaiced mosaic noise variance is ~0.65x native (measured
+                // across ISOs from merged DNG flats); scale static model.
+                final double alpha = 0.65;
+                return new double[]{ss / cnt * alpha, oo / cnt * alpha};
+            }
             commit = false;
         }
         DynamicNoiseStore store = DynamicNoiseStore.dynamicNoiseStore;
