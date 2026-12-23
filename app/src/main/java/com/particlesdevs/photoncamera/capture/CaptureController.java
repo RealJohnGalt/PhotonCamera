@@ -999,6 +999,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             float[] ccm = mRawVfParamsCcmColumnMajor != null
                     ? mRawVfParamsCcmColumnMajor : rawVfCcm(neutral);
             mTextureView.setRawQuadHwColor(blk3, ccm);
+            mTextureView.setRawHwWhitePoint(neutral != null ? neutral : new float[]{1f, 1f, 1f});
         }
         mTextureView.queueRawHardwareBuffer(hb, img.getWidth(), img.getHeight(), shaderFmt);
     }

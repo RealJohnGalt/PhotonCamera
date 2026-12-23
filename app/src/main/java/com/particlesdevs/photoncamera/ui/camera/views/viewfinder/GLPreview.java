@@ -199,6 +199,14 @@ public class GLPreview extends GLSurfaceView {
         }
     }
 
+    /** Neutral point for fused-pass focus-peaking luma. */
+    public void setRawHwWhitePoint(float[] neutral) {
+        if (mRenderer != null) {
+            queueEvent(() -> mRenderer.setRawHwWhitePoint(neutral));
+            requestRender();
+        }
+    }
+
     /** Centre-crop fraction (1/digitalZoom) for the RAW viewfinder geometry. */
     public void setRawHwZoomFrac(float frac) {
         if (mRenderer != null) {

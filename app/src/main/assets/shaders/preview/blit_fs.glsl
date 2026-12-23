@@ -3,6 +3,8 @@ uniform sampler2D uTex;
 uniform float uCornerRadius;
 uniform vec2 uSharpOrigin;
 uniform vec2 uResolution;
+uniform sampler2D uSnapshot;
+uniform float uSnapshotAlpha;
 out vec4 Output;
 in vec2 vUv;
 void main() {
@@ -15,5 +17,11 @@ void main() {
         if (cornerDist > 0.0)
             discard;
     }
-    Output = texture(uTex, vec2(vUv.x, 1.0 - vUv.y));
+    vec4 sampled = texture(uTex, vec2(vUv.x, 1.0 - vUv.y));
+    // Mode/aspect switch crossfade (same mapping as main_fs).
+    if (uSnapshotAlpha > 0.001) {
+        vec2 localUv = (gl_FragCoord.xy - uSharpOrigin) / max(uResolution, vec2(1.0));
+        sampled = mix(sampled, texture(uSnapshot, clamp(localUv, vec2(0.0), vec2(1.0))), uSnapshotAlpha);
+    }
+    Output = sampled;
 }
