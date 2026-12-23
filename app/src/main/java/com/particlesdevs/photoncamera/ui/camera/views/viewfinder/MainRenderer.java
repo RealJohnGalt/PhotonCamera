@@ -806,6 +806,27 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private int uFusedRaw, uFusedRawSize, uFusedTexSize, uFusedPhase, uFusedBin, uFusedBlack, uFusedWhite,
             uFusedCCM, uFusedShading, uFusedShadingOn, uFusedShadingGrid, uFusedRot, uFusedMirror,
             uFusedCropMin, uFusedCropSize, uFusedOutSize, uFusedNeutral, uFusedPeak;
+    // Tone trunk state (fused pass only; legacy two-pass keeps ACES).
+    private volatile int mToneModel = 1;
+    private volatile float mToneSaturation = 1f, mToneContrast, mToneShadows;
+    private volatile float mToneBaseContrast, mToneHighlightRange = 1f;
+    private volatile float mTonemapX1, mTonemapX2 = 2.125f, mTonemapX3 = -1.333f;
+    private volatile float mToneSaturationRed = 1f;
+    private volatile float[] mToneMapCoeffs = new float[]{0f, 2.625f, 0.5f, 0f};
+    private volatile float mGainsVal = 1f;
+    private volatile float mExposureOn;
+    private volatile float mAdaptiveWhitePoint = 1f;
+    private int uFusedToneModel, uFusedExposureCurve, uFusedExposureOn, uFusedAdaptiveWP,
+            uFusedSaturation, uFusedContrast, uFusedShadows, uFusedBaseContrast, uFusedHighlightRange,
+            uFusedTonemapX, uFusedToneMapCoeffs, uFusedSaturationRed, uFusedGainsVal,
+            uFusedHSVMap, uFusedHsvOn, uFusedPostLut, uFusedLutOn, uFusedPostLutSize, uFusedPostLutTiles;
+    private int mCurveTex, mHsvTex, mLutTex;
+    private volatile float[] mPendingHsv;
+    private volatile int mPendingHsvW, mPendingHsvH;
+    private volatile android.graphics.Bitmap mPendingLutBitmap;
+    private volatile int mPendingLutTiles;
+    private volatile float[] mPendingCurve;
+    private volatile int mLutTiles;
     private volatile float[] mRawHwBlack3 = new float[]{64f, 64f, 64f};
     private volatile float[] mRawHwCCM = new float[]{1,0,0, 0,1,0, 0,0,1};
     private volatile int mRawHwRotationDeg;
@@ -856,6 +877,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         mRawHwProgram = 0;
         mRawHwProgramFmt = -1;
         mFusedProgram = 0; mFusedFmt = -1; mFusedFailCount = 0; mFusedDisabledFmt = -1;
+        mCurveTex = 0; mHsvTex = 0; mLutTex = 0; mPendingHsv = null;
+        mPendingLutBitmap = null; mPendingCurve = null; mExposureOn = 0;
         mBlurOesProgram = 0;
         mBlur2dProgram = 0;
         mPanelBlurProgram = 0;
@@ -1301,6 +1324,57 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         mHwConfigVersion++;
     }
 
+    /** Tone trunk coefficients for the fused pass (stills Initial/Modern parity). */
+    public void setRawHwTone(int model, float saturation, float contrast, float shadows,
+                             float baseContrast, float highlightRange,
+                             float tonemapX1, float tonemapX2, float tonemapX3,
+                             float saturationRed, float toneMix) {
+        mToneModel = model;
+        mToneSaturation = saturation;
+        mToneContrast = contrast;
+        mToneShadows = shadows;
+        mToneBaseContrast = baseContrast;
+        mToneHighlightRange = highlightRange;
+        mTonemapX1 = tonemapX1;
+        mTonemapX2 = tonemapX2;
+        mTonemapX3 = tonemapX3;
+        mToneSaturationRed = saturationRed;
+        mToneMapCoeffs = new float[]{-2f + 2f * toneMix, 3f - 3f * toneMix, toneMix, 0f};
+        mHwConfigVersion++;
+    }
+
+    /** Mean lens-shading gain scalar for the Reinhard white point. */
+    public void setRawHwShadingMean(float mean) {
+        mGainsVal = Math.max(1e-3f, mean);
+    }
+
+    /** DCP hue/saturation map (RGB float texels); uploaded on the GL thread. */
+    public void setRawHwHsv(float[] rgb, int w, int h) {
+        if (rgb == null || w <= 0 || h <= 0 || rgb.length < w * h * 3) return;
+        mPendingHsv = rgb;
+        mPendingHsvW = w;
+        mPendingHsvH = h;
+        mHwConfigVersion++;
+    }
+
+    /** Tiled CLUT bitmap (ownership transfers; recycled after GL upload). */
+    public void setRawHwPostLut(android.graphics.Bitmap bmp, int tiles) {
+        android.graphics.Bitmap old = mPendingLutBitmap;
+        if (old != null && old != bmp && !old.isRecycled()) old.recycle();
+        mPendingLutBitmap = bmp;
+        mPendingLutTiles = tiles;
+        mHwConfigVersion++;
+    }
+
+    /** Exposure-curve LUT (1024 samples, 0..1) + adaptive white point. */
+    public void setRawHwExposureCurve(float[] curve1024, float adaptiveWhitePoint) {
+        if (curve1024 == null || curve1024.length < 1024) return;
+        mPendingCurve = curve1024;
+        mAdaptiveWhitePoint = Math.max(1e-4f, adaptiveWhitePoint);
+        mExposureOn = 1f;
+        mHwConfigVersion++;
+    }
+
     /** Centre-crop fraction (1/digitalZoom) applied after the aspect crop. */
     public void setRawHwZoomFrac(float frac) {
         mRawHwZoomFrac = Math.max(0.05f, Math.min(1f, frac));
@@ -1512,7 +1586,115 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         uFusedOutSize = GLES20.glGetUniformLocation(mFusedProgram, "uOutSize");
         uFusedNeutral = GLES20.glGetUniformLocation(mFusedProgram, "uNeutral");
         uFusedPeak = GLES20.glGetUniformLocation(mFusedProgram, "uPeak");
+        uFusedToneModel = GLES20.glGetUniformLocation(mFusedProgram, "uToneModel");
+        uFusedExposureCurve = GLES20.glGetUniformLocation(mFusedProgram, "uExposureCurve");
+        uFusedExposureOn = GLES20.glGetUniformLocation(mFusedProgram, "uExposureOn");
+        uFusedAdaptiveWP = GLES20.glGetUniformLocation(mFusedProgram, "uAdaptiveWhitePoint");
+        uFusedSaturation = GLES20.glGetUniformLocation(mFusedProgram, "uSaturation");
+        uFusedContrast = GLES20.glGetUniformLocation(mFusedProgram, "uContrast");
+        uFusedShadows = GLES20.glGetUniformLocation(mFusedProgram, "uShadows");
+        uFusedBaseContrast = GLES20.glGetUniformLocation(mFusedProgram, "uBaseContrast");
+        uFusedHighlightRange = GLES20.glGetUniformLocation(mFusedProgram, "uHighlightRange");
+        uFusedTonemapX = GLES20.glGetUniformLocation(mFusedProgram, "uTonemapX");
+        uFusedToneMapCoeffs = GLES20.glGetUniformLocation(mFusedProgram, "uToneMapCoeffs");
+        uFusedSaturationRed = GLES20.glGetUniformLocation(mFusedProgram, "uSaturationRed");
+        uFusedGainsVal = GLES20.glGetUniformLocation(mFusedProgram, "uGainsVal");
+        uFusedHSVMap = GLES20.glGetUniformLocation(mFusedProgram, "uHSVMap");
+        uFusedHsvOn = GLES20.glGetUniformLocation(mFusedProgram, "uHsvOn");
+        uFusedPostLut = GLES20.glGetUniformLocation(mFusedProgram, "uPostLut");
+        uFusedLutOn = GLES20.glGetUniformLocation(mFusedProgram, "uLutOn");
+        uFusedPostLutSize = GLES20.glGetUniformLocation(mFusedProgram, "uPostLutSize");
+        uFusedPostLutTiles = GLES20.glGetUniformLocation(mFusedProgram, "uPostLutTiles");
         return true;
+    }
+
+    /** Creates the identity exposure curve once (replaced by setRawHwExposureCurve). */
+    private void ensureCurveTexture() {
+        if (mCurveTex != 0) return;
+        int[] tex = new int[1];
+        GLES20.glGenTextures(1, tex, 0);
+        mCurveTex = tex[0];
+        GLES20.glActiveTexture(GLES30.GL_TEXTURE5);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mCurveTex);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+        byte[] identity = new byte[1024 * 4];
+        for (int i = 0; i < 1024; i++) {
+            byte v = (byte) Math.round(i * 255f / 1023f);
+            identity[i * 4] = v; identity[i * 4 + 1] = v; identity[i * 4 + 2] = v; identity[i * 4 + 3] = (byte) 255;
+        }
+        java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(identity);
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, 1024, 1, 0,
+                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf);
+    }
+
+    private void uploadPendingToneTextures() {
+        float[] hsv = mPendingHsv;
+        if (hsv != null) {
+            mPendingHsv = null;
+            if (mHsvTex == 0) {
+                int[] tex = new int[1];
+                GLES20.glGenTextures(1, tex, 0);
+                mHsvTex = tex[0];
+            }
+            int w = mPendingHsvW, h = mPendingHsvH;
+            float[] rgba = new float[w * h * 4];
+            for (int i = 0, j = 0; i < w * h; i++, j += 4) {
+                rgba[j] = hsv[i * 3]; rgba[j + 1] = hsv[i * 3 + 1]; rgba[j + 2] = hsv[i * 3 + 2]; rgba[j + 3] = 1f;
+            }
+            java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocateDirect(rgba.length * 4)
+                    .order(java.nio.ByteOrder.nativeOrder());
+            buf.asFloatBuffer().put(rgba);
+            buf.position(0);
+            GLES20.glActiveTexture(GLES30.GL_TEXTURE3);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mHsvTex);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+            GLES30.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES30.GL_RGBA32F, w, h, 0,
+                    GLES20.GL_RGBA, GLES20.GL_FLOAT, buf);
+        }
+        android.graphics.Bitmap lut = mPendingLutBitmap;
+        if (lut != null) {
+            mPendingLutBitmap = null;
+            mLutTiles = mPendingLutTiles;
+            try {
+                if (mLutTex == 0) {
+                    int[] tex = new int[1];
+                    GLES20.glGenTextures(1, tex, 0);
+                    mLutTex = tex[0];
+                }
+                GLES20.glActiveTexture(GLES30.GL_TEXTURE4);
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mLutTex);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+                android.opengl.GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, lut, 0);
+            } catch (Throwable t) {
+                android.util.Log.w("RawVf", "post LUT upload failed", t);
+                if (mLutTex != 0) { GLES20.glDeleteTextures(1, new int[]{mLutTex}, 0); mLutTex = 0; }
+            } finally {
+                if (!lut.isRecycled()) lut.recycle();
+            }
+        }
+        float[] curve = mPendingCurve;
+        if (curve != null) {
+            mPendingCurve = null;
+            ensureCurveTexture();
+            byte[] rgba = new byte[1024 * 4];
+            for (int i = 0; i < 1024; i++) {
+                byte v = (byte) Math.round(Math.max(0f, Math.min(1f, curve[i])) * 255f);
+                rgba[i * 4] = v; rgba[i * 4 + 1] = v; rgba[i * 4 + 2] = v; rgba[i * 4 + 3] = (byte) 255;
+            }
+            GLES20.glActiveTexture(GLES30.GL_TEXTURE5);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mCurveTex);
+            GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, 1024, 1,
+                    GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, java.nio.ByteBuffer.wrap(rgba));
+        }
     }
 
     /** Single-pass fused render into the display-res target FBO. GL thread. */
@@ -1522,6 +1704,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         GLES20.glDisable(GLES20.GL_BLEND);
         GLES20.glUseProgram(mFusedProgram);
         uploadPendingShading();
+        uploadPendingToneTextures();
+        ensureCurveTexture();
         GLES20.glUniform1i(uFusedRaw, 0);
         GLES20.glUniform2f(uFusedRawSize, mPendingHwW, mPendingHwH);
         float texW = fmt == 2 ? mPendingHwW : mPendingHwW * 1.25f;
@@ -1542,6 +1726,28 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         float[] neutral = mRawHwNeutral;
         GLES20.glUniform3f(uFusedNeutral, neutral[0], neutral[1], neutral[2]);
         GLES20.glUniform1f(uFusedPeak, getPeakEnabled());
+        GLES20.glUniform1i(uFusedToneModel, mToneModel);
+        GLES20.glUniform1f(uFusedExposureOn, mToneModel != 0 ? mExposureOn : 0f);
+        GLES20.glUniform1f(uFusedAdaptiveWP, mAdaptiveWhitePoint);
+        GLES20.glUniform1f(uFusedSaturation, mToneSaturation);
+        GLES20.glUniform1f(uFusedContrast, mToneContrast);
+        GLES20.glUniform1f(uFusedShadows, mToneShadows);
+        GLES20.glUniform1f(uFusedBaseContrast, mToneBaseContrast);
+        GLES20.glUniform1f(uFusedHighlightRange, mToneHighlightRange);
+        GLES20.glUniform3f(uFusedTonemapX, mTonemapX1, mTonemapX2, mTonemapX3);
+        float[] tc = mToneMapCoeffs;
+        GLES20.glUniform4f(uFusedToneMapCoeffs, tc[0], tc[1], tc[2], tc[3]);
+        GLES20.glUniform1f(uFusedSaturationRed, mToneSaturationRed);
+        GLES20.glUniform1f(uFusedGainsVal, mGainsVal);
+        GLES20.glUniform1f(uFusedHsvOn, mHsvTex != 0 ? 1f : 0f);
+        GLES20.glUniform1f(uFusedLutOn, mLutTex != 0 ? 1f : 0f);
+        if (uFusedLutOn >= 0 && mLutTex != 0) {
+            GLES20.glUniform1f(uFusedPostLutSize, (float) (mLutTiles * mLutTiles));
+            GLES20.glUniform1f(uFusedPostLutTiles, Math.max(1, mLutTiles));
+        }
+        if (uFusedHSVMap >= 0) GLES20.glUniform1i(uFusedHSVMap, 3);
+        if (uFusedPostLut >= 0) GLES20.glUniform1i(uFusedPostLut, 4);
+        if (uFusedExposureCurve >= 0) GLES20.glUniform1i(uFusedExposureCurve, 5);
         if (mShadingTex != 0) {
             GLES20.glUniform1f(uFusedShadingOn, 1f);
             GLES20.glUniform2f(uFusedShadingGrid, mPendingShadingCols, mPendingShadingRows);
@@ -1554,6 +1760,13 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mRawHwTex);
         GLES20.glActiveTexture(GLES30.GL_TEXTURE1);
         if (mShadingTex != 0) GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mShadingTex);
+        GLES20.glActiveTexture(GLES30.GL_TEXTURE3);
+        if (mHsvTex != 0) GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mHsvTex);
+        GLES20.glActiveTexture(GLES30.GL_TEXTURE4);
+        if (mLutTex != 0) GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mLutTex);
+        GLES20.glActiveTexture(GLES30.GL_TEXTURE5);
+        if (mCurveTex != 0) GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mCurveTex);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         if (mShadingTex == 0 && uFusedShadingOn >= 0) {
             // No shading texture: sampler would read stale unit-1 binding; the
             // shader short-circuits on uShadingOn before sampling, but keep the

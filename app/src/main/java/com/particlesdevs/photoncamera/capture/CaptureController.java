@@ -97,6 +97,7 @@ import com.particlesdevs.photoncamera.processing.parameters.IsoExpoSelector;
 import com.particlesdevs.photoncamera.processing.parameters.ResolutionSolution;
 import com.particlesdevs.photoncamera.processing.parameters.ColorTemperatureConverter;
 import com.particlesdevs.photoncamera.processing.render.Parameters;
+import com.particlesdevs.photoncamera.processing.render.RawVfToneSettings;
 import com.particlesdevs.photoncamera.settings.PreferenceKeys;
 import com.particlesdevs.photoncamera.settings.SensorConfigInjector;
 import com.particlesdevs.photoncamera.settings.annotations.SensorConfig;
@@ -853,6 +854,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                     64f, 1023f, new float[]{1f, 1f, 1f}, rawVfRotationDeg(), phaseBin[1]);
             mTextureView.setRawHwZoomFrac(rawVfZoomFrac());
             mLastVfZoomFrac = rawVfZoomFrac();
+            pushRawVfTone();
         } else {
             mTextureView.setRawHwViewfinder(false, 0, 64f, 1023f, null, 0, 1);
         }
@@ -876,6 +878,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     private String mRawVfParamsKey;
     private long mRawVfParamsRefreshMs;
     private float[] mRawVfParamsCcmColumnMajor;
+    private RawVfToneSettings mRawVfTone;
+    private float[] mLastHsvUploaded;
+    private String mLastLutKey;
+    private long mLastTonePushMs;
+    private float mRawVfShadingMean = 1f;
 
     /** Zero-copy RAW viewfinder feed: hands the frame HardwareBuffer to GL. */
     private void feedRawViewfinder(Image img) {
@@ -912,11 +919,16 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 if (mShadingScratch == null || mShadingScratch.length < n) mShadingScratch = new float[n];
                 lensMap.copyGainFactors(mShadingScratch, 0);
                 // Stills normalize shading by its per-pixel mean (Bayer2Float);
-                // match that here so finder exposure tracks the still.
+                // match that here so finder exposure tracks the still. The
+                // map-wide mean also feeds the tone Reinhard white point.
+                double meanSum = 0;
+                int meanCnt = 0;
                 for (int i = 0; i + 3 < n; i += 4) {
                     float mean = (mShadingScratch[i]
                             + (mShadingScratch[i + 1] + mShadingScratch[i + 2]) * 0.5f
                             + mShadingScratch[i + 3]) / 3f;
+                    meanSum += mean;
+                    meanCnt++;
                     if (mean > 1e-4f) {
                         mShadingScratch[i] /= mean;
                         mShadingScratch[i + 1] /= mean;
@@ -932,10 +944,12 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                         if (mLastShadingGains[i] != mShadingScratch[i]) { unchanged = false; break; }
                     }
                 }
+                if (meanCnt > 0) mRawVfShadingMean = (float) (meanSum / meanCnt);
                 if (anyNonOne && !unchanged) {
                     // Copy: the renderer holds the reference until its GL-thread upload.
                     mLastShadingGains = java.util.Arrays.copyOf(mShadingScratch, n);
                     mTextureView.queueShadingMap(mLastShadingGains, lensMap.getColumnCount(), lensMap.getRowCount());
+                    mTextureView.setRawHwShadingMean(mRawVfShadingMean);
                 }
             }
         } catch (Exception ignored) {
@@ -984,6 +998,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             mLastVfZoomFrac = zoomFrac;
             mTextureView.setRawHwZoomFrac(zoomFrac);
         }
+        long toneNowMs = SystemClock.elapsedRealtime();
+        if (toneNowMs - mLastTonePushMs > 1000) {
+            mLastTonePushMs = toneNowMs;
+            pushRawVfTone();
+        }
         int rotationDeg = rawVfRotationDeg();
         String cfgKey = phase + "|" + bin + "|" + shaderFmt + "|" + rotationDeg + "|"
                 + Math.round(wb[0] * 100) + "|" + Math.round(wb[2] * 100);
@@ -1000,6 +1019,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                     ? mRawVfParamsCcmColumnMajor : rawVfCcm(neutral);
             mTextureView.setRawQuadHwColor(blk3, ccm);
             mTextureView.setRawHwWhitePoint(neutral != null ? neutral : new float[]{1f, 1f, 1f});
+            pushRawVfTone();
         }
         mTextureView.queueRawHardwareBuffer(hb, img.getWidth(), img.getHeight(), shaderFmt);
     }
@@ -1102,6 +1122,55 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             return colMajor;
         } catch (Exception ignored) {
             return null;
+        }
+    }
+
+    /** Pushes the tone snapshot (incl. HSV/LUT textures when changed) to the fused pass. */
+    private void pushRawVfTone() {
+        if (mTextureView == null) return;
+        try {
+            RawVfToneSettings t = RawVfToneSettings.read();
+            mRawVfTone = t;
+            mTextureView.setRawHwTone(t.toneModel, t.saturation, t.contrast, t.shadows,
+                    t.baseContrast, t.highlightRange, t.tonemapX1, t.tonemapX2, t.tonemapX3,
+                    t.saturationRed, t.toneMix);
+            mTextureView.setRawHwShadingMean(mRawVfShadingMean);
+            if (mRawVfParams != null && mRawVfParams.HSVMap != null) {
+                float[] hsv = mRawVfParams.HSVMap;
+                if (!java.util.Arrays.equals(hsv, mLastHsvUploaded)) {
+                    mLastHsvUploaded = hsv.clone();
+                    int hw = mRawVfParams.HSVMapSize[1], hh = mRawVfParams.HSVMapSize[0];
+                    if (hw > 0 && hh > 0) mTextureView.setRawHwHsv(mLastHsvUploaded, hw, hh);
+                }
+            }
+            pushRawVfPostLut();
+        } catch (Exception e) {
+            Log.w(TAG, "RawVf tone push failed", e);
+        }
+    }
+
+    private void pushRawVfPostLut() {
+        try {
+            java.io.File lut = com.particlesdevs.photoncamera.ui.settings.custompreferences.TunablePngPreference
+                    .getSelectedPngFile(activity, "pref_tunable_initial_postlut", null);
+            if (lut == null || !lut.exists()) return;
+            String key = lut.getAbsolutePath() + "|" + lut.length() + "|" + lut.lastModified();
+            if (key.equals(mLastLutKey)) return;
+            mLastLutKey = key;
+            android.graphics.BitmapFactory.Options opts = new android.graphics.BitmapFactory.Options();
+            opts.inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888;
+            android.graphics.Bitmap bmp = android.graphics.BitmapFactory.decodeFile(lut.getAbsolutePath(), opts);
+            if (bmp == null) return;
+            int side = bmp.getWidth();
+            int tiles = Math.round((float) Math.cbrt(side));
+            if (bmp.getHeight() != side || tiles < 1 || tiles * tiles * tiles != side) {
+                bmp.recycle();
+                Log.w(TAG, "RawVf post LUT skipped: not a square tiled CLUT " + side + "x" + bmp.getHeight());
+                return;
+            }
+            mTextureView.setRawHwPostLut(bmp, tiles);
+        } catch (Exception e) {
+            Log.w(TAG, "RawVf post LUT push failed", e);
         }
     }
 

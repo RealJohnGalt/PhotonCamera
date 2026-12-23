@@ -1,0 +1,129 @@
+package com.particlesdevs.photoncamera.processing.render;
+
+import com.particlesdevs.photoncamera.app.PhotonCamera;
+import com.particlesdevs.photoncamera.api.Settings;
+import com.particlesdevs.photoncamera.util.Log;
+
+import java.util.Locale;
+import java.util.Map;
+
+/**
+ * Java-side snapshot of the native tone tunables the stills pipeline reads
+ * (PostPipeline tone selection, Initial/ModernInitial coefficients,
+ * AutoExposureCurve parameters), for the RAW viewfinder which renders on
+ * GL instead of Vulkan. Keys follow TunableSettingsAdapter naming
+ * ("pref_tunable_&lt;group&gt;_&lt;field&gt;", lowercased); defaults mirror the C++
+ * struct defaults so a missing key degrades to stills defaults.
+ */
+public final class RawVfToneSettings {
+    private static final String TAG = "RawVfTone";
+
+    /** 0 = off (linear passthrough), 1 = curve (Initial), 2 = modern. */
+    public int toneModel = 1;
+    public float saturation = 1f;
+    public float contrast = 0f;
+    public float shadows = 0f;
+
+    // Initial (curve pipeline)
+    public float tonemapX1 = 0f;
+    public float tonemapX2 = 2.125f;
+    public float tonemapX3 = -1.333f;
+    public float saturationRed = 1f;
+    public float toneMix = 0.5f;
+
+    // ModernInitial
+    public float highlightRange = 1f;
+    public float baseContrast = 0f;
+
+    // AutoExposureCurve
+    public int aeHistSize = 256;
+    public float aeTarget = 128f;
+    public float aeNoiseMax = 0.03f;
+    public float aeGainMax = 9f;
+    public boolean aeEnableWP = true;
+    public float aeWhiteApply = 0.8f;
+    public float aeFillCoefficient = 0.99f;
+    public float aeApplyGammaMix = 0.05f;
+    public boolean aeHighlightCompression = true;
+    public float aeKneeMax = 0.9f;
+    public float aeKneeMin = 0.55f;
+    public float aeKneeRef = 0.1f;
+    public float aeClipTolerance = 0.03f;
+    public boolean aeAdaptiveWP = true;
+
+    public static RawVfToneSettings read() {
+        RawVfToneSettings t = new RawVfToneSettings();
+        try {
+            Settings s = PhotonCamera.getSettings();
+            if (s != null) {
+                t.saturation = (float) s.saturation;
+                t.contrast = (float) s.contrastMpy;
+                t.shadows = (float) s.shadows;
+            }
+            if (PhotonCamera.getSettingsManagerStatic() == null) return t;
+            Map<String, ?> prefs = PhotonCamera.getSettingsManagerStatic()
+                    .getDefaultPreferences().getAll();
+            t.toneModel = toneModel(prefs.get("pref_tunable_postpipeline_tonepipeline"));
+            t.tonemapX1 = num(prefs, "pref_tunable_initial_tonemapx1", t.tonemapX1);
+            t.tonemapX2 = num(prefs, "pref_tunable_initial_tonemapx2", t.tonemapX2);
+            t.tonemapX3 = num(prefs, "pref_tunable_initial_tonemapx3", t.tonemapX3);
+            t.saturationRed = num(prefs, "pref_tunable_initial_saturationred", t.saturationRed);
+            t.toneMix = num(prefs, "pref_tunable_initial_tonemix", t.toneMix);
+            t.highlightRange = num(prefs, "pref_tunable_moderninitial_highlightrange", t.highlightRange);
+            t.baseContrast = num(prefs, "pref_tunable_moderninitial_basecontrast", t.baseContrast);
+            t.aeHistSize = Math.max(16, (int) num(prefs, "pref_tunable_autoexposurecurve_histsize", t.aeHistSize));
+            t.aeTarget = num(prefs, "pref_tunable_autoexposurecurve_target", t.aeTarget);
+            t.aeNoiseMax = num(prefs, "pref_tunable_autoexposurecurve_noisemax", t.aeNoiseMax);
+            t.aeGainMax = num(prefs, "pref_tunable_autoexposurecurve_gainmax", t.aeGainMax);
+            t.aeEnableWP = bool(prefs, "pref_tunable_autoexposurecurve_enablewp", t.aeEnableWP);
+            t.aeWhiteApply = num(prefs, "pref_tunable_autoexposurecurve_whiteapply", t.aeWhiteApply);
+            t.aeFillCoefficient = num(prefs, "pref_tunable_autoexposurecurve_fillcoefficient", t.aeFillCoefficient);
+            t.aeApplyGammaMix = num(prefs, "pref_tunable_autoexposurecurve_applygammamix", t.aeApplyGammaMix);
+            t.aeHighlightCompression = bool(prefs, "pref_tunable_autoexposurecurve_highlightcompression", t.aeHighlightCompression);
+            t.aeKneeMax = num(prefs, "pref_tunable_autoexposurecurve_kneemax", t.aeKneeMax);
+            t.aeKneeMin = num(prefs, "pref_tunable_autoexposurecurve_kneemin", t.aeKneeMin);
+            t.aeKneeRef = num(prefs, "pref_tunable_autoexposurecurve_kneeref", t.aeKneeRef);
+            t.aeClipTolerance = num(prefs, "pref_tunable_autoexposurecurve_cliptolerance", t.aeClipTolerance);
+            t.aeAdaptiveWP = bool(prefs, "pref_tunable_autoexposurecurve_adaptivewhitepointenable", t.aeAdaptiveWP);
+        } catch (Exception e) {
+            Log.w(TAG, "tone settings read failed, using defaults", e);
+        }
+        return t;
+    }
+
+    private static int toneModel(Object v) {
+        if (v instanceof Number) {
+            int n = ((Number) v).intValue();
+            return n == 1 ? 2 : (n == 2 ? 0 : 1); // entry order: curve, new, off
+        }
+        if (v != null) {
+            String s = String.valueOf(v).trim().toLowerCase(Locale.ROOT);
+            if (s.equals("new") || s.contains("modern")) return 2;
+            if (s.equals("off")) return 0;
+        }
+        return 1;
+    }
+
+    private static float num(Map<String, ?> prefs, String key, float dflt) {
+        Object v = prefs.get(key);
+        if (v instanceof Number) return ((Number) v).floatValue();
+        if (v instanceof String) {
+            try { return Float.parseFloat(((String) v).trim()); } catch (Exception ignored) {}
+        }
+        if (v instanceof Boolean) return (Boolean) v ? 1f : 0f;
+        return dflt;
+    }
+
+    private static boolean bool(Map<String, ?> prefs, String key, boolean dflt) {
+        Object v = prefs.get(key);
+        if (v instanceof Boolean) return (Boolean) v;
+        if (v instanceof Number) return ((Number) v).doubleValue() != 0;
+        if (v instanceof String) {
+            String s = ((String) v).trim();
+            if (s.equalsIgnoreCase("true")) return true;
+            if (s.equalsIgnoreCase("false")) return false;
+            try { return Double.parseDouble(s) != 0; } catch (Exception ignored) {}
+        }
+        return dflt;
+    }
+}
