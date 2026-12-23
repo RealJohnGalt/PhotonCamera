@@ -228,6 +228,14 @@ public class GLPreview extends GLSurfaceView {
         }
     }
 
+    /** Stills-ABLC residual black floor (raw domain, per channel). */
+    public void setRawHwBlackFloor(float[] floor3) {
+        if (mRenderer != null) {
+            queueEvent(() -> mRenderer.setRawHwBlackFloor(floor3));
+            requestRender();
+        }
+    }
+
     /** LLF gain epsilon (noise-adaptive). */
     public void setRawHwLlfEps(float eps) {
         if (mRenderer != null) {

@@ -35,6 +35,7 @@ uniform sampler2D uExposureCurve;
 uniform float uExposureOn;
 uniform float uAdaptiveWhitePoint;
 uniform vec3 uBlackAdj;      // ABLC black offsets, raw-normalized domain
+uniform vec3 uBlackFloor;    // stills ABLC residual floor (~0.65 sigma_merged), display path only
 uniform float uSaturation;
 uniform float uContrast;
 uniform float uShadows;
@@ -388,6 +389,14 @@ void main() {
     float gainsVal = max((sg.r + sg.g + sg.b) / 3.0, 1e-4);
     col *= sg / gainsVal;
     col = max(col - uBlackAdj, vec3(0.0)); // ABLC (stills: post-demosaic black re-estimate)
+#ifndef OUTPUT_LINEAR
+    // Stills' ABLC leaves a ~0.65-sigma_merged residual pedestal (their
+    // percentile-minus-margin estimate); the finder's accurate pattern
+    // black + ABLC otherwise crushes the floor to digital zero. Add the
+    // equivalent residual back on the display path only (curve estimation
+    // above stays on the un-floored domain, like stills' histogram).
+    col += uBlackFloor;
+#endif
 #ifdef OUTPUT_LINEAR
     // B2F-domain linear RGB (raw/WP) for the exposure-curve histogram.
     Output = vec4(col / max(uNeutral, vec3(1e-4)), 1.0);
