@@ -457,12 +457,16 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             }
         }
         boolean edgeBlur = mEdgeBlurEnabled;
+        uploadPendingLlf();
+        // LLF Tier-A needs the blurred copy as its local average even when
+        // no panel/edge backdrop is on screen. Blur passes are ~1/8 res.
+        boolean llfActive = mLlfEnabled && hwRendered && mLlfTex != 0;
 
         // Blur first: both the panel backdrops and the edge backdrop sample it.
         List<PanelBlurSpec> blur = mPanelBlurSpecs;
         boolean hasPanels = blur != null && !blur.isEmpty();
         boolean blurReady = false;
-        if ((hasPanels || edgeBlur)
+        if ((hasPanels || edgeBlur || llfActive)
                 && mBlurOesProgram != 0 && mBlur2dProgram != 0
                 && ensureBlurTargets()) {
             float blurRadius = hasPanels ? blur.get(0).blurRadius : mEdgeBlurRadiusPx;
@@ -502,6 +506,18 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
                 GLES20.glUniform1i(uBlitSnapshot, 2);
                 GLES20.glActiveTexture(GLES30.GL_TEXTURE2);
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mSnapshotTex);
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+            }
+            boolean llfOn = llfActive && blurReady && mBlurTexB != 0;
+            GLES20.glUniform1f(uBlitLlfOn, llfOn ? 1f : 0f);
+            if (llfOn) {
+                GLES20.glUniform1i(uBlitBlurTex, 1);
+                GLES20.glActiveTexture(GLES30.GL_TEXTURE1);
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mBlurTexB);
+                GLES20.glUniform1i(uBlitLlfLut, 3);
+                GLES20.glActiveTexture(GLES30.GL_TEXTURE3);
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mLlfTex);
+                GLES20.glUniform2f(uBlitViewSize, mViewW, mViewH);
                 GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             }
             bindQuadAttributes(mBlitProgram);
@@ -882,7 +898,10 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private volatile int mPendingShadingCols, mPendingShadingRows;
     private int mHwFbo, mHwFboTex, mHwFboW, mHwFboH;
     private int mBlitProgram, uBlitTex, uBlitCornerRadius, uBlitSharpOrigin, uBlitResolution,
-            uBlitSnapshot, uBlitSnapshotAlpha;
+            uBlitSnapshot, uBlitSnapshotAlpha, uBlitBlurTex, uBlitLlfLut, uBlitLlfOn, uBlitViewSize;
+    private volatile boolean mLlfEnabled;
+    private int mLlfTex;
+    private volatile float[] mPendingLlfLut;
     private boolean mHwRendered;
 
     @Override
@@ -1166,6 +1185,10 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             GLES20.glUseProgram(mBlitProgram);
             GLES20.glUniform1i(uBlitTex, 0);
             GLES20.glUniform1f(uBlitCornerRadius, 0f);
+            // Program uniforms persist across draws: keep LLF/snapshot
+            // crossfade out of the scope sample.
+            GLES20.glUniform1f(uBlitLlfOn, 0f);
+            GLES20.glUniform1f(uBlitSnapshotAlpha, 0f);
             bindQuadAttributes(mBlitProgram);
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mHwFboTex);
@@ -1423,6 +1446,70 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         mHwConfigVersion++;
     }
 
+    /** LLF Tier-A LUT (512x24 floats) + enable flag for the blit pass. */
+    public void setRawHwLlf(boolean enabled, float[] lut512x24) {
+        mLlfEnabled = enabled;
+        if (enabled && lut512x24 != null && lut512x24.length >= 512 * 24
+                && !java.util.Arrays.equals(lut512x24, mUploadedLlfLut)
+                && !java.util.Arrays.equals(lut512x24, mPendingLlfLut)) {
+            mPendingLlfLut = lut512x24;
+        }
+        mHwConfigVersion++;
+    }
+
+    private float[] mUploadedLlfLut;
+
+    private static short floatToHalfBits(float f) {
+        int x = Float.floatToRawIntBits(f);
+        int sign = (x >>> 16) & 0x8000;
+        int exp = ((x >>> 23) & 0xff) - 112;
+        int mant = x & 0x7fffff;
+        if (exp <= 0) {
+            if (exp < -10) return (short) sign;
+            mant |= 0x800000;
+            return (short) (sign | (mant >>> (14 - exp)));
+        }
+        if (exp >= 31) return (short) (sign | 0x7c00);
+        return (short) (sign | (exp << 10) | (mant >>> 13));
+    }
+
+    private void uploadPendingLlf() {
+        float[] lut = mPendingLlfLut;
+        if (lut == null) return;
+        mPendingLlfLut = null;
+        if (mLlfTex == 0) {
+            int[] tex = new int[1];
+            GLES20.glGenTextures(1, tex, 0);
+            mLlfTex = tex[0];
+        }
+        // RGBA16F: half-float LINEAR filtering is core ES3, unlike RGBA32F
+        // (needs OES_texture_float_linear, absent on some Mali parts; an
+        // incomplete texture would sample black and crush the finder).
+        short[] rgba = new short[512 * 24 * 4];
+        short one = floatToHalfBits(1f);
+        for (int i = 0; i < 512 * 24; i++) {
+            short v = floatToHalfBits(lut[i]);
+            rgba[i * 4] = v;
+            rgba[i * 4 + 1] = v;
+            rgba[i * 4 + 2] = v;
+            rgba[i * 4 + 3] = one;
+        }
+        java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocateDirect(rgba.length * 2)
+                .order(java.nio.ByteOrder.nativeOrder());
+        buf.asShortBuffer().put(rgba);
+        buf.position(0);
+        GLES20.glActiveTexture(GLES30.GL_TEXTURE3);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mLlfTex);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+        GLES30.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, 512, 24, 0,
+                GLES20.GL_RGBA, GLES30.GL_HALF_FLOAT, buf);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        mUploadedLlfLut = lut;
+    }
+
     /** Centre-crop fraction (1/digitalZoom) applied after the aspect crop. */
     public void setRawHwZoomFrac(float frac) {
         mRawHwZoomFrac = Math.max(0.05f, Math.min(1f, frac));
@@ -1495,6 +1582,10 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             uBlitResolution = GLES20.glGetUniformLocation(mBlitProgram, "uResolution");
             uBlitSnapshot = GLES20.glGetUniformLocation(mBlitProgram, "uSnapshot");
             uBlitSnapshotAlpha = GLES20.glGetUniformLocation(mBlitProgram, "uSnapshotAlpha");
+            uBlitBlurTex = GLES20.glGetUniformLocation(mBlitProgram, "uBlurTex");
+            uBlitLlfLut = GLES20.glGetUniformLocation(mBlitProgram, "uLlfLut");
+            uBlitLlfOn = GLES20.glGetUniformLocation(mBlitProgram, "uLlfOn");
+            uBlitViewSize = GLES20.glGetUniformLocation(mBlitProgram, "uViewSize");
         }
         return mBlitProgram != 0;
     }

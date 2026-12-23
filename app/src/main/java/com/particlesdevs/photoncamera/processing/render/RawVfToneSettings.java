@@ -35,6 +35,33 @@ public final class RawVfToneSettings {
     public float highlightRange = 1f;
     public float baseContrast = 0f;
 
+    // Local Laplacian (finder Tier-A: single-scale base remap in blit)
+    public boolean llfEnable = true;
+    public float llfDetail = 0.2f;
+    public float llfHighlights = 0f;
+    public float llfShadows = 0f;
+    public float llfMidtone = 0.5f;
+
+    /** 512x24 remap LUT (value x anchor), row-major by anchor — mirrors stills remapLut(). */
+    public float[] llfLut() {
+        final int anchors = 24, samples = 512;
+        float sigma = Math.max(0.001f, Math.min(1f, llfMidtone));
+        float[] values = new float[samples * anchors];
+        for (int k = 0; k < anchors; k++) {
+            float anchor = (k + .5f) / anchors;
+            for (int i = 0; i < samples; i++) {
+                float c = (float) i / (samples - 1) - anchor;
+                float slope = c > 0 ? llfShadows : llfHighlights;
+                float d = Math.abs(c), w = Math.min(d / (2 * sigma), 1.f);
+                float v = d > 2 * sigma ? sigma + slope * (d - sigma)
+                        : sigma * 2 * (1 - w) * w + w * w * (sigma + sigma * slope);
+                v = anchor + (c > 0 ? v : -v) + llfDetail * c * (float) Math.exp(-c * c / (2 * sigma * sigma / 3));
+                values[k * samples + i] = v;
+            }
+        }
+        return values;
+    }
+
     // Bayer2Float opposed highlight inpainting (finder point branch)
     public boolean hlInpaintOpposed = true;
     public float hlClip = 1f;
@@ -80,6 +107,11 @@ public final class RawVfToneSettings {
             t.tonemapX3 = num(prefs, "pref_tunable_initial_tonemapx3", t.tonemapX3);
             t.saturationRed = num(prefs, "pref_tunable_initial_saturationred", t.saturationRed);
             t.toneMix = num(prefs, "pref_tunable_initial_tonemix", t.toneMix);
+            t.llfEnable = bool(prefs, "pref_tunable_locallaplacian2_enabled", t.llfEnable);
+            t.llfDetail = num(prefs, "pref_tunable_locallaplacian2_detail", t.llfDetail);
+            t.llfHighlights = num(prefs, "pref_tunable_locallaplacian2_highlights", t.llfHighlights);
+            t.llfShadows = num(prefs, "pref_tunable_locallaplacian2_shadows", t.llfShadows);
+            t.llfMidtone = num(prefs, "pref_tunable_locallaplacian2_midtone", t.llfMidtone);
             t.ablcEnable = bool(prefs, "pref_tunable_ablc_enable", t.ablcEnable);
             t.ablcHistSize = Math.max(16, (int) num(prefs, "pref_tunable_ablc_histsize", t.ablcHistSize));
             t.ablcNoiseEV = num(prefs, "pref_tunable_ablc_noiseexposurecompensationev", t.ablcNoiseEV);

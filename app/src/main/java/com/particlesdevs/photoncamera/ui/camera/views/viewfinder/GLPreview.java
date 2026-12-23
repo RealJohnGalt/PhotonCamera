@@ -220,6 +220,14 @@ public class GLPreview extends GLSurfaceView {
         }
     }
 
+    /** LLF Tier-A LUT (512x24) + enable flag for the blit pass. */
+    public void setRawHwLlf(boolean enabled, float[] lut512x24) {
+        if (mRenderer != null) {
+            queueEvent(() -> mRenderer.setRawHwLlf(enabled, lut512x24));
+            requestRender();
+        }
+    }
+
     /** Opposed highlight reconstruction threshold (0 = off) for the fused pass. */
     public void setRawHwHighlightInpaint(float hlClipThreshold) {
         if (mRenderer != null) {
