@@ -111,7 +111,7 @@ final class KomputeBurst {
         System.loadLibrary("ncnnMl");
         ByteBuffer rem = Allocator.allocate(Math.multiplyExact(frame.width, frame.height) * 2);
         nativeRemosaicQuad(frame.buffer, frame.packedBits, frame.fp16, rem, frame.width, frame.height,
-                Parameters.quadBayerPhase(params.effectiveSensorMode));
+                Parameters.quadPhaseForCrop(params.effectiveSensorMode, frame.cropOriginX, frame.cropOriginY));
         return rem;
     }
 
@@ -140,7 +140,7 @@ final class KomputeBurst {
                 // pre-existing ESD4D merge + Bayer processing apply unchanged.
                 java.nio.ByteBuffer rem = Allocator.allocate(Math.multiplyExact(frame.width, frame.height) * 2);
                 nativeRemosaicQuad(srcBuf, srcBits, srcFp16, rem, frame.width, frame.height,
-                        Parameters.quadBayerPhase(params.effectiveSensorMode));
+                        Parameters.quadPhaseForCrop(params.effectiveSensorMode, frameCropX, frameCropY));
                 remosaicBuffers.add(rem);
                 srcBuf = rem;
                 srcBits = 0;
