@@ -835,6 +835,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     private String mRawVfProbeKey;
     private boolean mRawVfProbeOk;
     private int mRawVfFpsCap;
+    private Range<Integer> mRawVfSessionFpsRange;
     private static final Set<String> RAW_VF_FAILED = Collections.synchronizedSet(new HashSet<>());
     private volatile int mRawVfSettleFrames;
     private float mLastVfZoomFrac = 1f;
@@ -3641,8 +3642,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                         applyOisMode(mPreviewRequestBuilder, false);
 
                         // Finally, we start displaying the camera preview.
+                        Range<Integer> previewFpsRange = getPreviewFpsRange();
+                        mRawVfSessionFpsRange = previewFpsRange;
                         mPreviewRequestBuilder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
-                                getPreviewFpsRange());
+                                previewFpsRange);
                         mPreviewInputRequest = mPreviewRequestBuilder.build();
                         if (isBurstSession && isDualSession) {
                             switch (CameraFragment.mSelectedMode) {
@@ -3738,6 +3741,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         // Video session parameters carry the requested frame rate so the HAL
         // selects the sensor mode during configure, before streaming starts.
         Range<Integer> videoFpsRange = videoMode ? getSelectedFpsRange() : null;
+        // Raw viewfinder: the stream follows the FPS set in the viewfinder
+        // (intersected with the RAW stream cap, see getPreviewFpsRange), so
+        // session params carry it for the same configure-time mode choice.
+        Range<Integer> rawVfFpsRange = (!videoMode && isRawViewfinderActive())
+                ? getPreviewFpsRange() : null;
         List<VendorTagUtils.TunableKey> videoFull = null;
         boolean videoListIsHdr = false;
         // Scope for the video lists/session types: active lens + resolution + fps.
@@ -3759,7 +3767,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         } catch (Exception e) {
             Log.w(TAG, "buildSessionParams: video list load failed", e);
         }
-        if (sensorKeys.isEmpty() && videoKeys.isEmpty() && videoFpsRange == null) return null;
+        if (sensorKeys.isEmpty() && videoKeys.isEmpty() && videoFpsRange == null && rawVfFpsRange == null) return null;
         CaptureRequest.Builder builder;
         try {
             builder = mCameraDevice.createCaptureRequest(
@@ -3780,6 +3788,15 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 Log.d(TAG, "buildSessionParams: fps range=" + videoFpsRange);
             } catch (Exception e) {
                 Log.w(TAG, "buildSessionParams: fps range rejected", e);
+            }
+        }
+        if (rawVfFpsRange != null) {
+            try {
+                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, rawVfFpsRange);
+                applied++;
+                Log.d(TAG, "buildSessionParams: rawvf fps range=" + rawVfFpsRange);
+            } catch (Exception e) {
+                Log.w(TAG, "buildSessionParams: rawvf fps range rejected", e);
             }
         }
         if (applied == 0) return null;
@@ -5388,7 +5405,17 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         } else {
             PhotonCamera.getSettings().fpsMode = fps;
         }
-        mPreviewRequestBuilder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, getPreviewFpsRange());
+        Range<Integer> range = getPreviewFpsRange();
+        mPreviewRequestBuilder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range);
+        // RAW VF: stream timing is chosen at session configure (session
+        // params carry the VF fps), so a changed VF selection needs a
+        // session rebuild to reach the stream, not just a request resubmit.
+        if (isRawViewfinderActive() && range != null && !range.equals(mRawVfSessionFpsRange)) {
+            mRawVfSessionFpsRange = range;
+            Log.d(TAG, "applyFpsRange: rawvf fps changed to " + range + ", reconfiguring session");
+            restartCamera();
+            return;
+        }
         rebuildPreviewBuilder();
     }
 
