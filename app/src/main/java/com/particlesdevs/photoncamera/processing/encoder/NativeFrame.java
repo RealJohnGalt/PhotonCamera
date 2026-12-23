@@ -107,8 +107,19 @@ public final class NativeFrame implements AutoCloseable {
             }
             ByteBuffer baseForEncode = main10 ? raw : eightBit;
             float max = normalizeGain(handle);
-            UltraHdrHeicEncoder.encodeToFile(dest, baseForEncode, width, height, pixels(handle, true),
-                    gainWidth, gainHeight, max, exif, displayP3, main10);
+            try {
+                UltraHdrHeicEncoder.encodeToFile(dest, baseForEncode, width, height, pixels(handle, true),
+                        gainWidth, gainHeight, max, exif, displayP3, main10);
+            } catch (Exception e) {
+                if (!main10) throw e;
+                // 10-bit base unavailable (candidate banned/failed or padded-grid
+                // rejection at this size): retry as 8-bit base so the gain map
+                // still muxes instead of degrading the whole shot to SDR.
+                Log.w(TAG, "10-bit Ultra HDR base failed for " + width + "x" + height
+                        + ", retrying 8-bit base: " + e);
+                UltraHdrHeicEncoder.encodeToFile(dest, eightBit, width, height, pixels(handle, true),
+                        gainWidth, gainHeight, max, exif, displayP3, false);
+            }
         } else {
             StillHeicEncoder.encodeToFile(dest, base, width, height, ExifBlob.fromExifData(exif),
                     true, exif == null ? null : exif.timingRdf, displayP3, tenBit);
