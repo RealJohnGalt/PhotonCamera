@@ -79,6 +79,7 @@ public class PreferenceKeys {
         COMMON_KEYS.add(Key.KEY_VIDEO_RESOLUTION.mValue);
         COMMON_KEYS.add(Key.KEY_VIDEO_RESOLUTION_SELFIE.mValue);
         COMMON_KEYS.add(Key.KEY_VIDEO_BITRATE.mValue);
+        COMMON_KEYS.add(Key.KEY_VF_RENDER_SCALE.mValue);
         COMMON_KEYS.add(Key.KEY_VIDEO_HEVC.mValue);
         COMMON_KEYS.add(Key.KEY_VIDEO_HDR.mValue);
         COMMON_KEYS.add(Key.KEY_VIDEO_HDR_TRANSFER.mValue);
@@ -151,6 +152,7 @@ public class PreferenceKeys {
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_VIDEO_RESOLUTION, resources.getString(R.string.pref_video_resolution_default));
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_VIDEO_RESOLUTION_SELFIE, resources.getString(R.string.pref_video_resolution_selfie_default));
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_VIDEO_BITRATE, resources.getString(R.string.video_bitrate_default));
+        settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_VF_RENDER_SCALE, resources.getString(R.string.pref_vf_render_scale_default));
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_VIDEO_HEVC, false);
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_VIDEO_HDR, false);
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_VIDEO_HDR_TRANSFER, resources.getString(R.string.video_hdr_transfer_default));
@@ -1233,6 +1235,7 @@ public class PreferenceKeys {
         KEY_THEME_ACCENT(R.string.pref_theme_accent_key),
         KEY_VIEWFINDER_BACKGROUND(R.string.pref_viewfinder_background_key),
         KEY_HIDE_GALLERY_ICON(R.string.pref_hide_gallery_icon_key),
+        KEY_VF_RENDER_SCALE(R.string.pref_vf_render_scale_key),
         KEY_HIDE_MODES(R.string.pref_hide_modes_key),
         KEY_MODE_ORDER(R.string.pref_mode_order_key),
         KEY_SAVE_LOCATION(R.string.pref_save_location_key),

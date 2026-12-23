@@ -924,6 +924,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     private float[] mRawVfParamsCcmColumnMajor;
     private RawVfToneSettings mRawVfTone;
     private float[] mLlfLutCache;
+    private float mLastVfRenderScale = -1f;
     private long mLlfLutSig;
     private float[] mLastHsvUploaded;
     private String mLastLutKey;
@@ -1330,6 +1331,20 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 llfLut = mLlfLutCache;
             }
             mTextureView.setRawHwLlf(llfOn, llfLut);
+            // Viewfinder render scale ceiling (General slider, default 1.0):
+            // push only on change; the governor adapts below this ceiling.
+            try {
+                String sv = com.particlesdevs.photoncamera.settings.SettingsManagerExtensions.getString(
+                        PhotonCamera.getSettingsManagerStatic(),
+                        com.particlesdevs.photoncamera.settings.SettingsManager.SCOPE_GLOBAL,
+                        "pref_vf_render_scale_key", "1.0");
+                float vfScale = sv != null ? Float.parseFloat(sv.trim()) : 1f;
+                vfScale = Math.max(0.4f, Math.min(1f, vfScale));
+                if (Math.abs(vfScale - mLastVfRenderScale) > 0.001f) {
+                    mLastVfRenderScale = vfScale;
+                    mTextureView.setRawHwUserScale(vfScale);
+                }
+            } catch (Exception ignored) {}
             if (mRawVfParams != null && mRawVfParams.HSVMap != null) {
                 float[] hsv = mRawVfParams.HSVMap;
                 if (!java.util.Arrays.equals(hsv, mLastHsvUploaded)) {

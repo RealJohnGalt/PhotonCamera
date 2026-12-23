@@ -102,6 +102,8 @@
     <string name="stop_recording_desc">Stop recording</string>
     <string name="energy_saving">Battery Saver</string>
     <string name="hide_gallery_icon">Hide Gallery Icon</string>
+    <string name="vf_render_scale">Viewfinder Render Scale</string>
+    <string name="vf_render_scale_summary">RAW viewfinder resolution — lower saves battery</string>
     <string name="hide_modes">Hide or reorder modes</string>
     <string name="hide_modes_hint">Drag to reorder. Uncheck a mode to hide it from the selector.</string>
     <string name="save_location">Save location</string>
