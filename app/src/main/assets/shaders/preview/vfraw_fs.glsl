@@ -15,7 +15,7 @@ uniform vec2 uRawSize;       // sensor pixels
 uniform vec2 uTexSize;       // packed texture texels (rowStrideBytes or width, height)
 uniform int uPhase;          // native arrangement byte, or collapsed quad phase
 uniform int uBin;            // 1 native Bayer, 2 quad (2x2 same-colour blocks)
-uniform vec3 uBlack;
+uniform vec4 uBlack;           // pattern-position blacks [TL, TR, BL, BR]
 uniform float uWhite;
 uniform mat3 uCCM;           // camera (WB baked in) -> sRGB linear, column-major
 uniform sampler2D uShading;  // RGBA lens shading gains (R,G1,G2,B per texel), mean-normalized
@@ -85,7 +85,11 @@ float neutralOf(int c) {
 float normAt(ivec2 px) {
     px = clampPx(px);
     int c = channelAt(px);
-    float blk = (c == 0) ? uBlack.r : (c == 1 ? uBlack.g : uBlack.b);
+    // Per-position pattern black (stills parity): collapsing G1/G2 to one
+    // value leaves a green pedestal in deep shadows.
+    ivec2 cell = (uBin == 2) ? (px / 2) : px;
+    int bi = ((cell.y & 1) * 2) + (cell.x & 1);
+    float blk = bi == 0 ? uBlack.x : bi == 1 ? uBlack.y : bi == 2 ? uBlack.z : uBlack.w;
     float v = (float(sampleRaw(px)) - blk) / max(uWhite - blk, 1.0);
     // Clip in the WP-normalized domain like Bayer2Float (per-channel clip
     // at WP*white), then back to the raw domain for the single-WB CCM.

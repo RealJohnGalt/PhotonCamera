@@ -1065,6 +1065,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             float[] ccm = mRawVfParamsCcmColumnMajor != null
                     ? mRawVfParamsCcmColumnMajor : rawVfCcm(neutral);
             mTextureView.setRawQuadHwColor(blk3, ccm);
+            mTextureView.setRawHwBlack4(rawVfBlack4(
+                    mRawVfParams != null ? mRawVfParams.blackLevel : null));
             mTextureView.setRawHwWhitePoint(neutral != null ? neutral : new float[]{1f, 1f, 1f});
             pushRawVfTone();
         }
@@ -1115,6 +1117,28 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         } catch (Exception ignored) {
         }
         return black3;
+    }
+
+    /** Per-position pattern blacks [TL,TR,BL,BR] (fused pass; no green collapse). */
+    private float[] rawVfBlack4(float[] levels4) {
+        float[] black4 = new float[]{64f, 64f, 64f, 64f};
+        try {
+            float[] src = levels4;
+            if (src == null) {
+                android.hardware.camera2.params.BlackLevelPattern blp = mCameraCharacteristics == null ? null
+                        : mCameraCharacteristics.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN);
+                if (blp != null) {
+                    int[] offs = new int[4];
+                    blp.copyTo(offs, 0);
+                    src = new float[]{offs[0], offs[1], offs[2], offs[3]};
+                }
+            }
+            if (src != null && src.length >= 4) {
+                System.arraycopy(src, 0, black4, 0, 4);
+            }
+        } catch (Exception ignored) {
+        }
+        return black4;
     }
 
     /**

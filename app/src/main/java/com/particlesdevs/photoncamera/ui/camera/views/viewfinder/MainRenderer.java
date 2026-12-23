@@ -908,6 +908,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private volatile float[] mPendingCurve;
     private volatile int mLutTiles;
     private volatile float[] mRawHwBlack3 = new float[]{64f, 64f, 64f};
+    private volatile float[] mRawHwBlack4 = new float[]{64f, 64f, 64f, 64f};
     private volatile float[] mRawHwCCM = new float[]{1,0,0, 0,1,0, 0,0,1};
     private volatile int mRawHwRotationDeg;
     private volatile android.hardware.HardwareBuffer mPendingHwBuffer;
@@ -1831,6 +1832,14 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         if (ccmColumnMajor != null && ccmColumnMajor.length >= 9) mRawHwCCM = ccmColumnMajor.clone();
     }
 
+    /** Per-position pattern blacks [TL,TR,BL,BR] for the fused pass. */
+    public void setRawHwBlack4(float[] black4) {
+        if (black4 != null && black4.length >= 4) {
+            mRawHwBlack4 = black4.clone();
+            mHwConfigVersion++;
+        }
+    }
+
     /** Queues a lens shading gain map (RGBA per texel, row-major) for upload. */
     public void queueShadingMap(float[] rgbaGains, int cols, int rows) {
         mHwConfigVersion++;
@@ -2162,8 +2171,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         GLES20.glUniform2f(uFusedTexSize, texW, mPendingHwH);
         GLES20.glUniform1i(uFusedPhase, mRawHwPhase);
         GLES20.glUniform1i(uFusedBin, Math.max(1, mRawHwBin));
-        float[] blk3 = mRawHwBlack3;
-        GLES20.glUniform3f(uFusedBlack, blk3[0], blk3[1], blk3[2]);
+        float[] blk4 = mRawHwBlack4;
+        GLES20.glUniform4f(uFusedBlack, blk4[0], blk4[1], blk4[2], blk4[3]);
         GLES20.glUniform1f(uFusedWhite, mRawHwWhite);
         if (uFusedCCM >= 0) GLES20.glUniformMatrix3fv(uFusedCCM, 1, false, mRawHwCCM, 0);
         GLES20.glUniform1i(uFusedRot, (mRawHwRotationDeg / 90) & 3);
@@ -2325,6 +2334,11 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         if (l >= 0) GLES20.glUniform3f(l, x, y, z);
     }
 
+    private static void uni4f(int prog, String name, float x, float y, float z, float w) {
+        int l = GLES20.glGetUniformLocation(prog, name);
+        if (l >= 0) GLES20.glUniform4f(l, x, y, z, w);
+    }
+
     private void ensureLinearPbos() {
         if (mLinearPbos != null) return;
         mLinearPbos = new int[2];
@@ -2392,8 +2406,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         uni2f(prog, "uTexSize", fmt == 2 ? mPendingHwW : mPendingHwW * 1.25f, mPendingHwH);
         uni1i(prog, "uPhase", mRawHwPhase);
         uni1i(prog, "uBin", Math.max(1, mRawHwBin));
-        float[] blk3 = mRawHwBlack3;
-        uni3f(prog, "uBlack", blk3[0], blk3[1], blk3[2]);
+        float[] blk4 = mRawHwBlack4;
+        uni4f(prog, "uBlack", blk4[0], blk4[1], blk4[2], blk4[3]);
         uni1f(prog, "uWhite", mRawHwWhite);
         uni1i(prog, "uRot", (mRawHwRotationDeg / 90) & 3);
         uni1f(prog, "uMirror", mMirrorPreview ? 1f : 0f);
