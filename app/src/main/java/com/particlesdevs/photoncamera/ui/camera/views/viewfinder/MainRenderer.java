@@ -447,6 +447,15 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             }
         }
         mHwRendered = hwRendered;
+        if (hwRendered && mLinearCallback != null && mToneModel != 0 && mFusedProgram != 0) {
+            long nowMs = System.currentTimeMillis();
+            if (nowMs - mLastLinearMs > 200) {
+                mLastLinearMs = nowMs;
+                try { runLinearAnalysis(); } catch (Throwable t) {
+                    android.util.Log.w("RawVf", "linear analysis failed", t);
+                }
+            }
+        }
         boolean edgeBlur = mEdgeBlurEnabled;
 
         // Blur first: both the panel backdrops and the edge backdrop sample it.
@@ -803,6 +812,19 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private int mFusedFmt = -1;
     private int mFusedFailCount;
     private int mFusedDisabledFmt = -1;
+    // Linear analysis (exposure curve) + adaptive render scale.
+    public interface LinearFrameCallback {
+        /** Buffer is renderer-owned and reused; copy if retaining asynchronously. */
+        void onLinearFrame(short[] halfRgba, int width, int height);
+    }
+    private volatile LinearFrameCallback mLinearCallback;
+    private int mFusedLinearProgram;
+    private int mFusedLinearFmt = -1;
+    private int mLinearFbo, mLinearTex;
+    private short[] mLinearBuffer;
+    private long mLastLinearMs;
+    private int mRawHwSlowWindows, mRawHwFastWindows;
+    private static final int LINEAR_W = 256, LINEAR_H = 192;
     private int uFusedRaw, uFusedRawSize, uFusedTexSize, uFusedPhase, uFusedBin, uFusedBlack, uFusedWhite,
             uFusedCCM, uFusedShading, uFusedShadingOn, uFusedShadingGrid, uFusedRot, uFusedMirror,
             uFusedCropMin, uFusedCropSize, uFusedOutSize, uFusedNeutral, uFusedPeak;
@@ -877,6 +899,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         mRawHwProgram = 0;
         mRawHwProgramFmt = -1;
         mFusedProgram = 0; mFusedFmt = -1; mFusedFailCount = 0; mFusedDisabledFmt = -1;
+        mFusedLinearProgram = 0; mFusedLinearFmt = -1; mLinearFbo = 0; mLinearTex = 0;
         mCurveTex = 0; mHsvTex = 0; mLutTex = 0; mPendingHsv = null;
         mPendingLutBitmap = null; mPendingCurve = null; mExposureOn = 0;
         mBlurOesProgram = 0;
@@ -1778,6 +1801,145 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         return true;
     }
 
+    public void setRawHwLinearCallback(LinearFrameCallback callback) {
+        mLinearCallback = callback;
+    }
+
+    /** Steps the fused render scale down/up on sustained slow/fast windows. */
+    private void adaptRenderScale(double avgMs) {
+        if (avgMs > 22.0) {
+            mRawHwFastWindows = 0;
+            if (++mRawHwSlowWindows >= 2 && mRawHwRenderScale > 0.5f) {
+                mRawHwRenderScale = Math.max(0.5f, mRawHwRenderScale * 0.75f);
+                mRawHwSlowWindows = 0;
+                mHwFboValid = false;
+            }
+        } else if (avgMs < 11.0) {
+            mRawHwSlowWindows = 0;
+            if (++mRawHwFastWindows >= 10 && mRawHwRenderScale < 1f) {
+                mRawHwRenderScale = Math.min(1f, mRawHwRenderScale * 1.25f);
+                mRawHwFastWindows = 0;
+                mHwFboValid = false;
+            }
+        } else {
+            mRawHwSlowWindows = 0;
+            mRawHwFastWindows = 0;
+        }
+    }
+
+    private boolean ensureFusedLinearProgram(int fmt) {
+        if (mFusedLinearProgram != 0 && mFusedLinearFmt == fmt) return true;
+        if (mFusedLinearProgram != 0) {
+            GLES20.glDeleteProgram(mFusedLinearProgram);
+            mFusedLinearProgram = 0;
+        }
+        String vs = loadAsset("shaders/preview/vfquad_vs.glsl");
+        String fs = "#define OUTPUT_LINEAR 1\n"
+                + (fmt == 2 ? "#define RAW16 1\n" : "")
+                + loadAsset("shaders/preview/vfraw_fs.glsl");
+        mFusedLinearProgram = loadShader(vs, fs);
+        mFusedLinearFmt = fmt;
+        return mFusedLinearProgram != 0;
+    }
+
+    private boolean ensureLinearFbo() {
+        if (mLinearFbo != 0 && mLinearTex != 0) return true;
+        if (mLinearTex == 0) {
+            int[] tex = new int[1];
+            GLES20.glGenTextures(1, tex, 0);
+            mLinearTex = tex[0];
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mLinearTex);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+            GLES30.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, LINEAR_W, LINEAR_H, 0,
+                    GLES20.GL_RGBA, GLES30.GL_HALF_FLOAT, null);
+        }
+        if (mLinearFbo == 0) {
+            int[] fbo = new int[1];
+            GLES30.glGenFramebuffers(1, fbo, 0);
+            mLinearFbo = fbo[0];
+        }
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, mLinearFbo);
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+                GLES20.GL_TEXTURE_2D, mLinearTex, 0);
+        boolean complete = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
+                == GLES30.GL_FRAMEBUFFER_COMPLETE;
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
+        return complete;
+    }
+
+    private static void uni1i(int prog, String name, int v) {
+        int l = GLES20.glGetUniformLocation(prog, name);
+        if (l >= 0) GLES20.glUniform1i(l, v);
+    }
+
+    private static void uni1f(int prog, String name, float v) {
+        int l = GLES20.glGetUniformLocation(prog, name);
+        if (l >= 0) GLES20.glUniform1f(l, v);
+    }
+
+    private static void uni2f(int prog, String name, float x, float y) {
+        int l = GLES20.glGetUniformLocation(prog, name);
+        if (l >= 0) GLES20.glUniform2f(l, x, y);
+    }
+
+    private static void uni3f(int prog, String name, float x, float y, float z) {
+        int l = GLES20.glGetUniformLocation(prog, name);
+        if (l >= 0) GLES20.glUniform3f(l, x, y, z);
+    }
+
+    /** Renders the LINEAR variant at 256x192 and reads back half floats. GL thread. */
+    private void runLinearAnalysis() {
+        if (mRawHwTex == 0 || mPendingHwFmt < 0) return;
+        int fmt = mPendingHwFmt;
+        if (!ensureFusedLinearProgram(fmt) || !ensureLinearFbo()) return;
+        int prog = mFusedLinearProgram;
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, mLinearFbo);
+        GLES20.glViewport(0, 0, LINEAR_W, LINEAR_H);
+        GLES20.glDisable(GLES20.GL_BLEND);
+        GLES20.glUseProgram(prog);
+        uploadPendingShading();
+        uni1i(prog, "uRaw", 0);
+        uni2f(prog, "uRawSize", mPendingHwW, mPendingHwH);
+        uni2f(prog, "uTexSize", fmt == 2 ? mPendingHwW : mPendingHwW * 1.25f, mPendingHwH);
+        uni1i(prog, "uPhase", mRawHwPhase);
+        uni1i(prog, "uBin", Math.max(1, mRawHwBin));
+        float[] blk3 = mRawHwBlack3;
+        uni3f(prog, "uBlack", blk3[0], blk3[1], blk3[2]);
+        uni1f(prog, "uWhite", mRawHwWhite);
+        uni1i(prog, "uRot", (mRawHwRotationDeg / 90) & 3);
+        uni1f(prog, "uMirror", mMirrorPreview ? 1f : 0f);
+        float cropMinX = (mPendingHwW - mPendingHwW * mHwCropFracX) * 0.5f;
+        float cropMinY = (mPendingHwH - mPendingHwH * mHwCropFracY) * 0.5f;
+        uni2f(prog, "uCropMin", cropMinX, cropMinY);
+        uni2f(prog, "uCropSize", mPendingHwW * mHwCropFracX, mPendingHwH * mHwCropFracY);
+        uni2f(prog, "uOutSize", LINEAR_W, LINEAR_H);
+        float[] neutral = mRawHwNeutral;
+        uni3f(prog, "uNeutral", neutral[0], neutral[1], neutral[2]);
+        uni1f(prog, "uPeak", 0f);
+        if (mShadingTex != 0) {
+            uni1f(prog, "uShadingOn", 1f);
+            uni2f(prog, "uShadingGrid", mPendingShadingCols, mPendingShadingRows);
+            uni1i(prog, "uShading", 1);
+        } else {
+            uni1f(prog, "uShadingOn", 0f);
+        }
+        bindQuadAttributes(prog);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mRawHwTex);
+        GLES20.glActiveTexture(GLES30.GL_TEXTURE1);
+        if (mShadingTex != 0) GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mShadingTex);
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+        if (mLinearBuffer == null) mLinearBuffer = new short[LINEAR_W * LINEAR_H * 4];
+        java.nio.ShortBuffer buf = java.nio.ShortBuffer.wrap(mLinearBuffer);
+        GLES30.glReadPixels(0, 0, LINEAR_W, LINEAR_H, GLES20.GL_RGBA, GLES30.GL_HALF_FLOAT, buf);
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
+        LinearFrameCallback cb = mLinearCallback;
+        if (cb != null) cb.onLinearFrame(mLinearBuffer, LINEAR_W, LINEAR_H);
+    }
+
     private boolean renderRawHw(int targetFbo, int vw, int vh) {
         long t0 = System.nanoTime();
         boolean consumedNew = false;
@@ -1824,7 +1986,15 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         // the legacy two-pass path below remains the fallback.
         if (ensureFusedProgram(fmt)) {
             try {
-                if (renderFusedPass(targetFbo, vw, vh, fmt)) {
+                long passT0 = System.nanoTime();
+                boolean ok = renderFusedPass(targetFbo, vw, vh, fmt);
+                if (ok) {
+                    mPerfAccumNs += System.nanoTime() - passT0;
+                    if (++mPerfCount >= 30) {
+                        adaptRenderScale((mPerfAccumNs / 1e6) / mPerfCount);
+                        mPerfAccumNs = 0;
+                        mPerfCount = 0;
+                    }
                     mHwFboValid = true;
                     mRenderedConfigVersion = mHwConfigVersion;
                     return true;

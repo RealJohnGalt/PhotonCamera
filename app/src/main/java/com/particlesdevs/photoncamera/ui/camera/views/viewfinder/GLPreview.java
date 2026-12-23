@@ -247,6 +247,13 @@ public class GLPreview extends GLSurfaceView {
         }
     }
 
+    /** Linear-frame callback for the fused exposure-curve analysis (5 Hz). */
+    public void setRawHwLinearCallback(MainRenderer.LinearFrameCallback callback) {
+        if (mRenderer != null) {
+            queueEvent(() -> mRenderer.setRawHwLinearCallback(callback));
+        }
+    }
+
     /** Centre-crop fraction (1/digitalZoom) for the RAW viewfinder geometry. */
     public void setRawHwZoomFrac(float frac) {
         if (mRenderer != null) {

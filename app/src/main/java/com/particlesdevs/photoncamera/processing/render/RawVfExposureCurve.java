@@ -1,0 +1,171 @@
+package com.particlesdevs.photoncamera.processing.render;
+
+/**
+ * Java port of the stills AutoExposureCurve estimator
+ * (postpipeline/nodes/AutoExposureCurve.cpp) for the RAW viewfinder.
+ * Input is a linear RGBA16F readback in the Bayer2Float domain
+ * (raw normalized by the neutral point, lens shading applied);
+ * binning mirrors the Halide histogram (value * inverse * (bins-1)).
+ */
+public final class RawVfExposureCurve {
+
+    public static final class Result {
+        public final float[] curve; // 1024 samples, 0..1
+        public final float adaptiveWhitePoint;
+
+        Result(float[] curve, float adaptiveWhitePoint) {
+            this.curve = curve;
+            this.adaptiveWhitePoint = adaptiveWhitePoint;
+        }
+    }
+
+    private RawVfExposureCurve() {}
+
+    private static float encode(float x) {
+        return x <= 0.0031308f ? x * 12.92f : 1.055f * (float) Math.pow(x, 1.0 / 2.4) - 0.055f;
+    }
+
+    private static float reinhard(float v, float white) {
+        return v * (1.f + v / (white * white)) / (1.f + v);
+    }
+
+    private static float mix(float a, float b, float t) {
+        return a * (1.f - t) + b * t;
+    }
+
+    /** Half-float bits -> float (matches HwBufferTex halfToFloatH). */
+    static float halfToFloat(int h) {
+        int exp = (h >> 10) & 31;
+        if (exp == 0) return (h & 1023) * 0x1p-24f;
+        int raw = ((h & 0x8000) << 16) | ((exp + 112) << 23) | ((h & 1023) << 13);
+        return Float.intBitsToFloat(raw);
+    }
+
+    private static final class Estimate {
+        float gain, white;
+    }
+
+    private static Estimate estimate(int[] hist, float[] mapped, int n, RawVfToneSettings t, double variance) {
+        long total = 0;
+        for (int v : hist) total += v;
+        float sum = 0;
+        long count = 0;
+        for (int i = 0; i < n - 1 && count <= total * t.aeFillCoefficient; ++i) {
+            float weighted = 0;
+            for (int c = 0; c < 3; ++c) {
+                int h = hist[c * n + i];
+                weighted += h * Math.min(mapped[c * n + i], (float) (n - 1));
+                count += h;
+            }
+            sum += weighted;
+        }
+        float target = (n / 256.f) * t.aeTarget;
+        float avg = count > 0 ? sum / count : target;
+        float gain = Math.min(target / Math.max(avg, 1e-4f),
+                Math.min(t.aeGainMax, Math.max(1.f, (float) (t.aeNoiseMax / Math.sqrt(Math.max(variance, 1e-12))))));
+        float white = Float.MAX_VALUE;
+        for (int c = 0; c < 3; ++c) {
+            long mass = 0;
+            for (int i = 0; i < n; i++) mass += hist[c * n + i];
+            count = 0;
+            sum = 0;
+            float lo = Math.max(n * 2.f / 3.f, n / (gain + .001f));
+            for (int i = n - 1; i > lo; --i) {
+                int h = hist[c * n + i];
+                sum += h * mapped[c * n + i];
+                count += h;
+                if (count > mass * .005f) break;
+            }
+            white = Math.min(white, (count > 0 ? sum / count : n - 1.f) / n);
+        }
+        Estimate e = new Estimate();
+        e.gain = gain;
+        e.white = white;
+        return e;
+    }
+
+    /**
+     * @param halfRgba RGBA16F readback (row-major, 4 shorts/pixel)
+     * @param whitePoint neutral point of the paired result (WP domain)
+     * @param variance noise variance as in stills (noiseS*.5 + noiseO)
+     */
+    public static Result compute(short[] halfRgba, int w, int h, float[] whitePoint,
+                                 double variance, RawVfToneSettings t) {
+        int n = Math.max(16, Math.min(1024, t.aeHistSize));
+        float[] extent = new float[3];
+        for (int c = 0; c < 3; c++) {
+            float wp = whitePoint != null && whitePoint.length > c ? whitePoint[c] : 1f;
+            extent[c] = wp > 0 && wp < 1 ? 1.f / wp : 1.f;
+        }
+        float gExtent = (float) Math.pow((Math.cbrt(extent[0]) + Math.cbrt(extent[2])) * .5, 3);
+        extent[1] = Math.max(extent[1], gExtent);
+        float[] inverse = new float[3];
+        for (int c = 0; c < 3; c++) inverse[c] = 1.f / extent[c];
+
+        int[] hist = new int[3 * n];
+        int pixels = Math.min(w * h, halfRgba.length / 4);
+        for (int p = 0; p < pixels; p++) {
+            int base = p * 4;
+            for (int c = 0; c < 3; c++) {
+                float v = halfToFloat(halfRgba[base + c] & 0xFFFF) * inverse[c] * (n - 1);
+                int bin = (int) v;
+                if (bin < 0) bin = 0;
+                else if (bin >= n) bin = n - 1;
+                hist[c * n + bin]++;
+            }
+        }
+
+        float adaptiveWP = 1f;
+        float[] mapped = new float[3 * n];
+        Estimate scene = null;
+        for (int pass = 0; pass < 2; pass++) {
+            for (int c = 0; c < 3; c++) {
+                for (int i = 0; i < n; i++) {
+                    mapped[c * n + i] = encode((i + .5f) / (n - 1) * extent[c] / adaptiveWP) * (n - 1);
+                }
+            }
+            scene = estimate(hist, mapped, n, t, variance);
+            if (pass == 0 && t.aeAdaptiveWP && t.aeEnableWP && scene.white > 1) {
+                adaptiveWP = (float) Math.pow((scene.white + .055f) / 1.055f, 2.4f);
+                continue;
+            }
+            break;
+        }
+
+        float gain = scene.gain, left = 0, right = 0;
+        for (int i = 0; i < n; i++) {
+            float v = (float) i / (n - 1) * gain;
+            left += Math.min(v, 1.f);
+            right += reinhard(v, gain);
+        }
+        if (right > 1e-9f) gain *= left / right;
+        float white = t.aeEnableWP ? mix(gain, scene.white * gain, t.aeWhiteApply) : gain;
+
+        float knee = 1f;
+        if (t.aeHighlightCompression) {
+            long clipped = 0, total = 0;
+            for (int i = 0; i < hist.length; i++) {
+                total += hist[i];
+                float resp = reinhard(mix(mapped[i] / (n - 1), (float) Math.sqrt(mapped[i] / (n - 1)),
+                        t.aeApplyGammaMix) * gain, white);
+                if (resp > 1 + t.aeClipTolerance) clipped += hist[i];
+            }
+            float frac = total > 0 ? (float) clipped / total : 0;
+            knee = mix(t.aeKneeMax, Math.min(t.aeKneeMin, t.aeKneeMax),
+                    Math.min(frac / Math.max(t.aeKneeRef, .0001f), 1.f));
+        }
+
+        float[] curve = new float[1024];
+        for (int i = 0; i < 1024; i++) {
+            float x = (float) i / 1023f;
+            float v = reinhard(mix(x, (float) Math.sqrt(x), t.aeApplyGammaMix) * gain, white);
+            v = mix(v, v * v, t.aeApplyGammaMix);
+            if (v > knee && knee < 1) {
+                float g = (v - knee) / (1 - knee);
+                v = knee + (1 - knee) * g * g;
+            }
+            curve[i] = Math.max(0f, Math.min(1f, v));
+        }
+        return new Result(curve, adaptiveWP);
+    }
+}
