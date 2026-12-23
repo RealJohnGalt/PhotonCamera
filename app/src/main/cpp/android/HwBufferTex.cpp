@@ -12,6 +12,7 @@
 #include <vector>
 #include <cstring>
 #include <cmath>
+#include <unordered_map>
 
 // Declared in hardware_buffer.h only for newer API levels; resolve directly.
 extern "C" AHardwareBuffer* AHardwareBuffer_fromHardwareBuffer(JNIEnv* env, jobject hardwareBuffer);
@@ -19,9 +20,65 @@ extern "C" AHardwareBuffer* AHardwareBuffer_fromHardwareBuffer(JNIEnv* env, jobj
 #define LOG_TAG "HwBufferTex"
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
+// EGLImage cache: the ImageReader pool recycles a bounded set of
+// AHardwareBuffers, so create/destroy per frame is wasted driver work on
+// the GL thread. One texture (already targeted at its EGLImage) is kept
+// per buffer; content updates flow through the gralloc memory itself.
+// Textures are cache-owned — callers must not delete returned names.
+// GL-thread only (sole caller is the renderer GL thread).
+namespace {
+struct ImageCacheEntry {
+    EGLImageKHR image = EGL_NO_IMAGE_KHR;
+    GLuint tex = 0;
+    uint64_t lastUse = 0;
+};
+std::unordered_map<AHardwareBuffer*, ImageCacheEntry> gImageCache;
+EGLDisplay gCacheDisplay = EGL_NO_DISPLAY;
+EGLContext gCacheContext = EGL_NO_CONTEXT;
+uint64_t gCacheTick = 0;
+constexpr size_t kMaxCachedImages = 32;
+
+PFNEGLDESTROYIMAGEKHRPROC cachedDestroyImage() {
+    static auto proc = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(
+            eglGetProcAddress("eglDestroyImageKHR"));
+    return proc;
+}
+
+// Drops all entries. With destroyObjects=false (context/display changed:
+// old objects are dead with the old context) only our AHardwareBuffer
+// references are released and no GL/EGL calls are made.
+void clearImageCache(bool destroyObjects) {
+    auto pDestroyImage = cachedDestroyImage();
+    for (auto& kv : gImageCache) {
+        if (destroyObjects) {
+            if (pDestroyImage && kv.second.image != EGL_NO_IMAGE_KHR)
+                pDestroyImage(gCacheDisplay, kv.second.image);
+            if (kv.second.tex) glDeleteTextures(1, &kv.second.tex);
+        }
+        AHardwareBuffer_release(kv.first);
+    }
+    gImageCache.clear();
+}
+
+void evictLruIfNeeded() {
+    while (gImageCache.size() > kMaxCachedImages) {
+        auto victim = gImageCache.begin();
+        for (auto it = gImageCache.begin(); it != gImageCache.end(); ++it) {
+            if (it->second.lastUse < victim->second.lastUse) victim = it;
+        }
+        auto pDestroyImage = cachedDestroyImage();
+        if (pDestroyImage && victim->second.image != EGL_NO_IMAGE_KHR)
+            pDestroyImage(gCacheDisplay, victim->second.image);
+        if (victim->second.tex) glDeleteTextures(1, &victim->second.tex);
+        AHardwareBuffer_release(victim->first);
+        gImageCache.erase(victim);
+    }
+}
+} // namespace
+
 extern "C" JNIEXPORT jint JNICALL
 Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_MainRenderer_nativeTextureFromHardwareBuffer(
-        JNIEnv* env, jobject /*thiz*/, jobject hardwareBuffer, jint existingTex) {
+        JNIEnv* env, jobject /*thiz*/, jobject hardwareBuffer, jint /*existingTex*/) {
     if (!hardwareBuffer) return 0;
     AHardwareBuffer* buffer = AHardwareBuffer_fromHardwareBuffer(env, hardwareBuffer);
     if (!buffer) {
@@ -33,12 +90,22 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_MainRenderer_nati
         LOGE("no current EGL display");
         return 0;
     }
+    EGLContext context = eglGetCurrentContext();
+    if (!gImageCache.empty() && (display != gCacheDisplay || context != gCacheContext)) {
+        clearImageCache(false);
+    }
+    gCacheDisplay = display;
+    gCacheContext = context;
+    auto hit = gImageCache.find(buffer);
+    if (hit != gImageCache.end()) {
+        hit->second.lastUse = ++gCacheTick;
+        return static_cast<jint>(hit->second.tex);
+    }
     auto pGetNativeClientBuffer = reinterpret_cast<PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC>(
             eglGetProcAddress("eglGetNativeClientBufferANDROID"));
     auto pCreateImage = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(
             eglGetProcAddress("eglCreateImageKHR"));
-    auto pDestroyImage = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(
-            eglGetProcAddress("eglDestroyImageKHR"));
+    auto pDestroyImage = cachedDestroyImage();
     if (!pGetNativeClientBuffer || !pCreateImage || !pDestroyImage) {
         LOGE("EGL extensions missing");
         return 0;
@@ -55,8 +122,8 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_MainRenderer_nati
         LOGE("eglCreateImageKHR failed: 0x%x", eglGetError());
         return 0;
     }
-    GLuint tex = static_cast<GLuint>(existingTex);
-    if (tex == 0) glGenTextures(1, &tex);
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
     glBindTexture(GL_TEXTURE_2D, tex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -82,12 +149,15 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_MainRenderer_nati
     }
     pTarget(GL_TEXTURE_2D, image);
     const GLenum err = glGetError();
-    pDestroyImage(display, image);
     if (err != GL_NO_ERROR) {
         LOGE("glEGLImageTargetTexture2D failed: 0x%x", err);
+        pDestroyImage(display, image);
         glDeleteTextures(1, &tex);
         return 0;
     }
+    AHardwareBuffer_acquire(buffer);
+    gImageCache[buffer] = ImageCacheEntry{image, tex, ++gCacheTick};
+    evictLruIfNeeded();
     return static_cast<jint>(tex);
 }
 

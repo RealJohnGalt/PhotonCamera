@@ -2019,9 +2019,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             }
             try { hb.close(); } catch (Throwable ignored) {}
             if (tex != 0) {
-                if (fmt != mRawHwTexFmt && mRawHwTex != 0 && tex != mRawHwTex) {
-                    GLES20.glDeleteTextures(1, new int[]{mRawHwTex}, 0);
-                }
+                // Texture names are owned by the native EGLImage cache
+                // (per-AHardwareBuffer); never delete them here.
                 mRawHwTex = tex;
                 mRawHwTexFmt = fmt;
                 consumedNew = true;
