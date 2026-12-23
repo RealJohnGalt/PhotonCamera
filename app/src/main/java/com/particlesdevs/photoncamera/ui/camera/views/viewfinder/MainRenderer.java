@@ -840,6 +840,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private volatile float mToneSaturationRed = 1f;
     private volatile float[] mToneMapCoeffs = new float[]{0f, 2.625f, 0.5f, 0f};
     private volatile float mRawHwFocusX = 0.5f, mRawHwFocusY = 0.5f; // pinch focus, sensor UV
+    private volatile float mHlClip; // opposed-reconstruction threshold (0 = off)
+    private int uFusedHlClip;
     private volatile float mExposureOn;
     private volatile float mAdaptiveWhitePoint = 1f;
     private int uFusedToneModel, uFusedExposureCurve, uFusedExposureOn, uFusedAdaptiveWP,
@@ -1371,6 +1373,12 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         mHwConfigVersion++;
     }
 
+    /** Opposed highlight reconstruction threshold for the fused point branch (0 = off). */
+    public void setRawHwHighlightInpaint(float hlClipThreshold) {
+        mHlClip = hlClipThreshold;
+        mHwConfigVersion++;
+    }
+
     /** Pinch-focus point (sensor UV) for the zoom crop centre. */
     public void setRawHwFocus(float focusX, float focusY) {
         mRawHwFocusX = Math.max(0f, Math.min(1f, focusX));
@@ -1618,6 +1626,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         uFusedOutSize = GLES20.glGetUniformLocation(mFusedProgram, "uOutSize");
         uFusedNeutral = GLES20.glGetUniformLocation(mFusedProgram, "uNeutral");
         uFusedPeak = GLES20.glGetUniformLocation(mFusedProgram, "uPeak");
+        uFusedHlClip = GLES20.glGetUniformLocation(mFusedProgram, "uHlClip");
         uFusedToneModel = GLES20.glGetUniformLocation(mFusedProgram, "uToneModel");
         uFusedExposureCurve = GLES20.glGetUniformLocation(mFusedProgram, "uExposureCurve");
         uFusedExposureOn = GLES20.glGetUniformLocation(mFusedProgram, "uExposureOn");
@@ -1759,6 +1768,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         float[] neutral = mRawHwNeutral;
         GLES20.glUniform3f(uFusedNeutral, neutral[0], neutral[1], neutral[2]);
         GLES20.glUniform1f(uFusedPeak, getPeakEnabled());
+        GLES20.glUniform1f(uFusedHlClip, mHlClip);
         GLES20.glUniform1i(uFusedToneModel, mToneModel);
         GLES20.glUniform1f(uFusedExposureOn, mToneModel != 0 ? mExposureOn : 0f);
         GLES20.glUniform1f(uFusedAdaptiveWP, mAdaptiveWhitePoint);

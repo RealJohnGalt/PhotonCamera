@@ -1258,6 +1258,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             mTextureView.setRawHwTone(t.toneModel, t.saturation, t.contrast, t.shadows,
                     t.baseContrast, t.highlightRange, t.tonemapX1, t.tonemapX2, t.tonemapX3,
                     t.saturationRed, t.toneMix);
+            mTextureView.setRawHwHighlightInpaint(t.hlInpaintOpposed ? 0.987f * t.hlClip : 0f);
             if (mRawVfParams != null && mRawVfParams.HSVMap != null) {
                 float[] hsv = mRawVfParams.HSVMap;
                 if (!java.util.Arrays.equals(hsv, mLastHsvUploaded)) {

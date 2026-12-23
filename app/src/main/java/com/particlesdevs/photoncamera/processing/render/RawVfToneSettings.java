@@ -35,6 +35,10 @@ public final class RawVfToneSettings {
     public float highlightRange = 1f;
     public float baseContrast = 0f;
 
+    // Bayer2Float opposed highlight inpainting (finder point branch)
+    public boolean hlInpaintOpposed = true;
+    public float hlClip = 1f;
+
     // AutoExposureCurve
     public int aeHistSize = 256;
     public float aeTarget = 128f;
@@ -69,6 +73,8 @@ public final class RawVfToneSettings {
             t.tonemapX3 = num(prefs, "pref_tunable_initial_tonemapx3", t.tonemapX3);
             t.saturationRed = num(prefs, "pref_tunable_initial_saturationred", t.saturationRed);
             t.toneMix = num(prefs, "pref_tunable_initial_tonemix", t.toneMix);
+            t.hlInpaintOpposed = bool(prefs, "pref_tunable_bayer2float_hlinpaintopposed", t.hlInpaintOpposed);
+            t.hlClip = num(prefs, "pref_tunable_bayer2float_hlclip", t.hlClip);
             t.highlightRange = num(prefs, "pref_tunable_moderninitial_highlightrange", t.highlightRange);
             t.baseContrast = num(prefs, "pref_tunable_moderninitial_basecontrast", t.baseContrast);
             t.aeHistSize = Math.max(16, (int) num(prefs, "pref_tunable_autoexposurecurve_histsize", t.aeHistSize));

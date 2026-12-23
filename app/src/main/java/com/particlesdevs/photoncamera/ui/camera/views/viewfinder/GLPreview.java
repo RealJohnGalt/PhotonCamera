@@ -220,6 +220,14 @@ public class GLPreview extends GLSurfaceView {
         }
     }
 
+    /** Opposed highlight reconstruction threshold (0 = off) for the fused pass. */
+    public void setRawHwHighlightInpaint(float hlClipThreshold) {
+        if (mRenderer != null) {
+            queueEvent(() -> mRenderer.setRawHwHighlightInpaint(hlClipThreshold));
+            requestRender();
+        }
+    }
+
     /** Pinch-focus point (sensor UV) for the RAW zoom crop centre. */
     public void setRawHwFocus(float focusX, float focusY) {
         if (mRenderer != null) {
