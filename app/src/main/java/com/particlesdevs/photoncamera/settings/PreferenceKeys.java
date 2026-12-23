@@ -812,12 +812,12 @@ public class PreferenceKeys {
     }
 
     /**
-     * Effective Quad Bayer state: always off on ISZ virtual lenses. The stored
-     * value is left untouched, so switching back to a non-ISZ lens restores it.
+     * Effective Quad Bayer state. ISZ virtual lenses share their underlying
+     * physical sensor, so the toggle applies there too (the per-sensor quad
+     * arrangement resolution in Parameters decides the actual mode/phase).
      */
     public static boolean isQuadBayerOn() {
-        return preferenceKeys.settingsManager.getBoolean(SCOPE_GLOBAL, Key.KEY_QUAD_BAYER)
-                && !IszLensUtil.isIszVirtual(getCameraID());
+        return preferenceKeys.settingsManager.getBoolean(SCOPE_GLOBAL, Key.KEY_QUAD_BAYER);
     }
     public static boolean isUltraHdrOn() {
         return preferenceKeys.settingsManager.getBoolean(SCOPE_GLOBAL, Key.KEY_ULTRAHDR);

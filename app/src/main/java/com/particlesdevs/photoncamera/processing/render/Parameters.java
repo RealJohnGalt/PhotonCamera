@@ -58,6 +58,18 @@ public class Parameters {
     public static boolean isQuadSensorMode(int sensorMode) {
         return sensorMode <= -2 && sensorMode >= -5;
     }
+
+    /**
+     * Quad phase byte adjusted for a frame cropped at (cropX, cropY) in full
+     * quad pixels (ISZ/software crops): the frame's first macro block sits at
+     * sensor macro offset (cropX/2, cropY/2), flipping the phase per axis.
+     */
+    public static int quadPhaseForCrop(int sensorMode, int cropX, int cropY) {
+        int p = quadBayerPhase(sensorMode);
+        int px = (p & 1) ^ ((cropX >> 1) & 1);
+        int py = ((p >> 1) & 1) ^ ((cropY >> 1) & 1);
+        return px | (py << 1);
+    }
     public Point rawSize;
     /** Buffer's capture-time software-binning mode; independent of the current setting. */
     public boolean binned;
@@ -333,6 +345,11 @@ public class Parameters {
      */
     public void setCropDetails(int originX, int originY) {
         cropOrigin = new Point(originX, originY);
+        // Remosaiced/crop frames carry the crop-adjusted quad phase; post,
+        // ESD4D and the DNG Bayer tags must all describe that phase.
+        if (isQuadSensorMode(effectiveSensorMode)) {
+            cfaPattern = (byte) quadPhaseForCrop(effectiveSensorMode, originX, originY);
+        }
         int bin = binned ? 2 : 1;
         isCropped = originX != 0 || originY != 0
                 || (fullRawSize != null && (rawSize.x * bin < fullRawSize.x

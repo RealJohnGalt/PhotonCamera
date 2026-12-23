@@ -1379,6 +1379,25 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         int largestSizeArea = sizes[largestSizeIdx].getWidth() * sizes[largestSizeIdx].getHeight();
 
         if (PhotonCamera.getSettings().QuadBayer) {
+            // ISZ virtual lens: the sensor crops in-sensor, so the stream must
+            // be the cropped size (largest / ISZ ratio), still quad-arranged.
+            String camId = PhotonCamera.getSettings().mCameraID;
+            if (CameraManager2.isIszVirtual(camId) && PhotonCamera.getSpecificSensor() != null) {
+                int phys = com.particlesdevs.photoncamera.api.IszLensUtil.physicalIdFrom(camId);
+                SpecificSettingSensor isz = PhotonCamera.getSpecificSensor().getIszForSensor(phys);
+                if (isz != null && isz.iszZoomRatio > 0f) {
+                    int tw = Math.round(sizes[largestSizeIdx].getWidth() / isz.iszZoomRatio);
+                    int th = Math.round(sizes[largestSizeIdx].getHeight() / isz.iszZoomRatio);
+                    for (Size s : sizes) {
+                        if (s.getWidth() == tw && s.getHeight() == th) {
+                            target = s;
+                            return target;
+                        }
+                    }
+                    target = new Size(tw, th);
+                    return target;
+                }
+            }
             target = sizes[largestSizeIdx];
             Rect preCorrectionActiveArraySize = mCameraCharacteristics.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE);
             Rect activeArraySize = mCameraCharacteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);

@@ -107,11 +107,11 @@ public class CameraUIViewImpl implements CameraUIView {
     }
 
     /**
-     * Quad Bayer controls are unavailable when the tunable disables them or on
-     * an ISZ virtual lens, where Quad Bayer is always off.
+     * Quad Bayer controls are unavailable only when the tunable disables them.
+     * ISZ virtual lenses share their underlying sensor's quad arrangement.
      */
     private boolean isQuadResAvailable() {
-        return enableQuadRes && !CameraManager2.isIszVirtual(PreferenceKeys.getCameraID());
+        return enableQuadRes;
     }
 
     /**
