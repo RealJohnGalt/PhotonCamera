@@ -744,8 +744,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     /**
      * Runtime fallback (EGL import repeatedly failing in the renderer):
      * remember this camera/format/size as failed, retarget the HAL surface
-     * in the repeating builder (session outputs already include it, so no
-     * session rebuild), and disable the HW path.
+     * in the repeating builder (session outputs include it, so no session
+     * rebuild), and disable the HW path. Called on the main thread via the
+     * renderer's post.
      */
     public void onRawViewfinderFailed() {
         try {
@@ -755,16 +756,20 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             }
             mRawVfProbeKey = null;
             mRawVfProbeOk = false;
-            if (mPreviewRequestBuilder != null) {
-                if (surface != null) {
-                    try { mPreviewRequestBuilder.addTarget(surface); } catch (Exception ignored) {}
+            if (!mHalStreamInSession) {
+                createCameraPreviewSession(false);
+            } else {
+                if (mPreviewRequestBuilder != null) {
+                    if (surface != null) {
+                        try { mPreviewRequestBuilder.addTarget(surface); } catch (Exception ignored) {}
+                    }
+                    if (!isZslStreamingEnabled() && mImageReaderRaw != null) {
+                        try { mPreviewRequestBuilder.removeTarget(mImageReaderRaw.getSurface()); } catch (Exception ignored) {}
+                    }
+                    rebuildPreviewBuilder();
                 }
-                if (!isZslStreamingEnabled() && mImageReaderRaw != null) {
-                    try { mPreviewRequestBuilder.removeTarget(mImageReaderRaw.getSurface()); } catch (Exception ignored) {}
-                }
-                rebuildPreviewBuilder();
+                updateRawViewfinderMode();
             }
-            updateRawViewfinderMode();
         } catch (Exception ignored) {}
     }
 
@@ -905,6 +910,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     private boolean mRawVfProbeOk;
     private int mRawVfFpsCap;
     private static final Set<String> RAW_VF_FAILED = Collections.synchronizedSet(new HashSet<>());
+    /** Whether the HAL preview surface is in the current session (gates still-capture HAL target + fallback path). */
+    private boolean mHalStreamInSession = true;
     private volatile int mRawVfSettleFrames;
     private float mLastVfZoomFrac = 1f;
     private final HashMap<Long, CaptureResult> mCaptureResultsByTimestamp = new HashMap<>();
@@ -4258,6 +4265,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 surfaces = Arrays.asList(surface, mImageReaderRaw.getSurface());
            }
         }
+        // NOTE: the HAL surface stays configured at full size even under
+        // RAW VF (untargeted by the repeating builder, so it produces zero
+        // frames — verified via dumpsys). Removing/shrinking it changed
+        // the HAL's sensor-mode selection (green finder, broken AF on
+        // device), so it is deliberately kept as-is.
         if (mIsRecordingVideo) {
             // Resolve the 10-bit session profile BEFORE preparing the encoder
             // so both degrade to SDR together when 10-bit output is
@@ -4293,6 +4305,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             // and starting a recording needs no session rebuild.
             surfaces = Arrays.asList(surface);
         }
+        mHalStreamInSession = surfaces.contains(surface);
         return surfaces;
     }
 
@@ -4635,7 +4648,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         if (isZslMode()) com.particlesdevs.photoncamera.control.Gyro.enableOisReporting(
                 mPreviewRequestBuilder, mCameraCharacteristics);
         // RAW VF drives the finder: the HAL surface stays configured in the
-        // session (instant fallback) but is not targeted by the repeating request.
+        // session (instant fallback; untargeted streams produce no frames)
+        // but is not targeted by the repeating request.
         boolean rawVf = isRawViewfinderActive();
         if (!rawVf) mPreviewRequestBuilder.addTarget(surface);
         synchronized (mZslBufferLock) {
@@ -5400,7 +5414,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             } else {
                 captureBuilder.addTarget(mImageReaderRaw.getSurface());
                 CameraMode selectedMode = PhotonCamera.getSettings().selectedMode;
-                if(frametime > 0.06 && !isDualSession || selectedMode == CameraMode.RAWVIDEO || selectedMode == CameraMode.UNLIMITED || (!IsoExpoSelector.HDR)) {
+                if (mHalStreamInSession && (frametime > 0.06 && !isDualSession || selectedMode == CameraMode.RAWVIDEO || selectedMode == CameraMode.UNLIMITED || (!IsoExpoSelector.HDR))) {
                     captureBuilder.addTarget(surface);
                 }
             }
