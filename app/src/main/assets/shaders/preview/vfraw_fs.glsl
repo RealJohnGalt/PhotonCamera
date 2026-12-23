@@ -27,8 +27,28 @@ uniform float uMirror;
 uniform vec2 uCropMin;       // crop rect origin, raw px
 uniform vec2 uCropSize;      // crop rect size, raw px
 uniform vec2 uOutSize;       // output (FBO) pixel dimensions
-uniform vec3 uNeutral;       // neutral point, for peaking luma only
+uniform vec3 uNeutral;       // neutral point (peaking luma + B2F-domain exposure)
 uniform float uPeak;
+// Tone trunk (mirrors stills Initial/ModernInitial; model 0 = off)
+uniform int uToneModel;      // 0 off, 1 curve (Initial), 2 modern
+uniform sampler2D uExposureCurve;
+uniform float uExposureOn;
+uniform float uAdaptiveWhitePoint;
+uniform float uSaturation;
+uniform float uContrast;
+uniform float uShadows;
+uniform float uBaseContrast;
+uniform float uHighlightRange;
+uniform vec3 uTonemapX;
+uniform vec4 uToneMapCoeffs;
+uniform float uSaturationRed;
+uniform float uGainsVal;     // mean lens-shading gain (Reinhard white point)
+uniform sampler2D uHSVMap;
+uniform float uHsvOn;
+uniform sampler2D uPostLut;
+uniform float uLutOn;
+uniform float uPostLutSize;
+uniform float uPostLutTiles;
 out vec4 Output;
 in vec2 vUv;
 
@@ -101,8 +121,107 @@ vec3 shadingGain(vec2 uv) {
     return vec3(c.r, (c.g + c.b) * 0.5, c.a);
 }
 
-vec3 acesTonemap(vec3 x) {
-    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+float gammaEncode0(float x) {
+    return x <= 0.0031308 ? x * 12.92 : 1.055 * pow(x, 0.4166667) - 0.055;
+}
+vec3 gammaEncode0(vec3 x) {
+    return vec3(gammaEncode0(x.r), gammaEncode0(x.g), gammaEncode0(x.b));
+}
+float reinhardExt(float v, float w) {
+    return v * (1.0 + v / (w * w)) / (1.0 + v);
+}
+vec3 reinhardExt(vec3 v, float w) {
+    return v * (1.0 + v / (w * w)) / (1.0 + v);
+}
+float convSin(float x) {
+    return 0.5 + 0.5 * sin((2.0 * x - 1.0) * 1.5707963);
+}
+vec3 contrastSin(vec3 value, float contrast) {
+    vec3 contr = vec3(convSin(value.r), convSin(value.g), convSin(value.b));
+    return mix(value, contr, contrast);
+}
+vec3 rgb2hsl(vec3 col) {
+    float minc = min(col.r, min(col.g, col.b));
+    float maxc = max(col.r, max(col.g, col.b));
+    vec3 mask = step(col.grr, col.rgb) * step(col.bbg, col.rgb);
+    vec3 h = mask * (vec3(0.0, 2.0, 4.0) + (col.gbr - col.brg) / (maxc - minc + 1e-7)) / 6.0;
+    return vec3(fract(1.0 + h.x + h.y + h.z),
+                (maxc - minc) / (1.0 - abs(minc + maxc - 1.0) + 1e-7),
+                (minc + maxc) * 0.5);
+}
+vec3 hsl2rgb(vec3 c) {
+    vec3 rgb = clamp(abs(mod(c.x * 6.0 + vec3(0.0, 4.0, 2.0), 6.0) - 3.0) - 1.0, 0.0, 1.0);
+    return c.z + c.y * (rgb - 0.5) * (1.0 - abs(2.0 * c.z - 1.0));
+}
+vec3 rgb2hsv(vec3 c) {
+    vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+    vec4 p = mix(vec4(c.bg, K.wz), vec4(c.gb, K.xy), step(c.b, c.g));
+    vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));
+    float d = q.x - min(q.w, q.y);
+    return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + 1e-10)), d / (q.x + 1e-10), q.x);
+}
+vec3 hsv2rgb(vec3 c) {
+    vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+    vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+    return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+}
+vec3 applyHsv(vec3 rgb) {
+    if (uHsvOn < 0.5) return rgb;
+    vec3 h = rgb2hsl(rgb);
+    vec3 modv = texture(uHSVMap, vec2(h.y, h.x)).rgb;
+    h.x = mod(h.x + modv.x * 0.5, 1.0);
+    h.y *= modv.y;
+    return hsl2rgb(h);
+}
+float sampleExposureCurve(float x) {
+    return texture(uExposureCurve, vec2(clamp(x, 0.0, 1.0), 0.5)).r;
+}
+vec3 saturateOem(vec3 rgb, float sat) {
+    float br = dot(rgb, vec3(0.299, 0.587, 0.114));
+    return max(mix(vec3(br), rgb, sat), vec3(0.0));
+}
+vec3 saturateInitial(vec3 rgb, float sat) {
+    float br = (rgb.r + rgb.g + rgb.b) / 3.0;
+    vec3 hsv = rgb2hsv(rgb);
+    float mw = max(1.0, sat * 0.7);
+    float s = hsv.g * sat;
+    hsv.g = (s * (1.0 + s / (mw * mw))) / (1.0 + s);
+    rgb = hsv2rgb(hsv);
+    rgb.r = mix((rgb.r + br) * 0.5, rgb.r, uSaturationRed);
+    return rgb;
+}
+vec3 tonemapMM(vec3 rgb) {
+    float mn = min(rgb.r, min(rgb.g, rgb.b));
+    float mx = max(rgb.r, max(rgb.g, rgb.b));
+    float mid = dot(rgb, vec3(1.0)) - mn - mx;
+    vec2 mm = vec2(mn, mx);
+    mm = mm * mm * mm * uToneMapCoeffs.x + mm * mm * uToneMapCoeffs.y
+       + mm * uToneMapCoeffs.z + uToneMapCoeffs.w;
+    float yprog = (mid - mn) / (mx - mn + 1e-10);
+    float newMid = mm.x + (mm.y - mm.x) * yprog;
+    return vec3(
+        mix(mix(newMid, mm.y, float(rgb.r == mx)), mm.x, float(rgb.r == mn)),
+        mix(mix(newMid, mm.y, float(rgb.g == mx)), mm.x, float(rgb.g == mn)),
+        mix(mix(newMid, mm.y, float(rgb.b == mx)), mm.x, float(rgb.b == mn)));
+}
+vec3 postlookup(in vec3 textureColor) {
+    textureColor = clamp(textureColor, 0.0, 1.0);
+    float blueColor = textureColor.b * (uPostLutSize - 1.0);
+    vec2 quad1;
+    quad1.y = floor(floor(blueColor) / uPostLutTiles);
+    quad1.x = floor(blueColor) - (quad1.y * uPostLutTiles);
+    vec2 quad2;
+    quad2.y = floor(ceil(blueColor) / uPostLutTiles);
+    quad2.x = ceil(blueColor) - (quad2.y * uPostLutTiles);
+    float denom = uPostLutSize * uPostLutTiles;
+    float span = 1.0 / uPostLutTiles - 1.0 / denom;
+    vec2 texPos1 = vec2(quad1.x / uPostLutTiles + 0.5 / denom + span * textureColor.r,
+                        quad1.y / uPostLutTiles + 0.5 / denom + span * textureColor.g);
+    vec2 texPos2 = vec2(quad2.x / uPostLutTiles + 0.5 / denom + span * textureColor.r,
+                        quad2.y / uPostLutTiles + 0.5 / denom + span * textureColor.g);
+    vec3 c1 = texture(uPostLut, texPos1).rgb;
+    vec3 c2 = texture(uPostLut, texPos2).rgb;
+    return mix(c1, c2, fract(blueColor));
 }
 
 void main() {
@@ -196,9 +315,46 @@ void main() {
     }
 
     col *= shadingGain(center / uRawSize);
+#ifdef OUTPUT_LINEAR
+    // B2F-domain linear RGB (raw/WP) for the exposure-curve histogram.
+    Output = vec4(col / max(uNeutral, vec3(1e-4)), 1.0);
+    return;
+#endif
+    // Exposure curve in linear domain (stills: before CCM), hue-preserving
+    // luma scaling on the B2F-domain luma.
+    if (uExposureOn > 0.5) {
+        vec3 wp = max(uNeutral, vec3(1e-4));
+        float br = dot(col / wp, vec3(0.299, 0.587, 0.114)) / max(uAdaptiveWhitePoint, 1e-4);
+        col *= (sampleExposureCurve(br) / (br + 1e-3)) / max(uAdaptiveWhitePoint, 1e-4);
+    }
     col = uCCM * col;
-    col = acesTonemap(col * 1.6);
-    col = pow(clamp(col, 0.0, 1.0), vec3(0.4545));
+    vec3 toned;
+    if (uToneModel == 2) {
+        toned = applyHsv(col);
+        float gv = max(uGainsVal * uHighlightRange, 1.0);
+        toned = clamp(reinhardExt(clamp(toned, 0.0, 1.0) * gv, gv), 0.0, 1.0);
+        toned = gammaEncode0(toned);
+        toned = contrastSin(toned, uBaseContrast
+                + mix(uContrast + uShadows, uContrast, dot(toned, vec3(0.299, 0.587, 0.114))));
+        toned = clamp(saturateOem(toned, uSaturation), 0.0, 1.0);
+    } else if (uToneModel == 1) {
+        toned = applyHsv(col);
+        float gv = max(uGainsVal, 1e-4);
+        toned = clamp(toned, 0.0, 1.0);
+        toned = clamp(reinhardExt(toned * gv, max(1.0, gv)), 0.0, 1.0);
+        toned = gammaEncode0(toned);
+        toned = tonemapMM(toned);
+        vec3 poly = toned * toned * toned * uTonemapX.z + toned * toned * uTonemapX.y + toned * uTonemapX.x;
+        toned = mix(poly, toned, clamp(toned * 0.8 + 0.55, 0.0, 1.0));
+        toned = saturateInitial(toned, uSaturation);
+        toned = contrastSin(toned, mix(uContrast + uShadows, uContrast,
+                dot(toned, vec3(0.299, 0.587, 0.114))));
+        toned = clamp(toned, 0.0, 1.0);
+        if (uLutOn > 0.5) toned = postlookup(toned);
+    } else {
+        toned = gammaEncode0(clamp(col, 0.0, 1.0));
+    }
+    col = toned;
     if (uPeak > 0.5) {
         // Same additive magenta mask as main_fs (halved K form).
         float w = (peakDiff * peakDiff) / (0.05 + peakDiff * peakDiff);

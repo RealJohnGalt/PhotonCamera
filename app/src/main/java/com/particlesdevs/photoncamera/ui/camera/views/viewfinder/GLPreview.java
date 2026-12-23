@@ -207,6 +207,46 @@ public class GLPreview extends GLSurfaceView {
         }
     }
 
+    /** Tone trunk coefficients for the fused RAW pass. */
+    public void setRawHwTone(int model, float saturation, float contrast, float shadows,
+                             float baseContrast, float highlightRange,
+                             float tonemapX1, float tonemapX2, float tonemapX3,
+                             float saturationRed, float toneMix) {
+        if (mRenderer != null) {
+            queueEvent(() -> mRenderer.setRawHwTone(model, saturation, contrast, shadows,
+                    baseContrast, highlightRange, tonemapX1, tonemapX2, tonemapX3,
+                    saturationRed, toneMix));
+            requestRender();
+        }
+    }
+
+    public void setRawHwShadingMean(float mean) {
+        if (mRenderer != null) {
+            queueEvent(() -> mRenderer.setRawHwShadingMean(mean));
+        }
+    }
+
+    public void setRawHwHsv(float[] rgb, int w, int h) {
+        if (mRenderer != null) {
+            queueEvent(() -> mRenderer.setRawHwHsv(rgb, w, h));
+            requestRender();
+        }
+    }
+
+    public void setRawHwPostLut(android.graphics.Bitmap bmp, int tiles) {
+        if (mRenderer != null) {
+            queueEvent(() -> mRenderer.setRawHwPostLut(bmp, tiles));
+            requestRender();
+        }
+    }
+
+    public void setRawHwExposureCurve(float[] curve1024, float adaptiveWhitePoint) {
+        if (mRenderer != null) {
+            queueEvent(() -> mRenderer.setRawHwExposureCurve(curve1024, adaptiveWhitePoint));
+            requestRender();
+        }
+    }
+
     /** Centre-crop fraction (1/digitalZoom) for the RAW viewfinder geometry. */
     public void setRawHwZoomFrac(float frac) {
         if (mRenderer != null) {
