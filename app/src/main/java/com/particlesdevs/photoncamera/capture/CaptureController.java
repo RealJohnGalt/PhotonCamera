@@ -1262,8 +1262,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     }
 
     /** GL-thread callback (5 Hz): compute the exposure curve off-thread, EMA-smooth, upload. */
-    private void onRawVfLinearFrame(short[] halfRgba, int w, int h) {
+    private void onRawVfLinearFrame(short[] halfRgba, short[] maxpoolRgba, int w, int h) {
         final short[] copy = halfRgba.clone();
+        final short[] copyMax = maxpoolRgba != null ? maxpoolRgba.clone() : null;
         if (mBackgroundHandler == null) return;
         mBackgroundHandler.post(() -> {
             try {
@@ -1287,13 +1288,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 }
                 if (isoNow > 0) mRawVfHistIso = isoNow;
                 double noiseO = rawVfNoiseO();
-                // ABLC sigma must describe the *histogram's* noise, not the
-                // single frame's: the 256x192 readback is block-averaged
-                // (~16x linear) and EMA-averaged over ~6 frames, so its
-                // effective sigma is far below the merged-frame sigma.
-                // Passing merged sigma over-subtracts blacks (p1 ~5 vs
-                // still ~17 on tripod A/B). Scale by the EMA factor here
-                // (block averaging folded in, conservative 6x total).
+                // ABLC sigma at histogram scale (EMA + block-averaged
+                // readback is far less noisy than a single frame; merged
+                // sigma over-subtracts blacks). See evaluate().
                 double ablcNoiseO = noiseO / 6.0;
                 RawVfExposureCurve.Histograms hs0 = RawVfExposureCurve.buildHistograms(
                         copy, w, h, wp, ablcNoiseO, t);
@@ -1317,8 +1314,16 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 }
                 RawVfExposureCurve.Histograms hs = new RawVfExposureCurve.Histograms(
                         mRawVfHistSmooth, mRawVfAblcSmooth, hs0.n, hs0.ab);
+                RawVfExposureCurve.Histograms hsMax = copyMax != null
+                        ? RawVfExposureCurve.buildHistograms(copyMax, w, h, wp, ablcNoiseO, t)
+                        : null;
+                if (hsMax != null && mImageReaderRaw != null) {
+                    hsMax.blockFactor = Math.max(1f,
+                            (mImageReaderRaw.getWidth() * (float) mImageReaderRaw.getHeight())
+                                    / Math.max(1, w * h));
+                }
                 RawVfExposureCurve.Result r = RawVfExposureCurve.evaluate(
-                        hs, wp, rawVfNoiseVariance(), ablcNoiseO, t);
+                        hs, hsMax, wp, rawVfNoiseVariance(), ablcNoiseO, t);
                 // Temporal median of raw awp estimates (~1 s window), then
                 // clamp [1,4]: replaces the old hard <=2 clamp that biased
                 // the finder bright whenever stills' awp exceeded 2.
@@ -1328,7 +1333,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 if (mRawVfAwpRingCount < mRawVfAwpRing.length) mRawVfAwpRingCount++;
                 float[] sorted = java.util.Arrays.copyOf(mRawVfAwpRing, mRawVfAwpRingCount);
                 java.util.Arrays.sort(sorted);
-                float awpTarget = Math.max(1f, Math.min(4f, sorted[sorted.length / 2]));
+                float awpTarget = Math.max(1f, Math.min(16f, sorted[sorted.length / 2]));
                 if (!mRawVfCurveInit) {
                     mRawVfCurveSmooth = r.curve.clone();
                     mRawVfAwpSmooth = awpTarget;
@@ -1392,10 +1397,17 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         return null;
     }
 
-    /** Burst frame divisor matching stills' stacking (NoiseModeler) divisor. */
+    /** Burst frame divisor matching stills' stacking (NoiseModeler) divisor:
+     *  replicates FrameNumberSelector.getFrames()' lightcycle clamp exactly
+     *  (the raw active frame count over-divided at mid ISO, raising the
+     *  finder curve gain cap well above stills' — bright-scene +0.4 stops). */
     private int rawVfFrameDivisor() {
         try {
-            return Math.max(1, PhotonCamera.getSettings().getActiveFrameCount());
+            int frames = Math.max(1, PhotonCamera.getSettings().getActiveFrameCount());
+            double lightcycle = (Math.exp(1.3595 + 1.0020 * mPreviewIso
+                    / com.particlesdevs.photoncamera.processing.parameters.IsoExpoSelector.getISOAnalog())) / 9;
+            int fc = Math.min(Math.max((int) lightcycle, Math.min(8, frames)), frames);
+            return Math.max(1, fc);
         } catch (Exception ignored) {
             return 1;
         }
