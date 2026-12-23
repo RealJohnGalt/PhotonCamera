@@ -35,12 +35,17 @@ public final class RawVfToneSettings {
     public float highlightRange = 1f;
     public float baseContrast = 0f;
 
-    // Local Laplacian (finder Tier-A: single-scale base remap in blit)
+    // Local Laplacian (finder Tier-B: optimized pyramid in MainRenderer)
     public boolean llfEnable = true;
     public float llfDetail = 0.2f;
     public float llfHighlights = 0f;
     public float llfShadows = 0f;
     public float llfMidtone = 0.5f;
+
+    /** True when the LLF remap is the identity curve (pyramid can be skipped). */
+    public boolean llfIsIdentity() {
+        return llfDetail == 0f && llfShadows == 1f && llfHighlights == 1f;
+    }
 
     /** 512x24 remap LUT (value x anchor), row-major by anchor — mirrors stills remapLut(). */
     public float[] llfLut() {
