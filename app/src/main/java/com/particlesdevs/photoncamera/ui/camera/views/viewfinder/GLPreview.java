@@ -304,6 +304,14 @@ public class GLPreview extends GLSurfaceView {
         }
     }
 
+    /** Per-position pattern blacks [TL,TR,BL,BR] for the fused pass. */
+    public void setRawHwBlack4(float[] black4) {
+        if (mRenderer != null) {
+            queueEvent(() -> mRenderer.setRawHwBlack4(black4));
+            requestRender();
+        }
+    }
+
     /** Queues a lens shading gain map (RGBA per texel) for the RAW quad viewfinder. */
     public void queueShadingMap(float[] rgbaGains, int cols, int rows) {
         if (mRenderer != null) {
