@@ -97,6 +97,7 @@ import com.particlesdevs.photoncamera.processing.parameters.IsoExpoSelector;
 import com.particlesdevs.photoncamera.processing.parameters.ResolutionSolution;
 import com.particlesdevs.photoncamera.processing.parameters.ColorTemperatureConverter;
 import com.particlesdevs.photoncamera.processing.render.Parameters;
+import com.particlesdevs.photoncamera.processing.render.RawVfExposureCurve;
 import com.particlesdevs.photoncamera.processing.render.RawVfToneSettings;
 import com.particlesdevs.photoncamera.settings.PreferenceKeys;
 import com.particlesdevs.photoncamera.settings.SensorConfigInjector;
@@ -854,6 +855,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                     64f, 1023f, new float[]{1f, 1f, 1f}, rawVfRotationDeg(), phaseBin[1]);
             mTextureView.setRawHwZoomFrac(rawVfZoomFrac());
             mLastVfZoomFrac = rawVfZoomFrac();
+            if (!mRawVfLinearRegistered) {
+                mRawVfLinearRegistered = true;
+                mTextureView.setRawHwLinearCallback(this::onRawVfLinearFrame);
+            }
             pushRawVfTone();
         } else {
             mTextureView.setRawHwViewfinder(false, 0, 64f, 1023f, null, 0, 1);
@@ -883,6 +888,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     private String mLastLutKey;
     private long mLastTonePushMs;
     private float mRawVfShadingMean = 1f;
+    private boolean mRawVfLinearRegistered;
+    private float[] mRawVfCurveSmooth;
+    private float mRawVfAwpSmooth = 1f;
+    private boolean mRawVfCurveInit;
 
     /** Zero-copy RAW viewfinder feed: hands the frame HardwareBuffer to GL. */
     private void feedRawViewfinder(Image img) {
@@ -1123,6 +1132,61 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         } catch (Exception ignored) {
             return null;
         }
+    }
+
+    /** GL-thread callback (5 Hz): compute the exposure curve off-thread, EMA-smooth, upload. */
+    private void onRawVfLinearFrame(short[] halfRgba, int w, int h) {
+        final short[] copy = halfRgba.clone();
+        if (mBackgroundHandler == null) return;
+        mBackgroundHandler.post(() -> {
+            try {
+                RawVfToneSettings t = mRawVfTone != null ? mRawVfTone : RawVfToneSettings.read();
+                if (t.toneModel == 0) return;
+                float[] wp = mRawVfParams != null && mRawVfParams.whitePoint != null
+                        ? mRawVfParams.whitePoint : new float[]{1f, 1f, 1f};
+                RawVfExposureCurve.Result r = RawVfExposureCurve.compute(
+                        copy, w, h, wp, rawVfNoiseVariance(), t);
+                if (!mRawVfCurveInit) {
+                    mRawVfCurveSmooth = r.curve.clone();
+                    mRawVfAwpSmooth = r.adaptiveWhitePoint;
+                    mRawVfCurveInit = true;
+                } else {
+                    for (int i = 0; i < 1024; i++) {
+                        mRawVfCurveSmooth[i] += (r.curve[i] - mRawVfCurveSmooth[i]) * 0.35f;
+                    }
+                    mRawVfAwpSmooth += (r.adaptiveWhitePoint - mRawVfAwpSmooth) * 0.35f;
+                }
+                if (mTextureView != null) {
+                    mTextureView.setRawHwExposureCurve(mRawVfCurveSmooth.clone(), mRawVfAwpSmooth);
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "RawVf exposure curve failed", e);
+            }
+        });
+    }
+
+    /** Noise variance as stills AutoExposureCurve uses it (noiseS*.5 + noiseO). */
+    private double rawVfNoiseVariance() {
+        try {
+            if (mRawVfParams != null && mRawVfParams.noiseModeler != null
+                    && mRawVfParams.noiseModeler.computeModel != null) {
+                double slope = 0, offset = 0;
+                int cnt = 0;
+                for (android.util.Pair<Double, Double> pr : mRawVfParams.noiseModeler.computeModel) {
+                    if (pr == null || pr.first == null || pr.second == null) continue;
+                    slope += pr.first;
+                    offset += pr.second;
+                    cnt++;
+                }
+                if (cnt > 0) {
+                    double mult = Math.pow(2, PhotonCamera.getSettings().noiseRstr);
+                    double noiseS = (slope / cnt) * mult;
+                    double noiseO = (offset / cnt) * mult;
+                    return Math.max(noiseS * 0.5 + noiseO, 1e-9);
+                }
+            }
+        } catch (Exception ignored) {}
+        return 0.001;
     }
 
     /** Pushes the tone snapshot (incl. HSV/LUT textures when changed) to the fused pass. */
