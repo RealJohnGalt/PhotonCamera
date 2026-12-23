@@ -154,6 +154,24 @@ final class KomputeBurst {
     }
 
     private double[] calibration(boolean commit, double s, double o, float confidence) {
+        if (Parameters.isQuadSensorMode(params.effectiveSensorMode)) {
+            // ESD4D fits noise from remosaiced frames whose correlated noise
+            // biases sigma low; never read/write the adaptive store for quad
+            // (a polluted store silently weakens merge weights + denoise).
+            double ss = 0, oo = 0;
+            int cnt = 0;
+            if (params.noiseModeler != null && params.noiseModeler.baseModel != null) {
+                for (Pair<Double, Double> bp : params.noiseModeler.baseModel) {
+                    if (bp != null && bp.first != null && bp.second != null) {
+                        ss += bp.first;
+                        oo += bp.second;
+                        cnt++;
+                    }
+                }
+            }
+            if (cnt > 0) return new double[]{ss / cnt, oo / cnt};
+            commit = false;
+        }
         DynamicNoiseStore store = DynamicNoiseStore.dynamicNoiseStore;
         ImageFrame reference = frames.get(0);
         DynamicNoiseStore.NoiseEstimate n = commit
