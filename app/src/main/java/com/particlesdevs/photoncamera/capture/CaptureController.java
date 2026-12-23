@@ -505,7 +505,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 }
                 return;
             }
-            mStillCapturePending = false;
+            // NOTE: mStillCapturePending intentionally NOT cleared here: it is
+            // set at still-capture start and cleared on sequence completion.
+            // Clearing it on the first burst frame reopened the quad VF gate
+            // mid-burst, starving the saver to a single frame (no stacking).
             if (PhotonCamera.getSettings().getActiveFrameCount() == 1) {
                 mBackgroundHandler.post(() -> mImageSaver.initProcess(reader));
             } else {
@@ -4588,6 +4591,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                     Log.d(TAG, "SequenceCompleted");
                     mMeasuredFrameCnt = finalFrameCount;
                     cameraEventsListener.onCaptureSequenceCompleted(null);
+                    mStillCapturePending = false;
                     burst = false;
                     CameraMode mode = PhotonCamera.getSettings().selectedMode;
                     if (mode != CameraMode.UNLIMITED && mode != CameraMode.RAWVIDEO) {
