@@ -28,6 +28,7 @@ uniform vec2 uCropSize;      // crop rect size, raw px
 uniform vec2 uOutSize;       // output (FBO) pixel dimensions
 uniform vec3 uNeutral;       // neutral point (peaking luma + B2F-domain exposure)
 uniform float uPeak;
+uniform float uHlClip;       // opposed-reconstruction clip threshold (0 = off)
 // Tone trunk (mirrors stills Initial/ModernInitial; model 0 = off)
 uniform int uToneModel;      // 0 off, 1 curve (Initial), 2 modern
 uniform sampler2D uExposureCurve;
@@ -268,6 +269,32 @@ void main() {
         float dl = normAt(p + ivec2(-1, 1));
         float dr = normAt(p + ivec2(1, 1));
         int ch = channelAt(p);
+        if (uHlClip > 0.0) {
+            // Opposed highlight reconstruction (Bayer2Float hlRefavg):
+            // lift a clipped sample toward the cube-root mean of the
+            // opposed channels in its 3x3 neighbourhood.
+            float ctrW = ctr / max(neutralOf(ch), 1e-4);
+            if (ctrW >= uHlClip) {
+                vec3 csum = vec3(0.0);
+                vec3 ccnt = vec3(0.0);
+                for (int dy = -1; dy <= 1; dy++) {
+                    for (int dx = -1; dx <= 1; dx++) {
+                        ivec2 tp = clampPx(p + ivec2(dx, dy));
+                        int tc = channelAt(tp);
+                        float wv = normAt(tp) / max(neutralOf(tc), 1e-4);
+                        if (tc == 0) { csum.r += wv; ccnt.r += 1.0; }
+                        else if (tc == 1) { csum.g += wv; ccnt.g += 1.0; }
+                        else { csum.b += wv; ccnt.b += 1.0; }
+                    }
+                }
+                float m0 = pow(csum.r / max(ccnt.r, 1.0), 1.0 / 3.0);
+                float m1 = pow(csum.g / max(ccnt.g, 1.0), 1.0 / 3.0);
+                float m2 = pow(csum.b / max(ccnt.b, 1.0), 1.0 / 3.0);
+                float opp = (ch == 0) ? 0.5 * (m1 + m2) : (ch == 1) ? 0.5 * (m0 + m2) : 0.5 * (m0 + m1);
+                float oppVal = opp * opp * opp;
+                if (oppVal > ctrW) ctr = oppVal * neutralOf(ch);
+            }
+        }
         col = vec3(0.0);
         if (ch == 1) {
             col.g = ctr;
