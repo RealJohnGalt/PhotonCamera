@@ -119,6 +119,14 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_MainRenderer_nati
     EGLImageKHR image = pCreateImage(display, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID,
                                      nativeBuf, attrs);
     if (!image || image == EGL_NO_IMAGE_KHR) {
+        // Some drivers (Mali/PowerVR variants) reject the PRESERVED attribute;
+        // retry once without it before giving up.
+        eglGetError();
+        const EGLint attrsPlain[] = {EGL_NONE};
+        image = pCreateImage(display, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID,
+                             nativeBuf, attrsPlain);
+    }
+    if (!image || image == EGL_NO_IMAGE_KHR) {
         LOGE("eglCreateImageKHR failed: 0x%x", eglGetError());
         return 0;
     }
