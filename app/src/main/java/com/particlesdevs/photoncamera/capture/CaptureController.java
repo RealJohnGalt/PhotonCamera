@@ -929,6 +929,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     private RawVfToneSettings mRawVfTone;
     private float[] mLlfLutCache;
     private float mLastVfRenderScale = -1f;
+    private float mLastLlfEps = -1f;
     private long mLlfLutSig;
     private float[] mLastHsvUploaded;
     private String mLastLutKey;
@@ -1392,6 +1393,17 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 llfLut = mLlfLutCache;
             }
             mTextureView.setRawHwLlf(llfOn, llfLut);
+            // LLF gain epsilon from the noise model (gamma-domain sigma
+            // approx): guards near-black gain spikes on noisy luma.
+            {
+                double nO = rawVfNoiseO();
+                float eps = (float) Math.max(1.0 / 4096.0,
+                        Math.min(0.015, Math.sqrt(Math.max(nO, 0.0))));
+                if (Math.abs(eps - mLastLlfEps) > 0.0005f) {
+                    mLastLlfEps = eps;
+                    mTextureView.setRawHwLlfEps(eps);
+                }
+            }
             // Viewfinder render scale ceiling (General slider, default 1.0):
             // push only on change; the governor adapts below this ceiling.
             try {

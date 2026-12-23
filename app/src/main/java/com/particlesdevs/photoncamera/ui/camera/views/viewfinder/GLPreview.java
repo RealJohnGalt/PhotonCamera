@@ -220,6 +220,14 @@ public class GLPreview extends GLSurfaceView {
         }
     }
 
+    /** LLF gain epsilon (noise-adaptive). */
+    public void setRawHwLlfEps(float eps) {
+        if (mRenderer != null) {
+            queueEvent(() -> mRenderer.setRawHwLlfEps(eps));
+            requestRender();
+        }
+    }
+
     /** LLF Tier-A LUT (512x24) + enable flag for the blit pass. */
     public void setRawHwLlf(boolean enabled, float[] lut512x24) {
         if (mRenderer != null) {
