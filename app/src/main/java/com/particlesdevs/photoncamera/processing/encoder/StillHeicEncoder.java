@@ -143,14 +143,21 @@ public final class StillHeicEncoder {
             try {
                 encode8Bit(dest, sdr, encodeW, encodeH, width, height, candidate, tenBit);
                 muxed = true;
-                // Primary ispe is the display size. The 8-bit grid path
-                // already writes it that way; the 10-bit path rewrites the
-                // vendor-padded grid ispe before the gain map is merged.
-                int[] size = UltraHdrHeicContainer.primarySize(dest);
-                if (size[0] != width || size[1] != height) {
-                    throw new IllegalStateException("Encoded HEIC dimensions "
-                            + size[0] + "x" + size[1] + " != " + width + "x" + height);
+                if (!tenBit) {
+                    // 8-bit grid writes display-size ispe directly; validate
+                    // now (mismatch = unusable container: ban via muxed).
+                    int[] size = UltraHdrHeicContainer.primarySize(dest);
+                    if (size[0] != width || size[1] != height) {
+                        throw new IllegalStateException("Encoded HEIC dimensions "
+                                + size[0] + "x" + size[1] + " != " + width + "x" + height);
+                    }
                 }
+                // 10-bit: the encoder pads to the 512 grid and injectMetadata
+                // below rewrites the padded ispe to display extent; validating
+                // primarySize here (pre-rewrite) rejected every non-multiple
+                // size (selfie 2464x3280, tele full-res 6944x9248) and banned
+                // the only 10-bit candidate process-wide. The displaySize
+                // check after injectMetadata is the real gate for tenBit.
             } catch (Throwable e) {
                 last = e;
                 if (muxed) {
