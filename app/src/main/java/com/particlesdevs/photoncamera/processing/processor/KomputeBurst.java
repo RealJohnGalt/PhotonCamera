@@ -99,7 +99,7 @@ final class KomputeBurst {
     private native String mergeWithTunables(int w, int h, int cfa, int white, float[] black, double s, double o,
             boolean binned, float strength, double[] tunables, String cache, AssetManager assets, Object replayDiagnostics);
     private static native void nativeRemosaicQuad(java.nio.ByteBuffer in, int bits, boolean fp16,
-            java.nio.ByteBuffer out, int w, int h, int phase);
+            java.nio.ByteBuffer out, int w, int h, int phase, float gainR, float gainG, float gainB);
 
     /** ESD4D writes normalized fp16. */
     boolean outputIsF16 = true;
@@ -111,7 +111,8 @@ final class KomputeBurst {
         System.loadLibrary("ncnnMl");
         ByteBuffer rem = Allocator.allocate(Math.multiplyExact(frame.width, frame.height) * 2);
         nativeRemosaicQuad(frame.buffer, frame.packedBits, frame.fp16, rem, frame.width, frame.height,
-                Parameters.quadPhaseForCrop(params.effectiveSensorMode, frame.cropOriginX, frame.cropOriginY));
+                Parameters.quadPhaseForCrop(params.effectiveSensorMode, frame.cropOriginX, frame.cropOriginY),
+                params.quadDetailGainR, params.quadDetailGainG, params.quadDetailGainB);
         return rem;
     }
 
@@ -140,7 +141,8 @@ final class KomputeBurst {
                 // pre-existing ESD4D merge + Bayer processing apply unchanged.
                 java.nio.ByteBuffer rem = Allocator.allocate(Math.multiplyExact(frame.width, frame.height) * 2);
                 nativeRemosaicQuad(srcBuf, srcBits, srcFp16, rem, frame.width, frame.height,
-                        Parameters.quadPhaseForCrop(params.effectiveSensorMode, frameCropX, frameCropY));
+                        Parameters.quadPhaseForCrop(params.effectiveSensorMode, frameCropX, frameCropY),
+                        params.quadDetailGainR, params.quadDetailGainG, params.quadDetailGainB);
                 remosaicBuffers.add(rem);
                 srcBuf = rem;
                 srcBits = 0;

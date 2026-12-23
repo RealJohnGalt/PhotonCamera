@@ -193,6 +193,18 @@ public class Parameters {
     )
     public int quadBayerFrameCountDivisor = 0;
 
+    @Tunable(title = "Quad Detail Gain R", category = "Quad Remosaic", defaultValue = 0.8f, min = 0.0f, max = 2.0f, step = 0.05f,
+            description = "Detail-layer gain for the red channel in quad remosaic")
+    public float quadDetailGainR = 0.8f;
+
+    @Tunable(title = "Quad Detail Gain G", category = "Quad Remosaic", defaultValue = 1.0f, min = 0.0f, max = 2.0f, step = 0.05f,
+            description = "Detail-layer gain for the green channel in quad remosaic")
+    public float quadDetailGainG = 1.0f;
+
+    @Tunable(title = "Quad Detail Gain B", category = "Quad Remosaic", defaultValue = 0.8f, min = 0.0f, max = 2.0f, step = 0.05f,
+            description = "Detail-layer gain for the blue channel in quad remosaic")
+    public float quadDetailGainB = 0.8f;
+
     @SensorConfig(title = "Quad Bayer Pattern Override",
             description = "Quad CFA phase for this sensor's full-res Quad Bayer stream. Only applies when the Quad Bayer toggle is ON; AUTO uses metadata/global preference (-1 = auto)",
             entries = {"AUTO", "QUAD RGGB", "QUAD BGGR", "QUAD GRBG", "QUAD GBRG"},
