@@ -463,22 +463,42 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         // for LLF anymore; blur is only for panels/edge backdrop now).
         boolean llfActive = mLlfEnabled && hwRendered && mLlfTex != 0;
         boolean llfDone = false;
+        long pyrNs = 0;
         if (llfActive) {
+            long pyrT0 = System.nanoTime();
             try { llfDone = runLlfPyramid(); } catch (Throwable t) {
                 android.util.Log.w("RawVf", "LLF pyramid failed", t);
                 llfDone = false;
             }
+            pyrNs = System.nanoTime() - pyrT0;
         }
 
         // Blur first: both the panel backdrops and the edge backdrop sample it.
         List<PanelBlurSpec> blur = mPanelBlurSpecs;
         boolean hasPanels = blur != null && !blur.isEmpty();
         boolean blurReady = false;
+        long blurNs = 0;
         if ((hasPanels || edgeBlur)
                 && mBlurOesProgram != 0 && mBlur2dProgram != 0
                 && ensureBlurTargets()) {
             float blurRadius = hasPanels ? blur.get(0).blurRadius : mEdgeBlurRadiusPx;
+            long blurT0 = System.nanoTime();
             blurReady = runBlurPasses(blurRadius, sharpLeft, sharpBottom, sharpWidth, sharpHeight);
+            blurNs = System.nanoTime() - blurT0;
+        }
+
+        // Governor now covers the whole HW section (fused/legacy render +
+        // LLF pyramid + blur), not just the fused pass: the pyramid
+        // previously ran unmeasured and could overrun the frame budget
+        // invisibly to adaptRenderScale. (CPU submission times; they stall
+        // under GPU backpressure, which is what the windows react to.)
+        if (hwRendered && mLastHwPassNs > 0) {
+            mPerfAccumNs += mLastHwPassNs + pyrNs + blurNs;
+            if (++mPerfCount >= 30) {
+                adaptRenderScale((mPerfAccumNs / 1e6) / mPerfCount);
+                mPerfAccumNs = 0;
+                mPerfCount = 0;
+            }
         }
 
         // Every frame starts from black: the sharp pass is the only
@@ -909,7 +929,9 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     // LLF Tier-B pyramid state (GL thread only). Levels are half-float
     // targets (R16F when color-renderable, else RGBA16F fallback).
     private int mLlfLumaProg, mLlfDownProg, mLlfRemapProg, mLlfExpandProg;
-    private int uLlfLumaTex, uLlfLumaMode;
+    private int uLlfLumaTex, uLlfLumaMode, uLlfLumaOutSize;
+    private boolean mLlfHalfStart;
+    private long mLastHwPassNs;
     private int uLlfDownTex, uLlfDownInSize, uLlfDownStage;
     private int uLlfRemapCoarse, uLlfRemapFine, uLlfRemapRecon, uLlfRemapLut, uLlfRemapFineSize;
     private int uLlfExpandSrc, uLlfExpandFine, uLlfExpandCoarseSize;
@@ -1547,6 +1569,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             if (mLlfLumaProg != 0) {
                 uLlfLumaTex = GLES20.glGetUniformLocation(mLlfLumaProg, "uTex");
                 uLlfLumaMode = GLES20.glGetUniformLocation(mLlfLumaProg, "uMode");
+                uLlfLumaOutSize = GLES20.glGetUniformLocation(mLlfLumaProg, "uOutSize");
             }
         }
         if (mLlfDownProg == 0) {
@@ -1594,8 +1617,11 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
                 mLlfUseR16F ? GLES30.GL_RED : GLES20.GL_RGBA, GLES30.GL_HALF_FLOAT, null);
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST);
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST);
+        // LINEAR: texelFetch passes ignore filtering; the level-0 recon is
+        // sampled with texture() in blit (smooth gain map, and required for
+        // the half-res pyramid start). No mipmaps generated/used.
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
         return tex[0];
     }
 
@@ -1687,7 +1713,12 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private boolean runLlfPyramid() {
         if (mHwFboTex == 0 || mHwFboW <= 0 || mHwFboH <= 0) return false;
         if (!ensureLlfPrograms()) return false;
-        if (!ensureLlfTargets(mHwFboW, mHwFboH)) return false;
+        // Half-res start (governor pressure lever): pyramid base at HwFbo/2,
+        // recon_0 upsampled by blit's texture() sampling. Costs 1/4 of the
+        // full-res pyramid; only the finest detail band is lost.
+        int bw = mLlfHalfStart ? Math.max(2, (mHwFboW + 1) / 2) : mHwFboW;
+        int bh = mLlfHalfStart ? Math.max(2, (mHwFboH + 1) / 2) : mHwFboH;
+        if (!ensureLlfTargets(bw, bh)) return false;
         int n = mLlfLevels;
         int last = n - 1;
         GLES20.glDisable(GLES20.GL_BLEND);
@@ -1696,7 +1727,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         bindLlfFbo(mLlfGFbo[0], mLlfLevelW[0], mLlfLevelH[0]);
         GLES20.glUseProgram(mLlfLumaProg);
         GLES20.glUniform1i(uLlfLumaTex, 0);
-        GLES20.glUniform1i(uLlfLumaMode, 0);
+        GLES20.glUniform1i(uLlfLumaMode, mLlfHalfStart ? 2 : 0);
+        if (mLlfHalfStart) GLES20.glUniform2f(uLlfLumaOutSize, bw, bh);
         bindQuadAttributes(mLlfLumaProg);
         llfBindTex(0, mHwFboTex);
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
@@ -2180,6 +2212,9 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
                 mRawHwRenderScale = Math.max(0.5f, mRawHwRenderScale * 0.75f);
                 mRawHwSlowWindows = 0;
                 mHwFboValid = false;
+                // Under sustained pressure, quarter the LLF pyramid cost
+                // (half-res start) before giving up more finder resolution.
+                if (mRawHwRenderScale <= 0.75f) mLlfHalfStart = true;
             }
         } else if (avgMs < 11.0) {
             mRawHwSlowWindows = 0;
@@ -2187,6 +2222,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
                 mRawHwRenderScale = Math.min(1f, mRawHwRenderScale * 1.25f);
                 mRawHwFastWindows = 0;
                 mHwFboValid = false;
+                if (mRawHwRenderScale >= 1f) mLlfHalfStart = false;
             }
         } else {
             mRawHwSlowWindows = 0;
@@ -2369,6 +2405,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
 
     private boolean renderRawHw(int targetFbo, int vw, int vh) {
         long t0 = System.nanoTime();
+        mLastHwPassNs = 0;
         boolean consumedNew = false;
         android.hardware.HardwareBuffer hb = mPendingHwBuffer;
         if (hb != null) {
@@ -2415,12 +2452,9 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
                 long passT0 = System.nanoTime();
                 boolean ok = renderFusedPass(targetFbo, vw, vh, fmt);
                 if (ok) {
-                    mPerfAccumNs += System.nanoTime() - passT0;
-                    if (++mPerfCount >= 30) {
-                        adaptRenderScale((mPerfAccumNs / 1e6) / mPerfCount);
-                        mPerfAccumNs = 0;
-                        mPerfCount = 0;
-                    }
+                    // Governor/heartbeat accumulation happens in onDrawFrame
+                    // (fused + pyramid + blur); just record this pass here.
+                    mLastHwPassNs = System.nanoTime() - passT0;
                     mHwFboValid = true;
                     mRenderedConfigVersion = mHwConfigVersion;
                     return true;
@@ -2430,6 +2464,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
                 disableFusedFor(fmt);
             }
         }
+        long legacyT0 = System.nanoTime();
         if (!ensureBayerFbo(macroW, macroH)) return false;
         if (!ensureReduceProgram(fmt) || !ensureDemosaicProgram()) return false;
         // Pass 1: RAW -> Bayer (macro res) into mBayerFbo.
@@ -2479,6 +2514,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mBayerTex);
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
+        mLastHwPassNs = System.nanoTime() - legacyT0;
         mHwFboValid = true;
         mRenderedConfigVersion = mHwConfigVersion;
         return true;
