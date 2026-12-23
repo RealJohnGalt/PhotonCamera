@@ -171,18 +171,12 @@ vec3 hsv2rgb(vec3 c) {
     vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
     return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
 }
-// Hue-preserving highlight desaturation: above the knee, roll lower
-// channels toward the max channel (preserved exactly) so clipped
-// speculars go white instead of pink/magenta. Mirrors the stills
-// desaturateHighlights phase-1 shape (stills reach the same place via
-// opposed reconstruction; the finder has no reconstruction pass).
-vec3 desatHighlights(vec3 rgb) {
-    float mx = max(rgb.r, max(rgb.g, rgb.b));
-    if (mx <= 0.85) return rgb;
-    float s = smoothstep(0.85, 1.0, min(mx, 1.0));
-    float amt = pow(s, 2.0) * 0.6;
-    return mix(rgb / mx, vec3(1.0), amt) * mx;
-}
+// No highlight desaturation here, matching stills as shipped (its
+// desaturateHighlights call is disabled): hue in highlights is preserved
+// by WP-domain clipping (normAt) plus opposed reconstruction (both
+// branches below) and the ratio-softening Reinhard. The previous finder
+// desat (knee 0.85, linear pre-Reinhard) whitened bright saturated
+// surfaces (sunlit orange plastic -> white) that stills keeps saturated.
 
 vec3 applyHsv(vec3 rgb) {
     if (uHsvOn < 0.5) return rgb;
@@ -353,6 +347,30 @@ void main() {
         if (cnt.r < 0.5) col.r = normAt(nearestOfChannel(0, pc));
         if (cnt.g < 0.5) col.g = normAt(nearestOfChannel(1, pc));
         if (cnt.b < 0.5) col.b = normAt(nearestOfChannel(2, pc));
+        if (uHlClip > 0.0) {
+            // Opposed highlight reconstruction for the area branch (same
+            // cube-root opposed-mean rule as the point branch / stills
+            // Bayer2Float, applied to the footprint channel means): lift a
+            // WP-clipped channel toward the opposed channels' estimate so
+            // saturated brights keep their hue instead of clipping white.
+            vec3 wpMean = col / max(uNeutral, vec3(1e-4));
+            vec3 m = pow(max(wpMean, vec3(0.0)), vec3(1.0 / 3.0));
+            if (wpMean.r >= uHlClip) {
+                float opp = 0.5 * (m.g + m.b);
+                float oppVal = opp * opp * opp;
+                if (oppVal > wpMean.r) col.r = oppVal * uNeutral.r;
+            }
+            if (wpMean.g >= uHlClip) {
+                float opp = 0.5 * (m.r + m.b);
+                float oppVal = opp * opp * opp;
+                if (oppVal > wpMean.g) col.g = oppVal * uNeutral.g;
+            }
+            if (wpMean.b >= uHlClip) {
+                float opp = 0.5 * (m.r + m.g);
+                float oppVal = opp * opp * opp;
+                if (oppVal > wpMean.b) col.b = oppVal * uNeutral.b;
+            }
+        }
         if (uPeak > 0.5 && ln > 0) {
             float mean = lsum / float(ln);
             peakDiff = sqrt(max(lsq / float(ln) - mean * mean, 0.0));
@@ -381,7 +399,7 @@ void main() {
     col = uCCM * col;
     vec3 toned;
     if (uToneModel == 2) {
-        toned = desatHighlights(applyHsv(col));
+        toned = applyHsv(col);
         float gv = max(gainsVal * uHighlightRange, 1.0);
         toned = clamp(reinhardExt(clamp(toned, 0.0, 1.0) * gv, gv), 0.0, 1.0);
         toned = gammaEncode0(toned);
@@ -389,7 +407,7 @@ void main() {
                 + mix(uContrast + uShadows, uContrast, dot(toned, vec3(0.299, 0.587, 0.114))));
         toned = clamp(saturateOem(toned, uSaturation), 0.0, 1.0);
     } else if (uToneModel == 1) {
-        toned = desatHighlights(applyHsv(col));
+        toned = applyHsv(col);
         float gv = max(gainsVal, 1e-4);
         toned = clamp(toned, 0.0, 1.0);
         toned = clamp(reinhardExt(toned * gv, max(1.0, gv)), 0.0, 1.0);
@@ -403,7 +421,7 @@ void main() {
         toned = clamp(toned, 0.0, 1.0);
         if (uLutOn > 0.5) toned = postlookup(toned);
     } else {
-        toned = gammaEncode0(clamp(desatHighlights(col), 0.0, 1.0));
+        toned = gammaEncode0(clamp(col, 0.0, 1.0));
     }
     col = toned;
     if (uPeak > 0.5) {
