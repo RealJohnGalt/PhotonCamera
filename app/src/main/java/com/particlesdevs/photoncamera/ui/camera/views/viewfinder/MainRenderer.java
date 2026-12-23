@@ -822,6 +822,10 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private int mFusedLinearFmt = -1;
     private int mLinearFbo, mLinearTex;
     private short[] mLinearBuffer;
+    private int[] mLinearPbos;
+    private long[] mLinearFences;
+    private boolean[] mLinearPending;
+    private int mLinearNextSlot;
     private long mLastLinearMs;
     private int mRawHwSlowWindows, mRawHwFastWindows;
     private static final int LINEAR_W = 256, LINEAR_H = 192;
@@ -900,6 +904,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         mRawHwProgramFmt = -1;
         mFusedProgram = 0; mFusedFmt = -1; mFusedFailCount = 0; mFusedDisabledFmt = -1;
         mFusedLinearProgram = 0; mFusedLinearFmt = -1; mLinearFbo = 0; mLinearTex = 0;
+        mLinearPbos = null; mLinearFences = null; mLinearPending = null; mLinearNextSlot = 0;
         mCurveTex = 0; mHsvTex = 0; mLutTex = 0; mPendingHsv = null;
         mPendingLutBitmap = null; mPendingCurve = null; mExposureOn = 0;
         mBlurOesProgram = 0;
@@ -1890,11 +1895,62 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         if (l >= 0) GLES20.glUniform3f(l, x, y, z);
     }
 
-    /** Renders the LINEAR variant at 256x192 and reads back half floats. GL thread. */
+    private void ensureLinearPbos() {
+        if (mLinearPbos != null) return;
+        mLinearPbos = new int[2];
+        mLinearFences = new long[2];
+        mLinearPending = new boolean[2];
+        GLES30.glGenBuffers(2, mLinearPbos, 0);
+        int size = LINEAR_W * LINEAR_H * 8; // RGBA16F
+        for (int pbo : mLinearPbos) {
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pbo);
+            GLES30.glBufferData(GLES30.GL_PIXEL_PACK_BUFFER, size, null, GLES30.GL_STREAM_READ);
+        }
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0);
+    }
+
+    /** Harvests ready async readbacks (fence-signaled) and fires the callback. */
+    private void harvestLinearReadbacks() {
+        if (mLinearPbos == null) return;
+        int size = LINEAR_W * LINEAR_H * 8;
+        for (int slot = 0; slot < mLinearPbos.length; slot++) {
+            if (!mLinearPending[slot]) continue;
+            if (mLinearFences[slot] != -1L) {
+                int status = GLES30.glClientWaitSync(mLinearFences[slot],
+                        GLES30.GL_SYNC_FLUSH_COMMANDS_BIT, 0);
+                if (status != GLES30.GL_ALREADY_SIGNALED && status != GLES30.GL_CONDITION_SATISFIED) continue;
+            }
+            if (mLinearBuffer == null) mLinearBuffer = new short[LINEAR_W * LINEAR_H * 4];
+            boolean ok = false;
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, mLinearPbos[slot]);
+            java.nio.ByteBuffer data = (java.nio.ByteBuffer) GLES30.glMapBufferRange(
+                    GLES30.GL_PIXEL_PACK_BUFFER, 0, size, GLES30.GL_MAP_READ_BIT);
+            if (data != null) {
+                data.asShortBuffer().get(mLinearBuffer);
+                ok = true;
+                GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER);
+            }
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0);
+            if (mLinearFences[slot] > 0) GLES30.glDeleteSync(mLinearFences[slot]);
+            mLinearFences[slot] = 0;
+            mLinearPending[slot] = false;
+            if (ok) {
+                LinearFrameCallback cb = mLinearCallback;
+                if (cb != null) cb.onLinearFrame(mLinearBuffer, LINEAR_W, LINEAR_H);
+            }
+        }
+    }
+
+    /** Renders the LINEAR variant at 256x192; readback is async via ping-pong PBOs. GL thread. */
     private void runLinearAnalysis() {
+        harvestLinearReadbacks();
         if (mRawHwTex == 0 || mPendingHwFmt < 0) return;
         int fmt = mPendingHwFmt;
         if (!ensureFusedLinearProgram(fmt) || !ensureLinearFbo()) return;
+        ensureLinearPbos();
+        int slot = mLinearNextSlot;
+        mLinearNextSlot = (slot + 1) % mLinearPbos.length;
+        if (mLinearPending[slot]) return; // both slots in flight; harvested next cadence
         int prog = mFusedLinearProgram;
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, mLinearFbo);
         GLES20.glViewport(0, 0, LINEAR_W, LINEAR_H);
@@ -1932,12 +1988,19 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         GLES20.glActiveTexture(GLES30.GL_TEXTURE1);
         if (mShadingTex != 0) GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mShadingTex);
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
-        if (mLinearBuffer == null) mLinearBuffer = new short[LINEAR_W * LINEAR_H * 4];
-        java.nio.ShortBuffer buf = java.nio.ShortBuffer.wrap(mLinearBuffer);
-        GLES30.glReadPixels(0, 0, LINEAR_W, LINEAR_H, GLES20.GL_RGBA, GLES30.GL_HALF_FLOAT, buf);
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, mLinearPbos[slot]);
+        GLES30.glReadPixels(0, 0, LINEAR_W, LINEAR_H, GLES20.GL_RGBA, GLES30.GL_HALF_FLOAT, 0);
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0);
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
-        LinearFrameCallback cb = mLinearCallback;
-        if (cb != null) cb.onLinearFrame(mLinearBuffer, LINEAR_W, LINEAR_H);
+        mLinearFences[slot] = GLES30.glFenceSync(GLES30.GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        mLinearPending[slot] = mLinearFences[slot] != 0;
+        if (!mLinearPending[slot]) {
+            // Sync unsupported: harvest synchronously this slot next cadence via
+            // fence-less immediate map (accepts the stall once).
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, mLinearPbos[slot]);
+            mLinearPending[slot] = true; // reuse harvest path with a never-signaling fence below
+            mLinearFences[slot] = -1L; // sentinel: harvest maps unconditionally
+        }
     }
 
     private boolean renderRawHw(int targetFbo, int vw, int vh) {
