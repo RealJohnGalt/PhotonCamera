@@ -930,6 +930,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     private float[] mLlfLutCache;
     private float mLastVfRenderScale = -1f;
     private float mLastLlfEps = -1f;
+    private float mLastDenoiseAmt = -1f;
     private long mLlfLutSig;
     private float[] mLastHsvUploaded;
     private String mLastLutKey;
@@ -1421,11 +1422,19 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             // approx): guards near-black gain spikes on noisy luma.
             {
                 double nO = rawVfNoiseO();
-                float eps = (float) Math.max(1.0 / 4096.0,
-                        Math.min(0.015, Math.sqrt(Math.max(nO, 0.0))));
+                double sig0 = Math.sqrt(Math.max(nO, 0.0));
+                float eps = (float) Math.max(1.0 / 4096.0, Math.min(0.015, sig0));
                 if (Math.abs(eps - mLastLlfEps) > 0.0005f) {
                     mLastLlfEps = eps;
                     mTextureView.setRawHwLlfEps(eps);
+                }
+                // Shadow denoise-lite strength from the same noise term:
+                // off at low ISO, ramping with single-frame noise sigma.
+                float dAmt = (float) Math.max(0.0, Math.min(0.85, sig0 * 30.0 - 0.15));
+                float dSig = (float) Math.max(0.02, Math.min(0.18, sig0 * 3.0));
+                if (Math.abs(dAmt - mLastDenoiseAmt) > 0.01f) {
+                    mLastDenoiseAmt = dAmt;
+                    mTextureView.setRawHwDenoise(dAmt, dSig);
                 }
             }
             // Viewfinder render scale ceiling (General slider, default 1.0):

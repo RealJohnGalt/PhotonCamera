@@ -220,6 +220,14 @@ public class GLPreview extends GLSurfaceView {
         }
     }
 
+    /** Shadow denoise-lite strength/sigma (0 = off). */
+    public void setRawHwDenoise(float amt, float sigma) {
+        if (mRenderer != null) {
+            queueEvent(() -> mRenderer.setRawHwDenoise(amt, sigma));
+            requestRender();
+        }
+    }
+
     /** LLF gain epsilon (noise-adaptive). */
     public void setRawHwLlfEps(float eps) {
         if (mRenderer != null) {
