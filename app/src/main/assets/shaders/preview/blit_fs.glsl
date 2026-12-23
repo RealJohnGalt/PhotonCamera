@@ -15,6 +15,10 @@ uniform sampler2D uLlfRecon;
 uniform sampler2D uLlfG1;
 uniform float uLlfEps;
 uniform float uLlfOn;
+// Shadow denoise-lite: 4-tap luma-similarity bilateral, masked to deep
+// shadows, strength/sigma from the noise model (0 = off, uniform branch).
+uniform float uDenoiseAmt;
+uniform float uDenoiseSigma;
 out vec4 Output;
 in vec2 vUv;
 void main() {
@@ -27,13 +31,35 @@ void main() {
         if (cornerDist > 0.0)
             discard;
     }
-    vec4 sampled = texture(uTex, vec2(vUv.x, 1.0 - vUv.y));
+    vec2 huv = vec2(vUv.x, 1.0 - vUv.y);
+    vec4 sampled = texture(uTex, huv);
+    float llfGain = 1.0;
     if (uLlfOn > 0.5) {
-        vec2 huv = vec2(vUv.x, 1.0 - vUv.y);
         float recon = texture(uLlfRecon, huv).r;
         float denom = texture(uLlfG1, huv).r;
-        float gain = clamp((recon + uLlfEps) / (denom + uLlfEps), 0.25, 4.0);
-        sampled.rgb *= gain;
+        llfGain = clamp((recon + uLlfEps) / (denom + uLlfEps), 0.25, 4.0);
+        sampled.rgb *= llfGain;
+    }
+    if (uDenoiseAmt > 0.001) {
+        const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+        float lc = dot(sampled.rgb, LUMA);
+        float shadowW = 1.0 - smoothstep(0.03, 0.35, lc);
+        if (shadowW > 0.001) {
+            vec2 ts = vec2(1.0) / vec2(textureSize(uTex, 0));
+            float inv2s2 = 1.0 / max(2.0 * uDenoiseSigma * uDenoiseSigma, 1e-6);
+            vec3 sum = sampled.rgb * 2.0;
+            float wsum = 2.0;
+            const vec2 offs[4] = vec2[4](vec2(1.0, 0.0), vec2(-1.0, 0.0),
+                                          vec2(0.0, 1.0), vec2(0.0, -1.0));
+            for (int i = 0; i < 4; i++) {
+                vec3 n = texture(uTex, huv + offs[i] * ts).rgb * llfGain;
+                float dl = dot(n, LUMA) - lc;
+                float wgt = 1.0 / (1.0 + dl * dl * inv2s2);
+                sum += n * wgt;
+                wsum += wgt;
+            }
+            sampled.rgb = mix(sampled.rgb, sum / wsum, uDenoiseAmt * shadowW);
+        }
     }
     // Mode/aspect switch crossfade (same mapping as main_fs).
     if (uSnapshotAlpha > 0.001) {

@@ -538,6 +538,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             }
             boolean llfOn = llfActive && llfDone;
             GLES20.glUniform1f(uBlitLlfOn, llfOn ? 1f : 0f);
+            GLES20.glUniform1f(uBlitDenoiseAmt, llfOn || hwRendered ? mDenoiseAmt : 0f);
+            GLES20.glUniform1f(uBlitDenoiseSigma, mDenoiseSigma);
             if (llfOn) {
                 GLES20.glUniform1i(uBlitLlfRecon, 1);
                 GLES20.glActiveTexture(GLES30.GL_TEXTURE1);
@@ -933,8 +935,11 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private volatile int mPendingShadingCols, mPendingShadingRows;
     private int mHwFbo, mHwFboTex, mHwFboW, mHwFboH;
     private int mBlitProgram, uBlitTex, uBlitCornerRadius, uBlitSharpOrigin, uBlitResolution,
-            uBlitSnapshot, uBlitSnapshotAlpha, uBlitLlfRecon, uBlitLlfG1, uBlitLlfEps, uBlitLlfOn;
+            uBlitSnapshot, uBlitSnapshotAlpha, uBlitLlfRecon, uBlitLlfG1, uBlitLlfEps, uBlitLlfOn,
+            uBlitDenoiseAmt, uBlitDenoiseSigma;
     private volatile float mLlfEps = 1f / 4096f;
+    private volatile float mDenoiseAmt;
+    private volatile float mDenoiseSigma = 0.05f;
     private volatile boolean mLlfEnabled;
     private int mLlfTex; // remap LUT texture (RGBA16F)
     private volatile float[] mPendingLlfLut;
@@ -1245,6 +1250,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             // Program uniforms persist across draws: keep LLF/snapshot
             // crossfade out of the scope sample.
             GLES20.glUniform1f(uBlitLlfOn, 0f);
+            GLES20.glUniform1f(uBlitDenoiseAmt, 0f);
             GLES20.glUniform1f(uBlitSnapshotAlpha, 0f);
             bindQuadAttributes(mBlitProgram);
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
@@ -1504,6 +1510,12 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     }
 
     /** LLF remap LUT (512x24 floats) + enable flag for the Tier-B pyramid. */
+    /** Shadow denoise-lite strength/sigma (0 = off). */
+    public void setRawHwDenoise(float amt, float sigma) {
+        mDenoiseAmt = Math.max(0f, Math.min(1f, amt));
+        mDenoiseSigma = Math.max(0.005f, Math.min(0.3f, sigma));
+    }
+
     /** LLF gain epsilon (noise-adaptive; guards near-black gain spikes). */
     public void setRawHwLlfEps(float eps) {
         mLlfEps = Math.max(1f / 4096f, Math.min(0.015f, eps));
@@ -1903,6 +1915,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             uBlitLlfG1 = GLES20.glGetUniformLocation(mBlitProgram, "uLlfG1");
             uBlitLlfEps = GLES20.glGetUniformLocation(mBlitProgram, "uLlfEps");
             uBlitLlfOn = GLES20.glGetUniformLocation(mBlitProgram, "uLlfOn");
+            uBlitDenoiseAmt = GLES20.glGetUniformLocation(mBlitProgram, "uDenoiseAmt");
+            uBlitDenoiseSigma = GLES20.glGetUniformLocation(mBlitProgram, "uDenoiseSigma");
         }
         return mBlitProgram != 0;
     }
