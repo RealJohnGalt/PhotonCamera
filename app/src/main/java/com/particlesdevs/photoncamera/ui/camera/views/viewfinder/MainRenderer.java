@@ -424,12 +424,24 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             float zoom = Math.max(0.05f, Math.min(1f, mRawHwZoomFrac));
             mHwCropFracX = cfX * zoom;
             mHwCropFracY = cfY * zoom;
-            // FBO dims follow the aspect crop only (zoom lives in the crop
-            // uniform), so pinch zoom does not realloc the target per frame.
-            int cropW = Math.max(2, (int) (macroFullW * cfX));
-            int cropH = Math.max(2, (int) (macroFullH * cfY));
-            int fboW = rotOdd ? cropH : cropW;
-            int fboH = rotOdd ? cropW : cropH;
+            // Fused path renders at sharp-rect resolution; the legacy
+            // two-pass fallback keeps macro-res dims (aspect crop only, so
+            // pinch zoom does not realloc the target per frame).
+            boolean fusedReady = false;
+            if (mPendingHwFmt >= 0) {
+                try { fusedReady = ensureFusedProgram(mPendingHwFmt); } catch (Throwable t) { fusedReady = false; }
+            }
+            int fboW, fboH;
+            if (fusedReady) {
+                float sc = Math.max(0.25f, Math.min(1f, mRawHwRenderScale));
+                fboW = Math.max(2, Math.round(sharpWidth * sc));
+                fboH = Math.max(2, Math.round(sharpHeight * sc));
+            } else {
+                int cropW = Math.max(2, (int) (macroFullW * cfX));
+                int cropH = Math.max(2, (int) (macroFullH * cfY));
+                fboW = rotOdd ? cropH : cropW;
+                fboH = rotOdd ? cropW : cropH;
+            }
             if (ensureHwFbo(fboW, fboH)) {
                 try { hwRendered = renderRawHw(mHwFbo, fboW, fboH); } catch (Throwable t) { hwRendered = false; }
             }
@@ -475,6 +487,14 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             GLES20.glUniform1f(uBlitCornerRadius, mRoundCorners ? mRoundCornerRadiusPx : 0f);
             GLES20.glUniform2f(uBlitSharpOrigin, sharpLeft, sharpBottom);
             GLES20.glUniform2f(uBlitResolution, sharpWidth, sharpHeight);
+            boolean blitSnapshot = mSnapshotValid && mSnapshotTex != 0 && mSnapshotAlpha > 0.003f;
+            GLES20.glUniform1f(uBlitSnapshotAlpha, blitSnapshot ? mSnapshotAlpha : 0f);
+            if (blitSnapshot) {
+                GLES20.glUniform1i(uBlitSnapshot, 2);
+                GLES20.glActiveTexture(GLES30.GL_TEXTURE2);
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mSnapshotTex);
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+            }
             bindQuadAttributes(mBlitProgram);
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mHwFboTex);
@@ -777,6 +797,15 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private volatile float mRawHwBlack = 64f;
     private volatile float mRawHwWhite = 1023f;
     private volatile float[] mRawHwWB = new float[]{1f, 1f, 1f};
+    private volatile float[] mRawHwNeutral = new float[]{1f, 1f, 1f}; // peaking luma only
+    private float mRawHwRenderScale = 1f; // fused FBO scale vs sharp rect (adaptive later)
+    private int mFusedProgram;
+    private int mFusedFmt = -1;
+    private int mFusedFailCount;
+    private int mFusedDisabledFmt = -1;
+    private int uFusedRaw, uFusedRawSize, uFusedTexSize, uFusedPhase, uFusedBin, uFusedBlack, uFusedWhite,
+            uFusedCCM, uFusedShading, uFusedShadingOn, uFusedShadingGrid, uFusedRot, uFusedMirror,
+            uFusedCropMin, uFusedCropSize, uFusedOutSize, uFusedNeutral, uFusedPeak;
     private volatile float[] mRawHwBlack3 = new float[]{64f, 64f, 64f};
     private volatile float[] mRawHwCCM = new float[]{1,0,0, 0,1,0, 0,0,1};
     private volatile int mRawHwRotationDeg;
@@ -801,7 +830,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private volatile float[] mPendingShading;
     private volatile int mPendingShadingCols, mPendingShadingRows;
     private int mHwFbo, mHwFboTex, mHwFboW, mHwFboH;
-    private int mBlitProgram, uBlitTex, uBlitCornerRadius, uBlitSharpOrigin, uBlitResolution;
+    private int mBlitProgram, uBlitTex, uBlitCornerRadius, uBlitSharpOrigin, uBlitResolution,
+            uBlitSnapshot, uBlitSnapshotAlpha;
     private boolean mHwRendered;
 
     @Override
@@ -825,6 +855,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         mHwFboValid = false; mRenderedConfigVersion = -1; mRawHwTexFmt = -1;
         mRawHwProgram = 0;
         mRawHwProgramFmt = -1;
+        mFusedProgram = 0; mFusedFmt = -1; mFusedFailCount = 0; mFusedDisabledFmt = -1;
         mBlurOesProgram = 0;
         mBlur2dProgram = 0;
         mPanelBlurProgram = 0;
@@ -1264,6 +1295,12 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         mHwConfigVersion++;
     }
 
+    /** Neutral point for fused-pass peaking luma (not applied as WB). */
+    public void setRawHwWhitePoint(float[] neutral) {
+        if (neutral != null && neutral.length >= 3) mRawHwNeutral = neutral.clone();
+        mHwConfigVersion++;
+    }
+
     /** Centre-crop fraction (1/digitalZoom) applied after the aspect crop. */
     public void setRawHwZoomFrac(float frac) {
         mRawHwZoomFrac = Math.max(0.05f, Math.min(1f, frac));
@@ -1334,6 +1371,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             uBlitCornerRadius = GLES20.glGetUniformLocation(mBlitProgram, "uCornerRadius");
             uBlitSharpOrigin = GLES20.glGetUniformLocation(mBlitProgram, "uSharpOrigin");
             uBlitResolution = GLES20.glGetUniformLocation(mBlitProgram, "uResolution");
+            uBlitSnapshot = GLES20.glGetUniformLocation(mBlitProgram, "uSnapshot");
+            uBlitSnapshotAlpha = GLES20.glGetUniformLocation(mBlitProgram, "uSnapshotAlpha");
         }
         return mBlitProgram != 0;
     }
@@ -1406,6 +1445,126 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         return true;
     }
 
+    /** Uploads a pending lens-shading map to TEXTURE1 (shared fused/legacy). GL thread. */
+    private void uploadPendingShading() {
+        float[] shading = mPendingShading;
+        if (shading == null) return;
+        mPendingShading = null;
+        if (mShadingTex == 0) {
+            int[] tex = new int[1];
+            GLES20.glGenTextures(1, tex, 0);
+            mShadingTex = tex[0];
+        }
+        GLES20.glActiveTexture(GLES30.GL_TEXTURE1);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mShadingTex);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+        java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocateDirect(shading.length * 4)
+                .order(java.nio.ByteOrder.nativeOrder());
+        buf.asFloatBuffer().put(shading);
+        buf.position(0);
+        GLES30.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES30.GL_RGBA32F,
+                mPendingShadingCols, mPendingShadingRows, 0,
+                GLES30.GL_RGBA, GLES20.GL_FLOAT, buf);
+    }
+
+    private void disableFusedFor(int fmt) {
+        if (mFusedProgram != 0) {
+            GLES20.glDeleteProgram(mFusedProgram);
+            mFusedProgram = 0;
+        }
+        mFusedDisabledFmt = fmt;
+    }
+
+    private boolean ensureFusedProgram(int fmt) {
+        if (mFusedDisabledFmt == fmt) return false;
+        if (mFusedProgram != 0 && mFusedFmt == fmt) return true;
+        if (mFusedProgram != 0) {
+            GLES20.glDeleteProgram(mFusedProgram);
+            mFusedProgram = 0;
+        }
+        String vs = loadAsset("shaders/preview/vfquad_vs.glsl");
+        String fs = loadAsset("shaders/preview/vfraw_fs.glsl");
+        if (fmt == 2) fs = "#define RAW16 1\n" + fs;
+        mFusedProgram = loadShader(vs, fs);
+        mFusedFmt = fmt;
+        if (mFusedProgram == 0) {
+            if (++mFusedFailCount >= 3) mFusedDisabledFmt = fmt;
+            return false;
+        }
+        uFusedRaw = GLES20.glGetUniformLocation(mFusedProgram, "uRaw");
+        uFusedRawSize = GLES20.glGetUniformLocation(mFusedProgram, "uRawSize");
+        uFusedTexSize = GLES20.glGetUniformLocation(mFusedProgram, "uTexSize");
+        uFusedPhase = GLES20.glGetUniformLocation(mFusedProgram, "uPhase");
+        uFusedBin = GLES20.glGetUniformLocation(mFusedProgram, "uBin");
+        uFusedBlack = GLES20.glGetUniformLocation(mFusedProgram, "uBlack");
+        uFusedWhite = GLES20.glGetUniformLocation(mFusedProgram, "uWhite");
+        uFusedCCM = GLES20.glGetUniformLocation(mFusedProgram, "uCCM");
+        uFusedShading = GLES20.glGetUniformLocation(mFusedProgram, "uShading");
+        uFusedShadingOn = GLES20.glGetUniformLocation(mFusedProgram, "uShadingOn");
+        uFusedShadingGrid = GLES20.glGetUniformLocation(mFusedProgram, "uShadingGrid");
+        uFusedRot = GLES20.glGetUniformLocation(mFusedProgram, "uRot");
+        uFusedMirror = GLES20.glGetUniformLocation(mFusedProgram, "uMirror");
+        uFusedCropMin = GLES20.glGetUniformLocation(mFusedProgram, "uCropMin");
+        uFusedCropSize = GLES20.glGetUniformLocation(mFusedProgram, "uCropSize");
+        uFusedOutSize = GLES20.glGetUniformLocation(mFusedProgram, "uOutSize");
+        uFusedNeutral = GLES20.glGetUniformLocation(mFusedProgram, "uNeutral");
+        uFusedPeak = GLES20.glGetUniformLocation(mFusedProgram, "uPeak");
+        return true;
+    }
+
+    /** Single-pass fused render into the display-res target FBO. GL thread. */
+    private boolean renderFusedPass(int targetFbo, int vw, int vh, int fmt) {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, targetFbo);
+        GLES20.glViewport(0, 0, vw, vh);
+        GLES20.glDisable(GLES20.GL_BLEND);
+        GLES20.glUseProgram(mFusedProgram);
+        uploadPendingShading();
+        GLES20.glUniform1i(uFusedRaw, 0);
+        GLES20.glUniform2f(uFusedRawSize, mPendingHwW, mPendingHwH);
+        float texW = fmt == 2 ? mPendingHwW : mPendingHwW * 1.25f;
+        GLES20.glUniform2f(uFusedTexSize, texW, mPendingHwH);
+        GLES20.glUniform1i(uFusedPhase, mRawHwPhase);
+        GLES20.glUniform1i(uFusedBin, Math.max(1, mRawHwBin));
+        float[] blk3 = mRawHwBlack3;
+        GLES20.glUniform3f(uFusedBlack, blk3[0], blk3[1], blk3[2]);
+        GLES20.glUniform1f(uFusedWhite, mRawHwWhite);
+        if (uFusedCCM >= 0) GLES20.glUniformMatrix3fv(uFusedCCM, 1, false, mRawHwCCM, 0);
+        GLES20.glUniform1i(uFusedRot, (mRawHwRotationDeg / 90) & 3);
+        GLES20.glUniform1f(uFusedMirror, mMirrorPreview ? 1f : 0f);
+        float cropMinX = (mPendingHwW - mPendingHwW * mHwCropFracX) * 0.5f;
+        float cropMinY = (mPendingHwH - mPendingHwH * mHwCropFracY) * 0.5f;
+        GLES20.glUniform2f(uFusedCropMin, cropMinX, cropMinY);
+        GLES20.glUniform2f(uFusedCropSize, mPendingHwW * mHwCropFracX, mPendingHwH * mHwCropFracY);
+        GLES20.glUniform2f(uFusedOutSize, vw, vh);
+        float[] neutral = mRawHwNeutral;
+        GLES20.glUniform3f(uFusedNeutral, neutral[0], neutral[1], neutral[2]);
+        GLES20.glUniform1f(uFusedPeak, getPeakEnabled());
+        if (mShadingTex != 0) {
+            GLES20.glUniform1f(uFusedShadingOn, 1f);
+            GLES20.glUniform2f(uFusedShadingGrid, mPendingShadingCols, mPendingShadingRows);
+        } else {
+            GLES20.glUniform1f(uFusedShadingOn, 0f);
+        }
+        if (uFusedShading >= 0) GLES20.glUniform1i(uFusedShading, 1);
+        bindQuadAttributes(mFusedProgram);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mRawHwTex);
+        GLES20.glActiveTexture(GLES30.GL_TEXTURE1);
+        if (mShadingTex != 0) GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mShadingTex);
+        if (mShadingTex == 0 && uFusedShadingOn >= 0) {
+            // No shading texture: sampler would read stale unit-1 binding; the
+            // shader short-circuits on uShadingOn before sampling, but keep the
+            // binding deterministic anyway.
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mRawHwTex);
+        }
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
+        return true;
+    }
+
     private boolean renderRawHw(int targetFbo, int vw, int vh) {
         long t0 = System.nanoTime();
         boolean consumedNew = false;
@@ -1448,6 +1607,20 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         int bin = Math.max(1, mRawHwBin);
         int macroW = Math.max(2, mPendingHwW / bin);
         int macroH = Math.max(2, mPendingHwH / bin);
+        // Fused single-pass at display resolution when the program builds;
+        // the legacy two-pass path below remains the fallback.
+        if (ensureFusedProgram(fmt)) {
+            try {
+                if (renderFusedPass(targetFbo, vw, vh, fmt)) {
+                    mHwFboValid = true;
+                    mRenderedConfigVersion = mHwConfigVersion;
+                    return true;
+                }
+            } catch (Throwable t) {
+                android.util.Log.w("RawVf", "fused pass failed, falling back to two-pass", t);
+                disableFusedFor(fmt);
+            }
+        }
         if (!ensureBayerFbo(macroW, macroH)) return false;
         if (!ensureReduceProgram(fmt) || !ensureDemosaicProgram()) return false;
         // Pass 1: RAW -> Bayer (macro res) into mBayerFbo.
@@ -1481,28 +1654,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         if (uVfCCM >= 0) GLES20.glUniformMatrix3fv(uVfCCM, 1, false, mRawHwCCM, 0);
         GLES20.glUniform1i(uVfRot, (mRawHwRotationDeg / 90) & 3);
         GLES20.glUniform1f(uVfMirror, mMirrorPreview ? 1f : 0f);
-        float[] shading = mPendingShading;
-        if (shading != null) {
-            mPendingShading = null;
-            if (mShadingTex == 0) {
-                int[] tex = new int[1];
-                GLES20.glGenTextures(1, tex, 0);
-                mShadingTex = tex[0];
-            }
-            GLES20.glActiveTexture(GLES30.GL_TEXTURE1);
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mShadingTex);
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST);
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST);
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
-            java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocateDirect(shading.length * 4)
-                    .order(java.nio.ByteOrder.nativeOrder());
-            buf.asFloatBuffer().put(shading);
-            buf.position(0);
-            GLES30.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES30.GL_RGBA32F,
-                    mPendingShadingCols, mPendingShadingRows, 0,
-                    GLES30.GL_RGBA, GLES20.GL_FLOAT, buf);
-        }
+        uploadPendingShading();
         if (mShadingTex != 0) {
             GLES20.glUniform1f(uVfShadingOn, 1f);
             GLES20.glUniform2f(uVfShadingGrid, mPendingShadingCols, mPendingShadingRows);
