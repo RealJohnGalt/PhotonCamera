@@ -1287,13 +1287,21 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 }
                 if (isoNow > 0) mRawVfHistIso = isoNow;
                 double noiseO = rawVfNoiseO();
+                // ABLC sigma must describe the *histogram's* noise, not the
+                // single frame's: the 256x192 readback is block-averaged
+                // (~16x linear) and EMA-averaged over ~6 frames, so its
+                // effective sigma is far below the merged-frame sigma.
+                // Passing merged sigma over-subtracts blacks (p1 ~5 vs
+                // still ~17 on tripod A/B). Scale by the EMA factor here
+                // (block averaging folded in, conservative 6x total).
+                double ablcNoiseO = noiseO / 6.0;
                 RawVfExposureCurve.Histograms hs0 = RawVfExposureCurve.buildHistograms(
-                        copy, w, h, wp, noiseO, t);
+                        copy, w, h, wp, ablcNoiseO, t);
                 if (mRawVfHistSmooth == null || mRawVfHistSmooth.length != hs0.hist.length) {
                     mRawVfHistSmooth = hs0.hist.clone();
                 } else {
                     for (int i = 0; i < hs0.hist.length; i++) {
-                        mRawVfHistSmooth[i] = mRawVfHistSmooth[i] * 0.7f + hs0.hist[i] * 0.3f;
+                        mRawVfHistSmooth[i] = mRawVfHistSmooth[i] * 0.85f + hs0.hist[i] * 0.15f;
                     }
                 }
                 if (hs0.ablcHist != null) {
@@ -1301,7 +1309,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                         mRawVfAblcSmooth = hs0.ablcHist.clone();
                     } else {
                         for (int i = 0; i < hs0.ablcHist.length; i++) {
-                            mRawVfAblcSmooth[i] = mRawVfAblcSmooth[i] * 0.7f + hs0.ablcHist[i] * 0.3f;
+                            mRawVfAblcSmooth[i] = mRawVfAblcSmooth[i] * 0.85f + hs0.ablcHist[i] * 0.15f;
                         }
                     }
                 } else {
@@ -1310,7 +1318,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 RawVfExposureCurve.Histograms hs = new RawVfExposureCurve.Histograms(
                         mRawVfHistSmooth, mRawVfAblcSmooth, hs0.n, hs0.ab);
                 RawVfExposureCurve.Result r = RawVfExposureCurve.evaluate(
-                        hs, wp, rawVfNoiseVariance(), noiseO, t);
+                        hs, wp, rawVfNoiseVariance(), ablcNoiseO, t);
                 // Temporal median of raw awp estimates (~1 s window), then
                 // clamp [1,4]: replaces the old hard <=2 clamp that biased
                 // the finder bright whenever stills' awp exceeded 2.
@@ -1342,14 +1350,26 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     }
 
     /** Noise variance as stills AutoExposureCurve uses it (noiseS*.5 + noiseO). */
-    /** {noiseS, noiseO} from the finder params' noise model, or null. */
+    /** {noiseS, noiseO} single-frame (baseModel) from the finder params, or null. */
     private double[] rawVfNoiseModel() {
         try {
-            if (mRawVfParams != null && mRawVfParams.noiseModeler != null
-                    && mRawVfParams.noiseModeler.computeModel != null) {
+            if (mRawVfParams != null && mRawVfParams.noiseModeler != null) {
+                // baseModel (pre-stacking) rather than computeModel: the
+                // stacking divisor in the snapshot depends on whether
+                // FrameNumberSelector was seeded when it was built, which
+                // made the curve variance seeding-dependent (too small when
+                // seeded → gain cap too high → finder brighter than stills;
+                // removing the divisor entirely overshot when unseeded).
+                // Callers divide by the burst frame count explicitly.
+                android.util.Pair<Double, Double>[] model =
+                        mRawVfParams.noiseModeler.baseModel != null
+                                && mRawVfParams.noiseModeler.baseModel.length > 0
+                        ? mRawVfParams.noiseModeler.baseModel
+                        : mRawVfParams.noiseModeler.computeModel;
+                if (model == null) return null;
                 double slope = 0, offset = 0;
                 int cnt = 0;
-                for (android.util.Pair<Double, Double> pr : mRawVfParams.noiseModeler.computeModel) {
+                for (android.util.Pair<Double, Double> pr : model) {
                     if (pr == null || pr.first == null || pr.second == null) continue;
                     // A non-finite pair (e.g. stacking model built before
                     // FrameNumberSelector seeded its frame count) must not
@@ -1372,22 +1392,36 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         return null;
     }
 
+    /** Burst frame divisor matching stills' stacking (NoiseModeler) divisor. */
+    private int rawVfFrameDivisor() {
+        try {
+            return Math.max(1, PhotonCamera.getSettings().getActiveFrameCount());
+        } catch (Exception ignored) {
+            return 1;
+        }
+    }
+
     private double rawVfNoiseVariance() {
         double[] m = rawVfNoiseModel();
         if (m == null) return 0.001;
-        // Stills build the curve from the merged burst (variance reduced
-        // ~frameCount-fold); mirror that here so the finder's gain cap
-        // matches output in low light. Divisor capped at 8.
-        int frames = 1;
-        try {
-            frames = Math.max(1, Math.min(8, PhotonCamera.getSettings().getActiveFrameCount()));
-        } catch (Exception ignored) {}
-        return Math.max(m[0] * 0.5 + m[1], 1e-9) / frames;
+        // Stills feed AutoExposureCurve the stacking variance
+        // (base / burstFrames, via computeModel at capture time). Mirror
+        // with baseModel / activeFrameCount here — deterministic regardless
+        // of snapshot seeding (the previous computeModel-based version
+        // double-divided when seeded, brightening the finder, and removing
+        // the division entirely overshot when unseeded).
+        return Math.max(m[0] * 0.5 + m[1], 1e-9) / rawVfFrameDivisor();
     }
 
     private double rawVfNoiseO() {
         double[] m = rawVfNoiseModel();
-        return m == null ? 0.001 : Math.max(m[1], 1e-12);
+        if (m == null) return 0.001;
+        // ABLC noise term at merged-burst equivalent sigma: stills ABLC
+        // caps subtraction at ~4*sigma_merged; passing single-frame sigma
+        // made the finder cap ~sqrt(frames)x larger, over-subtracting
+        // blacks (tripod A/B: VF p1 ~5 vs still ~17). The EMA-averaged
+        // finder histogram's own noise is within ~1.5x of sigma_merged.
+        return Math.max(m[1], 1e-12) / rawVfFrameDivisor();
     }
 
     /** Pushes the tone snapshot (incl. HSV/LUT textures when changed) to the fused pass. */
@@ -1430,6 +1464,23 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 }
                 // Shadow denoise-lite strength from the same noise term:
                 // off at low ISO, ramping with single-frame noise sigma.
+                // Stills residual black floor: accurate pattern-black
+                // subtraction crushes the finder floor to digital zero,
+                // while stills retain ~13-15 DN at ISO 6400 (ABLC residual
+                // + denoise grain, scaling with sigma_merged). Add back a
+                // sigma-scaled floorhead (empirical ~5 sigma_merged lands
+                // post-curve near the stills floor; vanishes at low ISO).
+                // Push every tone push.
+                {
+                    float[] wpF = mRawVfParams != null && mRawVfParams.whitePoint != null
+                            && mRawVfParams.whitePoint.length >= 3
+                            ? mRawVfParams.whitePoint : new float[]{1f, 1f, 1f};
+                    double sigM = Math.sqrt(Math.max(nO, 0.0));
+                    mTextureView.setRawHwBlackFloor(new float[]{
+                            (float) (5.0 * sigM * wpF[0]),
+                            (float) (5.0 * sigM * wpF[1]),
+                            (float) (5.0 * sigM * wpF[2])});
+                }
                 float dAmt = (float) Math.max(0.0, Math.min(0.85, sig0 * 30.0 - 0.15));
                 float dSig = (float) Math.max(0.02, Math.min(0.18, sig0 * 3.0));
                 if (Math.abs(dAmt - mLastDenoiseAmt) > 0.01f) {

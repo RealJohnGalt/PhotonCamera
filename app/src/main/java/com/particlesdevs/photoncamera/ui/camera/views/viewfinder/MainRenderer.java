@@ -880,7 +880,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private int mLinearNextSlot;
     private long mLastLinearMs;
     private int mRawHwSlowWindows, mRawHwFastWindows;
-    private static final int LINEAR_W = 256, LINEAR_H = 192;
+    private static final int LINEAR_W = 512, LINEAR_H = 384;
     private int uFusedRaw, uFusedRawSize, uFusedTexSize, uFusedPhase, uFusedBin, uFusedBlack, uFusedWhite,
             uFusedCCM, uFusedShading, uFusedShadingOn, uFusedShadingGrid, uFusedRot, uFusedMirror,
             uFusedCropCenter, uFusedCropSize, uFusedOutSize, uFusedNeutral, uFusedPeak;
@@ -898,6 +898,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private volatile float mAdaptiveWhitePoint = 1f;
     private final float[] mBlackAdj = new float[3]; // ABLC offsets, raw domain
     private int uFusedBlackAdj;
+    private int uFusedBlackFloor;
+    private volatile float[] mBlackFloor = new float[]{0f, 0f, 0f};
     private int uFusedToneModel, uFusedExposureCurve, uFusedExposureOn, uFusedAdaptiveWP,
             uFusedSaturation, uFusedContrast, uFusedShadows, uFusedBaseContrast, uFusedHighlightRange,
             uFusedTonemapX, uFusedToneMapCoeffs, uFusedSaturationRed,
@@ -1521,6 +1523,14 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         mLlfEps = Math.max(1f / 4096f, Math.min(0.015f, eps));
     }
 
+    /** Stills-ABLC residual black floor (raw domain, per channel). */
+    public void setRawHwBlackFloor(float[] floor3) {
+        if (floor3 != null && floor3.length >= 3) {
+            mBlackFloor = new float[]{
+                    Math.max(0f, floor3[0]), Math.max(0f, floor3[1]), Math.max(0f, floor3[2])};
+        }
+    }
+
     public void setRawHwLlf(boolean enabled, float[] lut512x24) {
         mLlfEnabled = enabled;
         if (enabled && lut512x24 != null && lut512x24.length >= 512 * 24
@@ -2064,6 +2074,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         uFusedExposureOn = GLES20.glGetUniformLocation(mFusedProgram, "uExposureOn");
         uFusedAdaptiveWP = GLES20.glGetUniformLocation(mFusedProgram, "uAdaptiveWhitePoint");
         uFusedBlackAdj = GLES20.glGetUniformLocation(mFusedProgram, "uBlackAdj");
+        uFusedBlackFloor = GLES20.glGetUniformLocation(mFusedProgram, "uBlackFloor");
         uFusedSaturation = GLES20.glGetUniformLocation(mFusedProgram, "uSaturation");
         uFusedContrast = GLES20.glGetUniformLocation(mFusedProgram, "uContrast");
         uFusedShadows = GLES20.glGetUniformLocation(mFusedProgram, "uShadows");
@@ -2206,6 +2217,10 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         GLES20.glUniform1f(uFusedExposureOn, mToneModel != 0 ? mExposureOn : 0f);
         GLES20.glUniform1f(uFusedAdaptiveWP, mAdaptiveWhitePoint);
         GLES20.glUniform3f(uFusedBlackAdj, mBlackAdj[0], mBlackAdj[1], mBlackAdj[2]);
+        if (uFusedBlackFloor >= 0) {
+            float[] bf = mBlackFloor;
+            GLES20.glUniform3f(uFusedBlackFloor, bf[0], bf[1], bf[2]);
+        }
         GLES20.glUniform1f(uFusedSaturation, mToneSaturation);
         GLES20.glUniform1f(uFusedContrast, mToneContrast);
         GLES20.glUniform1f(uFusedShadows, mToneShadows);
