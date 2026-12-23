@@ -169,6 +169,19 @@ vec3 hsv2rgb(vec3 c) {
     vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
     return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
 }
+// Hue-preserving highlight desaturation: above the knee, roll lower
+// channels toward the max channel (preserved exactly) so clipped
+// speculars go white instead of pink/magenta. Mirrors the stills
+// desaturateHighlights phase-1 shape (stills reach the same place via
+// opposed reconstruction; the finder has no reconstruction pass).
+vec3 desatHighlights(vec3 rgb) {
+    float mx = max(rgb.r, max(rgb.g, rgb.b));
+    if (mx <= 0.85) return rgb;
+    float s = smoothstep(0.85, 1.0, min(mx, 1.0));
+    float amt = pow(s, 2.0) * 0.6;
+    return mix(rgb / mx, vec3(1.0), amt) * mx;
+}
+
 vec3 applyHsv(vec3 rgb) {
     if (uHsvOn < 0.5) return rgb;
     vec3 h = rgb2hsl(rgb);
@@ -339,7 +352,7 @@ void main() {
     col = uCCM * col;
     vec3 toned;
     if (uToneModel == 2) {
-        toned = applyHsv(col);
+        toned = desatHighlights(applyHsv(col));
         float gv = max(gainsVal * uHighlightRange, 1.0);
         toned = clamp(reinhardExt(clamp(toned, 0.0, 1.0) * gv, gv), 0.0, 1.0);
         toned = gammaEncode0(toned);
@@ -347,7 +360,7 @@ void main() {
                 + mix(uContrast + uShadows, uContrast, dot(toned, vec3(0.299, 0.587, 0.114))));
         toned = clamp(saturateOem(toned, uSaturation), 0.0, 1.0);
     } else if (uToneModel == 1) {
-        toned = applyHsv(col);
+        toned = desatHighlights(applyHsv(col));
         float gv = max(gainsVal, 1e-4);
         toned = clamp(toned, 0.0, 1.0);
         toned = clamp(reinhardExt(toned * gv, max(1.0, gv)), 0.0, 1.0);
@@ -361,7 +374,7 @@ void main() {
         toned = clamp(toned, 0.0, 1.0);
         if (uLutOn > 0.5) toned = postlookup(toned);
     } else {
-        toned = gammaEncode0(clamp(col, 0.0, 1.0));
+        toned = gammaEncode0(clamp(desatHighlights(col), 0.0, 1.0));
     }
     col = toned;
     if (uPeak > 0.5) {
