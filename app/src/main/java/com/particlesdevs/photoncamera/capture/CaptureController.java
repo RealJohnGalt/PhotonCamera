@@ -816,6 +816,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         // HAL quad correction only matters when the HAL surface is presented.
         mTextureView.setQuadColorFix(quad && !rawActive, quad ? quadColorFixMatrix(eff) : null);
         int[] phaseBin = rawActive ? resolveRawVfPhaseBin(eff) : null;
+        // This reset pushes default gains; invalidate the feed's config key
+        // so the next feed re-pushes WB/CCM/black instead of trusting the
+        // stale key (previously the finder stayed in the reset state until
+        // WB drifted — visible as a tint that cleared only after capture).
+        mQuadVfCfgKey = null;
         if (phaseBin != null) {
             // Defaults here; feedRawViewfinder pushes format-exact levels/WB per frame.
             mTextureView.setRawHwViewfinder(true, phaseBin[0],
@@ -923,12 +928,12 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             }
         } catch (Exception ignored) {
         }
-        // Quad-only residual vs binned HAL reference (measured on LYT808 RGGB).
-        if (quad && shaderFmt == 2) {
-            wb[0] *= 0.84f;
-            wb[1] *= 1.90f;
-            wb[2] *= 1.04f;
-        }
+        // NOTE: WB is applied exactly once, via the CCM (the neutral-point
+        // diagonal D is baked into sensorToProPhoto by interpolateColor,
+        // mirroring stills where Bayer2Float's /WP and Initial's *WP cancel).
+        // Pass-1 gains stay {1,1,1}: applying wb here as well double-applies
+        // WB and tints the finder (the old quad residual factors compensated
+        // that double application on LYT808 and are dropped with it).
         float zoomFrac = rawVfZoomFrac();
         if (Math.abs(zoomFrac - mLastVfZoomFrac) > 0.001f) {
             mLastVfZoomFrac = zoomFrac;
@@ -940,7 +945,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         if (!cfgKey.equals(mQuadVfCfgKey)) {
             mQuadVfCfgKey = cfgKey;
             float wht = shaderFmt == 2 ? rawVfWhiteLevel() : 1023f;
-            mTextureView.setRawHwViewfinder(true, phase, 64f, wht, wb, rotationDeg, bin);
+            mTextureView.setRawHwViewfinder(true, phase, 64f, wht, new float[]{1f, 1f, 1f}, rotationDeg, bin);
             mTextureView.setRawQuadHwColor(rawVfBlack3(phase),
                     rawVfCcm(neutral));
         }
