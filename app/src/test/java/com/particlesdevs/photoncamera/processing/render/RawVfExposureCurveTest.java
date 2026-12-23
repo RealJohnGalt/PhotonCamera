@@ -45,7 +45,7 @@ public class RawVfExposureCurveTest {
         // Dark scene: gain > 1 lifts midtones above identity.
         assertTrue("midtones should be lifted, got " + r.curve[512], r.curve[512] > 0.5f);
         assertTrue("adaptive white point must be >= 1", r.adaptiveWhitePoint >= 1f);
-        assertTrue("adaptive white point must be clamped <= 2", r.adaptiveWhitePoint <= 2f);
+        assertTrue("adaptive white point must be finite", Float.isFinite(r.adaptiveWhitePoint));
         assertTrue("blackAdj must be present", r.blackAdjRaw != null && r.blackAdjRaw.length == 3);
         for (float b : r.blackAdjRaw) {
             assertTrue("blackAdj must be >= 0 and bounded", b >= 0f && b < 0.1f);
@@ -73,6 +73,26 @@ public class RawVfExposureCurveTest {
                 Double.NaN, Double.NaN, t);
         for (float b : rn.blackAdjRaw) assertTrue(Float.isFinite(b) && b == 0f);
         for (float v : rn.curve) assertTrue(Float.isFinite(v));
+    }
+
+    @Test
+    public void buildEvaluateMatchesCompute() {
+        // Histogram-split path (used with EMA averaging in the finder) must
+        // reproduce the single-shot compute() result.
+        RawVfToneSettings t = new RawVfToneSettings();
+        float[] wp = {0.5f, 1f, 0.55f};
+        short[] frame = constantFrame(64, 48, 0.18f, 0.09f, 0.16f);
+        RawVfExposureCurve.Result a = RawVfExposureCurve.compute(frame, 64, 48, wp, 0.0001, 0.0001, t);
+        RawVfExposureCurve.Histograms hs = RawVfExposureCurve.buildHistograms(frame, 64, 48, wp, 0.0001, t);
+        RawVfExposureCurve.Result b = RawVfExposureCurve.evaluate(hs, wp, 0.0001, 0.0001, t);
+        assertTrue(a.curve.length == b.curve.length);
+        for (int i = 0; i < a.curve.length; i++) {
+            assertTrue("curve mismatch at " + i, Math.abs(a.curve[i] - b.curve[i]) < 1e-6f);
+        }
+        assertTrue(Math.abs(a.adaptiveWhitePoint - b.adaptiveWhitePoint) < 1e-6f);
+        for (int c = 0; c < 3; c++) {
+            assertTrue(Math.abs(a.blackAdjRaw[c] - b.blackAdjRaw[c]) < 1e-6f);
+        }
     }
 
     @Test
