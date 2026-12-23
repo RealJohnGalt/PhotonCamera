@@ -220,9 +220,11 @@ public class GLPreview extends GLSurfaceView {
         }
     }
 
-    public void setRawHwShadingMean(float mean) {
+    /** Pinch-focus point (sensor UV) for the RAW zoom crop centre. */
+    public void setRawHwFocus(float focusX, float focusY) {
         if (mRenderer != null) {
-            queueEvent(() -> mRenderer.setRawHwShadingMean(mean));
+            queueEvent(() -> mRenderer.setRawHwFocus(focusX, focusY));
+            requestRender();
         }
     }
 

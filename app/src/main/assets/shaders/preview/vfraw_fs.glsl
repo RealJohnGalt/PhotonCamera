@@ -2,9 +2,8 @@ precision highp float;
 // Fused RAW viewfinder pass at display resolution: unpack + footprint
 // area demosaic/downsample (box accumulation per channel; the quad 2x2
 // bin is absorbed by the accumulation) or point bilinear demosaic when
-// zoomed in, then lens shading + CCM + fixed ACES tonemap (the stills
-// tone trunk replaces ACES in the tone-parity step). Fallback: the
-// legacy two-pass vfquad path runs when this program fails to build.
+// zoomed in, then lens shading + CCM + the stills tone trunk. Fallback:
+// the legacy two-pass vfquad path runs when this program fails to build.
 #ifdef RAW16
 precision mediump usampler2D;
 uniform usampler2D uRaw;
@@ -24,7 +23,7 @@ uniform float uShadingOn;
 uniform vec2 uShadingGrid;
 uniform int uRot;            // 0..3 quarter-turns: display uv -> sensor uv
 uniform float uMirror;
-uniform vec2 uCropMin;       // crop rect origin, raw px
+uniform vec2 uCropCenter;    // crop rect centre, raw px (pinch focus, clamped)
 uniform vec2 uCropSize;      // crop rect size, raw px
 uniform vec2 uOutSize;       // output (FBO) pixel dimensions
 uniform vec3 uNeutral;       // neutral point (peaking luma + B2F-domain exposure)
@@ -42,7 +41,6 @@ uniform float uHighlightRange;
 uniform vec3 uTonemapX;
 uniform vec4 uToneMapCoeffs;
 uniform float uSaturationRed;
-uniform float uGainsVal;     // mean lens-shading gain (Reinhard white point)
 uniform sampler2D uHSVMap;
 uniform float uHsvOn;
 uniform sampler2D uPostLut;
@@ -234,7 +232,7 @@ void main() {
     if (uMirror > 0.5) suv.x = -suv.x;
     suv += 0.5;
 
-    vec2 center = uCropMin + suv * uCropSize;
+    vec2 center = uCropCenter + (suv - 0.5) * uCropSize;
     vec2 fp = uCropSize / max(uOutSize, vec2(1.0));
     vec3 col;
     float peakDiff = 0.0;
@@ -314,7 +312,12 @@ void main() {
         }
     }
 
-    col *= shadingGain(center / uRawSize);
+    // Lens shading uploaded unnormalized (stills parity): values use the
+    // per-pixel mean-normalized gains (Bayer2Float), while the Reinhard
+    // white point in the tone trunk uses the unnormalized mean (Initial).
+    vec3 sg = shadingGain(center / uRawSize);
+    float gainsVal = max((sg.r + sg.g + sg.b) / 3.0, 1e-4);
+    col *= sg / gainsVal;
 #ifdef OUTPUT_LINEAR
     // B2F-domain linear RGB (raw/WP) for the exposure-curve histogram.
     Output = vec4(col / max(uNeutral, vec3(1e-4)), 1.0);
@@ -331,7 +334,7 @@ void main() {
     vec3 toned;
     if (uToneModel == 2) {
         toned = applyHsv(col);
-        float gv = max(uGainsVal * uHighlightRange, 1.0);
+        float gv = max(gainsVal * uHighlightRange, 1.0);
         toned = clamp(reinhardExt(clamp(toned, 0.0, 1.0) * gv, gv), 0.0, 1.0);
         toned = gammaEncode0(toned);
         toned = contrastSin(toned, uBaseContrast
@@ -339,7 +342,7 @@ void main() {
         toned = clamp(saturateOem(toned, uSaturation), 0.0, 1.0);
     } else if (uToneModel == 1) {
         toned = applyHsv(col);
-        float gv = max(uGainsVal, 1e-4);
+        float gv = max(gainsVal, 1e-4);
         toned = clamp(toned, 0.0, 1.0);
         toned = clamp(reinhardExt(toned * gv, max(1.0, gv)), 0.0, 1.0);
         toned = gammaEncode0(toned);

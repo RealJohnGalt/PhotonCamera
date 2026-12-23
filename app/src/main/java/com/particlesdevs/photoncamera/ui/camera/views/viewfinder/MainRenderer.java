@@ -449,7 +449,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         mHwRendered = hwRendered;
         if (hwRendered && mLinearCallback != null && mToneModel != 0 && mFusedProgram != 0) {
             long nowMs = System.currentTimeMillis();
-            if (nowMs - mLastLinearMs > 200) {
+            if (nowMs - mLastLinearMs > 100) {
                 mLastLinearMs = nowMs;
                 try { runLinearAnalysis(); } catch (Throwable t) {
                     android.util.Log.w("RawVf", "linear analysis failed", t);
@@ -831,7 +831,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private static final int LINEAR_W = 256, LINEAR_H = 192;
     private int uFusedRaw, uFusedRawSize, uFusedTexSize, uFusedPhase, uFusedBin, uFusedBlack, uFusedWhite,
             uFusedCCM, uFusedShading, uFusedShadingOn, uFusedShadingGrid, uFusedRot, uFusedMirror,
-            uFusedCropMin, uFusedCropSize, uFusedOutSize, uFusedNeutral, uFusedPeak;
+            uFusedCropCenter, uFusedCropSize, uFusedOutSize, uFusedNeutral, uFusedPeak;
     // Tone trunk state (fused pass only; legacy two-pass keeps ACES).
     private volatile int mToneModel = 1;
     private volatile float mToneSaturation = 1f, mToneContrast, mToneShadows;
@@ -839,12 +839,12 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private volatile float mTonemapX1, mTonemapX2 = 2.125f, mTonemapX3 = -1.333f;
     private volatile float mToneSaturationRed = 1f;
     private volatile float[] mToneMapCoeffs = new float[]{0f, 2.625f, 0.5f, 0f};
-    private volatile float mGainsVal = 1f;
+    private volatile float mRawHwFocusX = 0.5f, mRawHwFocusY = 0.5f; // pinch focus, sensor UV
     private volatile float mExposureOn;
     private volatile float mAdaptiveWhitePoint = 1f;
     private int uFusedToneModel, uFusedExposureCurve, uFusedExposureOn, uFusedAdaptiveWP,
             uFusedSaturation, uFusedContrast, uFusedShadows, uFusedBaseContrast, uFusedHighlightRange,
-            uFusedTonemapX, uFusedToneMapCoeffs, uFusedSaturationRed, uFusedGainsVal,
+            uFusedTonemapX, uFusedToneMapCoeffs, uFusedSaturationRed,
             uFusedHSVMap, uFusedHsvOn, uFusedPostLut, uFusedLutOn, uFusedPostLutSize, uFusedPostLutTiles;
     private int mCurveTex, mHsvTex, mLutTex;
     private volatile float[] mPendingHsv;
@@ -866,7 +866,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private int mBayerFbo, mBayerTex, mBayerW, mBayerH;
     private int mReduceProgram, mReduceFmt = -1;
     private int uRedRaw, uRedRawSize, uRedTexSize, uRedPhase, uRedBlack, uRedWhite, uRedWB, uRedBin;
-    private int uVfBayer, uVfBayerSize, uVfCropFrac;
+    private int uVfBayer, uVfBayerSize, uVfCropFrac, uVfCropCenterUv;
     private volatile int mHwConfigVersion;
     private int mRenderedConfigVersion = -1;
     private boolean mHwFboValid;
@@ -1371,9 +1371,11 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         mHwConfigVersion++;
     }
 
-    /** Mean lens-shading gain scalar for the Reinhard white point. */
-    public void setRawHwShadingMean(float mean) {
-        mGainsVal = Math.max(1e-3f, mean);
+    /** Pinch-focus point (sensor UV) for the zoom crop centre. */
+    public void setRawHwFocus(float focusX, float focusY) {
+        mRawHwFocusX = Math.max(0f, Math.min(1f, focusX));
+        mRawHwFocusY = Math.max(0f, Math.min(1f, focusY));
+        mHwConfigVersion++;
     }
 
     /** DCP hue/saturation map (RGB float texels); uploaded on the GL thread. */
@@ -1510,6 +1512,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         uVfBayer = GLES20.glGetUniformLocation(mRawHwProgram, "uBayer");
         uVfBayerSize = GLES20.glGetUniformLocation(mRawHwProgram, "uBayerSize");
         uVfCropFrac = GLES20.glGetUniformLocation(mRawHwProgram, "uCropFrac");
+        uVfCropCenterUv = GLES20.glGetUniformLocation(mRawHwProgram, "uCropCenterUv");
         uVfPhase = GLES20.glGetUniformLocation(mRawHwProgram, "uQuadPhase");
         uVfCCM = GLES20.glGetUniformLocation(mRawHwProgram, "uCCM");
         uVfShading = GLES20.glGetUniformLocation(mRawHwProgram, "uShading");
@@ -1609,7 +1612,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         uFusedShadingGrid = GLES20.glGetUniformLocation(mFusedProgram, "uShadingGrid");
         uFusedRot = GLES20.glGetUniformLocation(mFusedProgram, "uRot");
         uFusedMirror = GLES20.glGetUniformLocation(mFusedProgram, "uMirror");
-        uFusedCropMin = GLES20.glGetUniformLocation(mFusedProgram, "uCropMin");
+        uFusedCropCenter = GLES20.glGetUniformLocation(mFusedProgram, "uCropCenter");
         uFusedCropSize = GLES20.glGetUniformLocation(mFusedProgram, "uCropSize");
         uFusedOutSize = GLES20.glGetUniformLocation(mFusedProgram, "uOutSize");
         uFusedNeutral = GLES20.glGetUniformLocation(mFusedProgram, "uNeutral");
@@ -1626,7 +1629,6 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         uFusedTonemapX = GLES20.glGetUniformLocation(mFusedProgram, "uTonemapX");
         uFusedToneMapCoeffs = GLES20.glGetUniformLocation(mFusedProgram, "uToneMapCoeffs");
         uFusedSaturationRed = GLES20.glGetUniformLocation(mFusedProgram, "uSaturationRed");
-        uFusedGainsVal = GLES20.glGetUniformLocation(mFusedProgram, "uGainsVal");
         uFusedHSVMap = GLES20.glGetUniformLocation(mFusedProgram, "uHSVMap");
         uFusedHsvOn = GLES20.glGetUniformLocation(mFusedProgram, "uHsvOn");
         uFusedPostLut = GLES20.glGetUniformLocation(mFusedProgram, "uPostLut");
@@ -1746,9 +1748,11 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         if (uFusedCCM >= 0) GLES20.glUniformMatrix3fv(uFusedCCM, 1, false, mRawHwCCM, 0);
         GLES20.glUniform1i(uFusedRot, (mRawHwRotationDeg / 90) & 3);
         GLES20.glUniform1f(uFusedMirror, mMirrorPreview ? 1f : 0f);
-        float cropMinX = (mPendingHwW - mPendingHwW * mHwCropFracX) * 0.5f;
-        float cropMinY = (mPendingHwH - mPendingHwH * mHwCropFracY) * 0.5f;
-        GLES20.glUniform2f(uFusedCropMin, cropMinX, cropMinY);
+        float cropWpx = mPendingHwW * mHwCropFracX;
+        float cropHpx = mPendingHwH * mHwCropFracY;
+        float ccx = Math.max(cropWpx * 0.5f, Math.min(mPendingHwW - cropWpx * 0.5f, mRawHwFocusX * mPendingHwW));
+        float ccy = Math.max(cropHpx * 0.5f, Math.min(mPendingHwH - cropHpx * 0.5f, mRawHwFocusY * mPendingHwH));
+        GLES20.glUniform2f(uFusedCropCenter, ccx, ccy);
         GLES20.glUniform2f(uFusedCropSize, mPendingHwW * mHwCropFracX, mPendingHwH * mHwCropFracY);
         GLES20.glUniform2f(uFusedOutSize, vw, vh);
         float[] neutral = mRawHwNeutral;
@@ -1766,7 +1770,6 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         float[] tc = mToneMapCoeffs;
         GLES20.glUniform4f(uFusedToneMapCoeffs, tc[0], tc[1], tc[2], tc[3]);
         GLES20.glUniform1f(uFusedSaturationRed, mToneSaturationRed);
-        GLES20.glUniform1f(uFusedGainsVal, mGainsVal);
         GLES20.glUniform1f(uFusedHsvOn, mHsvTex != 0 ? 1f : 0f);
         GLES20.glUniform1f(uFusedLutOn, mLutTex != 0 ? 1f : 0f);
         if (uFusedLutOn >= 0 && mLutTex != 0) {
@@ -1967,9 +1970,11 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         uni1f(prog, "uWhite", mRawHwWhite);
         uni1i(prog, "uRot", (mRawHwRotationDeg / 90) & 3);
         uni1f(prog, "uMirror", mMirrorPreview ? 1f : 0f);
-        float cropMinX = (mPendingHwW - mPendingHwW * mHwCropFracX) * 0.5f;
-        float cropMinY = (mPendingHwH - mPendingHwH * mHwCropFracY) * 0.5f;
-        uni2f(prog, "uCropMin", cropMinX, cropMinY);
+        float cropWpx = mPendingHwW * mHwCropFracX;
+        float cropHpx = mPendingHwH * mHwCropFracY;
+        float ccx = Math.max(cropWpx * 0.5f, Math.min(mPendingHwW - cropWpx * 0.5f, mRawHwFocusX * mPendingHwW));
+        float ccy = Math.max(cropHpx * 0.5f, Math.min(mPendingHwH - cropHpx * 0.5f, mRawHwFocusY * mPendingHwH));
+        uni2f(prog, "uCropCenter", ccx, ccy);
         uni2f(prog, "uCropSize", mPendingHwW * mHwCropFracX, mPendingHwH * mHwCropFracY);
         uni2f(prog, "uOutSize", LINEAR_W, LINEAR_H);
         float[] neutral = mRawHwNeutral;
@@ -2095,6 +2100,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         GLES20.glUniform1i(uVfBayer, 0);
         GLES20.glUniform2f(uVfBayerSize, macroW, macroH);
         GLES20.glUniform2f(uVfCropFrac, mHwCropFracX, mHwCropFracY);
+        GLES20.glUniform2f(uVfCropCenterUv, mRawHwFocusX, mRawHwFocusY);
         GLES20.glUniform1i(uVfPhase, mRawHwPhase);
         if (uVfCCM >= 0) GLES20.glUniformMatrix3fv(uVfCCM, 1, false, mRawHwCCM, 0);
         GLES20.glUniform1i(uVfRot, (mRawHwRotationDeg / 90) & 3);

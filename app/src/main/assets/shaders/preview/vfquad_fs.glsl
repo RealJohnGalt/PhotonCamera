@@ -10,7 +10,8 @@ uniform float uShadingOn;
 uniform vec2 uShadingGrid;
 uniform int uRot;            // 0..3 quarter-turns: display uv -> sensor uv
 uniform float uMirror;
-uniform vec2 uCropFrac;      // fraction of the Bayer frame covered (aspect crop * zoom), centred
+uniform vec2 uCropFrac;      // fraction of the Bayer frame covered (aspect crop * zoom)
+uniform vec2 uCropCenterUv;  // crop centre in sensor UV (pinch focus, clamped in-shader)
 out vec4 Output;
 in vec2 vUv;
 
@@ -55,8 +56,9 @@ void main() {
     else suv = vec2(-c.y, c.x);
     if (uMirror > 0.5) suv.x = -suv.x;
     suv += 0.5;
-    // Centre crop (preview aspect + digital zoom), in sensor-oriented space.
-    suv = (1.0 - uCropFrac) * 0.5 + suv * uCropFrac;
+    // Centre crop (preview aspect + digital zoom + pinch focus), sensor space.
+    vec2 cropCenter = clamp(uCropCenterUv, uCropFrac * 0.5, 1.0 - uCropFrac * 0.5);
+    suv = cropCenter - uCropFrac * 0.5 + suv * uCropFrac;
 
     ivec2 m = ivec2(floor(suv * uBayerSize));
     int ch = macroColor(m);
@@ -90,7 +92,8 @@ void main() {
         col.r = 0.25 * (ul + ur + dl + dr);
     }
 
-    col *= shadingGain(suv);
+    vec3 sg = shadingGain(suv);
+    col *= sg / max((sg.r + sg.g + sg.b) / 3.0, 1e-4); // shading uploaded unnormalized
     col = uCCM * col;
     col = acesTonemap(col * 1.6);
     col = pow(clamp(col, 0.0, 1.0), vec3(0.4545));
