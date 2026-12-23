@@ -882,6 +882,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     private Parameters mRawVfParams;
     private String mRawVfParamsKey;
     private long mRawVfParamsRefreshMs;
+    private long mRawVfParamsSig;
+    private boolean mRawVfParamsSigInit;
     private float[] mRawVfParamsCcmColumnMajor;
     private RawVfToneSettings mRawVfTone;
     private float[] mLastHsvUploaded;
@@ -1093,6 +1095,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             long now = SystemClock.elapsedRealtime();
             boolean newLens = mRawVfParams == null || !key.equals(mRawVfParamsKey);
             if (!newLens && now - mRawVfParamsRefreshMs < 150) return;
+            // Steady state: skip the (solver-heavy) refresh entirely when the
+            // color inputs are unchanged since the last snapshot.
+            long sig = rawVfParamsSignature(res);
+            if (!newLens && mRawVfParamsSigInit && sig == mRawVfParamsSig) return;
             if (newLens) {
                 mRawVfParams = new Parameters();
                 mRawVfParams.FillConstParameters(mCameraCharacteristics, new Point(w, h));
@@ -1103,6 +1109,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             int iso = isoObj != null ? isoObj : mPreviewIso;
             mRawVfParams.FillDynamicParameters(res, mPreviewCaptureRequest, iso);
             mRawVfParamsRefreshMs = now;
+            mRawVfParamsSig = sig;
+            mRawVfParamsSigInit = true;
             float[] ccm = paramsCcmColumnMajor(mRawVfParams);
             if (ccm != null) mRawVfParamsCcmColumnMajor = ccm;
         } catch (Exception e) {
@@ -1110,7 +1118,48 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             mRawVfParams = null;
             mRawVfParamsKey = null;
             mRawVfParamsCcmColumnMajor = null;
+            mRawVfParamsSigInit = false;
         }
+    }
+
+    /** Cheap hash of the FillDynamicParameters color inputs (neutral/gains/levels/sensitivity). */
+    private long rawVfParamsSignature(CaptureResult res) {
+        long h = 1469598103934665603L;
+        try {
+            android.util.Rational[] nn = res.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
+            if (nn != null) {
+                for (android.util.Rational r : nn) {
+                    h = mix64(h, r == null ? 0 : r.getNumerator());
+                    h = mix64(h, r == null ? 0 : r.getDenominator());
+                }
+            }
+            Integer sens = res.get(CaptureResult.SENSOR_SENSITIVITY);
+            h = mix64(h, sens == null ? 0 : sens);
+            float[] dyn = res.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL);
+            if (dyn != null) {
+                for (float f : dyn) h = mix64(h, Float.floatToRawIntBits(f));
+            }
+            Integer dynW = res.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL);
+            h = mix64(h, dynW == null ? 0 : dynW);
+            Integer awb = res.get(CaptureResult.CONTROL_AWB_MODE);
+            h = mix64(h, awb == null ? -1 : awb);
+            RggbChannelVector gains = res.get(CaptureResult.COLOR_CORRECTION_GAINS);
+            if (gains == null && mPreviewCaptureRequest != null) {
+                gains = mPreviewCaptureRequest.get(CaptureRequest.COLOR_CORRECTION_GAINS);
+            }
+            if (gains != null) {
+                h = mix64(h, Float.floatToRawIntBits(gains.getRed()));
+                h = mix64(h, Float.floatToRawIntBits(gains.getGreenEven()));
+                h = mix64(h, Float.floatToRawIntBits(gains.getGreenOdd()));
+                h = mix64(h, Float.floatToRawIntBits(gains.getBlue()));
+            }
+        } catch (Exception ignored) {}
+        return h;
+    }
+
+    private static long mix64(long h, long v) {
+        h ^= v + 0x9e3779b97f4a7c15L + (h << 6) + (h >> 2);
+        return h;
     }
 
     /** Column-major total CCM (display x sensor, row-major inputs) from a Parameters snapshot. */
