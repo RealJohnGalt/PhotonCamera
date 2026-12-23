@@ -458,15 +458,23 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         }
         boolean edgeBlur = mEdgeBlurEnabled;
         uploadPendingLlf();
-        // LLF Tier-A needs the blurred copy as its local average even when
-        // no panel/edge backdrop is on screen. Blur passes are ~1/8 res.
+        // LLF Tier-B pyramid runs at HwFbo (render-scale) resolution and
+        // supersedes the Tier-A blur-as-average path (no forced blur passes
+        // for LLF anymore; blur is only for panels/edge backdrop now).
         boolean llfActive = mLlfEnabled && hwRendered && mLlfTex != 0;
+        boolean llfDone = false;
+        if (llfActive) {
+            try { llfDone = runLlfPyramid(); } catch (Throwable t) {
+                android.util.Log.w("RawVf", "LLF pyramid failed", t);
+                llfDone = false;
+            }
+        }
 
         // Blur first: both the panel backdrops and the edge backdrop sample it.
         List<PanelBlurSpec> blur = mPanelBlurSpecs;
         boolean hasPanels = blur != null && !blur.isEmpty();
         boolean blurReady = false;
-        if ((hasPanels || edgeBlur || llfActive)
+        if ((hasPanels || edgeBlur)
                 && mBlurOesProgram != 0 && mBlur2dProgram != 0
                 && ensureBlurTargets()) {
             float blurRadius = hasPanels ? blur.get(0).blurRadius : mEdgeBlurRadiusPx;
@@ -508,16 +516,12 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mSnapshotTex);
                 GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             }
-            boolean llfOn = llfActive && blurReady && mBlurTexB != 0;
+            boolean llfOn = llfActive && llfDone;
             GLES20.glUniform1f(uBlitLlfOn, llfOn ? 1f : 0f);
             if (llfOn) {
-                GLES20.glUniform1i(uBlitBlurTex, 1);
+                GLES20.glUniform1i(uBlitLlfRecon, 1);
                 GLES20.glActiveTexture(GLES30.GL_TEXTURE1);
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mBlurTexB);
-                GLES20.glUniform1i(uBlitLlfLut, 3);
-                GLES20.glActiveTexture(GLES30.GL_TEXTURE3);
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mLlfTex);
-                GLES20.glUniform2f(uBlitViewSize, mViewW, mViewH);
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mLlfReconTexArr[0]);
                 GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             }
             bindQuadAttributes(mBlitProgram);
@@ -898,10 +902,23 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private volatile int mPendingShadingCols, mPendingShadingRows;
     private int mHwFbo, mHwFboTex, mHwFboW, mHwFboH;
     private int mBlitProgram, uBlitTex, uBlitCornerRadius, uBlitSharpOrigin, uBlitResolution,
-            uBlitSnapshot, uBlitSnapshotAlpha, uBlitBlurTex, uBlitLlfLut, uBlitLlfOn, uBlitViewSize;
+            uBlitSnapshot, uBlitSnapshotAlpha, uBlitLlfRecon, uBlitLlfOn;
     private volatile boolean mLlfEnabled;
-    private int mLlfTex;
+    private int mLlfTex; // remap LUT texture (RGBA16F)
     private volatile float[] mPendingLlfLut;
+    // LLF Tier-B pyramid state (GL thread only). Levels are half-float
+    // targets (R16F when color-renderable, else RGBA16F fallback).
+    private int mLlfLumaProg, mLlfDownProg, mLlfRemapProg, mLlfExpandProg;
+    private int uLlfLumaTex, uLlfLumaMode;
+    private int uLlfDownTex, uLlfDownInSize, uLlfDownStage;
+    private int uLlfRemapCoarse, uLlfRemapFine, uLlfRemapRecon, uLlfRemapLut, uLlfRemapFineSize;
+    private int uLlfExpandSrc, uLlfExpandFine, uLlfExpandCoarseSize;
+    private int[] mLlfGTex, mLlfGFbo, mLlfSTex, mLlfSFbo, mLlfReconTexArr, mLlfReconFboArr;
+    private int[] mLlfLevelW, mLlfLevelH;
+    private int mLlfLevels, mLlfBaseW, mLlfBaseH;
+    private int mLlfScratchTex, mLlfScratchFbo;
+    private boolean mLlfUseR16F = true;
+    private boolean mLlfTargetsBroken;
     private boolean mHwRendered;
 
     @Override
@@ -935,6 +952,12 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         mPanelBlurProgram = 0;
         mEdgeBlurProgram = 0;
         mAnalysisProgram = 0;
+        mLlfLumaProg = 0; mLlfDownProg = 0; mLlfRemapProg = 0; mLlfExpandProg = 0;
+        mLlfTex = 0; mUploadedLlfLut = null; mPendingLlfLut = null;
+        mLlfGTex = null; mLlfGFbo = null; mLlfSTex = null; mLlfSFbo = null;
+        mLlfReconTexArr = null; mLlfReconFboArr = null;
+        mLlfLevelW = null; mLlfLevelH = null; mLlfLevels = 0; mLlfBaseW = 0; mLlfBaseH = 0;
+        mLlfScratchTex = 0; mLlfScratchFbo = 0; mLlfTargetsBroken = false;
         mProgramRetryCountdown = PROGRAM_RETRY_FRAMES;
         ensureGlPrograms();
 
@@ -1446,7 +1469,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         mHwConfigVersion++;
     }
 
-    /** LLF Tier-A LUT (512x24 floats) + enable flag for the blit pass. */
+    /** LLF remap LUT (512x24 floats) + enable flag for the Tier-B pyramid. */
     public void setRawHwLlf(boolean enabled, float[] lut512x24) {
         mLlfEnabled = enabled;
         if (enabled && lut512x24 != null && lut512x24.length >= 512 * 24
@@ -1508,6 +1531,230 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
                 GLES20.GL_RGBA, GLES30.GL_HALF_FLOAT, buf);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         mUploadedLlfLut = lut;
+    }
+
+    // ---- LLF Tier-B pyramid ----
+    // Optimized stills algorithm: separable binomial downsample (decimate
+    // per axis), per-level remap hoisted to one anchor per coarse texel,
+    // exact binomial expansion phases. Runs at HwFbo resolution; cost is
+    // ~1/3-res-weighted and folds into the adaptive render-scale budget.
+
+    private boolean ensureLlfPrograms() {
+        String vs = null;
+        if (mLlfLumaProg == 0) {
+            if (vs == null) vs = loadAsset("shaders/preview/vfquad_vs.glsl");
+            mLlfLumaProg = loadShader(vs, loadAsset("shaders/preview/llf_luma_fs.glsl"));
+            if (mLlfLumaProg != 0) {
+                uLlfLumaTex = GLES20.glGetUniformLocation(mLlfLumaProg, "uTex");
+                uLlfLumaMode = GLES20.glGetUniformLocation(mLlfLumaProg, "uMode");
+            }
+        }
+        if (mLlfDownProg == 0) {
+            if (vs == null) vs = loadAsset("shaders/preview/vfquad_vs.glsl");
+            mLlfDownProg = loadShader(vs, loadAsset("shaders/preview/llf_down_fs.glsl"));
+            if (mLlfDownProg != 0) {
+                uLlfDownTex = GLES20.glGetUniformLocation(mLlfDownProg, "uTex");
+                uLlfDownInSize = GLES20.glGetUniformLocation(mLlfDownProg, "uInSize");
+                uLlfDownStage = GLES20.glGetUniformLocation(mLlfDownProg, "uStage");
+            }
+        }
+        if (mLlfRemapProg == 0) {
+            if (vs == null) vs = loadAsset("shaders/preview/vfquad_vs.glsl");
+            mLlfRemapProg = loadShader(vs, loadAsset("shaders/preview/llf_remap_fs.glsl"));
+            if (mLlfRemapProg != 0) {
+                uLlfRemapCoarse = GLES20.glGetUniformLocation(mLlfRemapProg, "uCoarse");
+                uLlfRemapFine = GLES20.glGetUniformLocation(mLlfRemapProg, "uFine");
+                uLlfRemapRecon = GLES20.glGetUniformLocation(mLlfRemapProg, "uRecon");
+                uLlfRemapLut = GLES20.glGetUniformLocation(mLlfRemapProg, "uLut");
+                uLlfRemapFineSize = GLES20.glGetUniformLocation(mLlfRemapProg, "uFineSize");
+            }
+        }
+        if (mLlfExpandProg == 0) {
+            if (vs == null) vs = loadAsset("shaders/preview/vfquad_vs.glsl");
+            mLlfExpandProg = loadShader(vs, loadAsset("shaders/preview/llf_expand_fs.glsl"));
+            if (mLlfExpandProg != 0) {
+                uLlfExpandSrc = GLES20.glGetUniformLocation(mLlfExpandProg, "uSrc");
+                uLlfExpandFine = GLES20.glGetUniformLocation(mLlfExpandProg, "uFine");
+                uLlfExpandCoarseSize = GLES20.glGetUniformLocation(mLlfExpandProg, "uCoarseSize");
+            }
+        }
+        return mLlfLumaProg != 0 && mLlfDownProg != 0 && mLlfRemapProg != 0 && mLlfExpandProg != 0;
+    }
+
+    private int llfInternalFormat() {
+        return mLlfUseR16F ? GLES30.GL_R16F : GLES30.GL_RGBA16F;
+    }
+
+    private int createLlfTexture(int w, int h) {
+        int[] tex = new int[1];
+        GLES20.glGenTextures(1, tex, 0);
+        if (tex[0] == 0) return 0;
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex[0]);
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, llfInternalFormat(), w, h, 0,
+                mLlfUseR16F ? GLES30.GL_RED : GLES20.GL_RGBA, GLES30.GL_HALF_FLOAT, null);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST);
+        return tex[0];
+    }
+
+    private static void deleteTexFbos(int[] texs, int[] fbos) {
+        if (texs != null) {
+            for (int t : texs) if (t != 0) GLES20.glDeleteTextures(1, new int[]{t}, 0);
+        }
+        if (fbos != null) {
+            for (int f : fbos) if (f != 0) GLES30.glDeleteFramebuffers(1, new int[]{f}, 0);
+        }
+    }
+
+    private void releaseLlfTargets() {
+        deleteTexFbos(mLlfGTex, mLlfGFbo);
+        deleteTexFbos(mLlfSTex, mLlfSFbo);
+        deleteTexFbos(mLlfReconTexArr, mLlfReconFboArr);
+        mLlfGTex = null; mLlfGFbo = null; mLlfSTex = null; mLlfSFbo = null;
+        mLlfReconTexArr = null; mLlfReconFboArr = null;
+        if (mLlfScratchTex != 0) { GLES20.glDeleteTextures(1, new int[]{mLlfScratchTex}, 0); mLlfScratchTex = 0; }
+        if (mLlfScratchFbo != 0) { GLES30.glDeleteFramebuffers(1, new int[]{mLlfScratchFbo}, 0); mLlfScratchFbo = 0; }
+        mLlfLevels = 0; mLlfBaseW = 0; mLlfBaseH = 0;
+    }
+
+    private boolean ensureLlfTargets(int w, int h) {
+        if (mLlfLevels > 0 && mLlfBaseW == w && mLlfBaseH == h) return true;
+        if (mLlfTargetsBroken && mLlfBaseW == w && mLlfBaseH == h) return false;
+        releaseLlfTargets();
+        // Level sizes: halve (ceil) until <=24px or 8 levels.
+        int[] ws = new int[8], hs = new int[8];
+        int n = 0;
+        int cw = Math.max(1, w), ch = Math.max(1, h);
+        while (true) {
+            ws[n] = cw; hs[n] = ch; n++;
+            if (n >= 8 || Math.max(cw, ch) <= 24) break;
+            int nw = Math.max(1, (cw + 1) / 2), nh = Math.max(1, (ch + 1) / 2);
+            if (nw == cw && nh == ch) break;
+            cw = nw; ch = nh;
+        }
+        for (int attempt = 0; attempt < 2; attempt++) {
+            mLlfLevelW = ws; mLlfLevelH = hs; mLlfLevels = n;
+            mLlfBaseW = w; mLlfBaseH = h;
+            mLlfGTex = new int[n]; mLlfGFbo = new int[n];
+            mLlfSTex = new int[n]; mLlfSFbo = new int[n];
+            mLlfReconTexArr = new int[n]; mLlfReconFboArr = new int[n];
+            boolean ok = true;
+            for (int i = 0; i < n && ok; i++) {
+                mLlfGTex[i] = createLlfTexture(ws[i], hs[i]);
+                mLlfGFbo[i] = mLlfGTex[i] != 0 ? createBlurFramebuffer(mLlfGTex[i]) : 0;
+                mLlfReconTexArr[i] = createLlfTexture(ws[i], hs[i]);
+                mLlfReconFboArr[i] = mLlfReconTexArr[i] != 0 ? createBlurFramebuffer(mLlfReconTexArr[i]) : 0;
+                if (mLlfGFbo[i] == 0 || mLlfReconFboArr[i] == 0) ok = false;
+                if (ok && i >= 1) {
+                    mLlfSTex[i] = createLlfTexture(ws[i], hs[i]);
+                    mLlfSFbo[i] = mLlfSTex[i] != 0 ? createBlurFramebuffer(mLlfSTex[i]) : 0;
+                    if (mLlfSFbo[i] == 0) ok = false;
+                }
+            }
+            if (ok) {
+                int sw = Math.max(1, (ws[0] + 1) / 2);
+                mLlfScratchTex = createLlfTexture(sw, hs[0]);
+                mLlfScratchFbo = mLlfScratchTex != 0 ? createBlurFramebuffer(mLlfScratchTex) : 0;
+                if (mLlfScratchFbo == 0) ok = false;
+            }
+            if (ok) return true;
+            releaseLlfTargets();
+            mLlfBaseW = w; mLlfBaseH = h; // remember the failing size
+            if (attempt == 0 && mLlfUseR16F) {
+                // R16F not color-renderable on this driver: retry RGBA16F.
+                mLlfUseR16F = false;
+                continue;
+            }
+            mLlfTargetsBroken = true;
+            return false;
+        }
+        return false;
+    }
+
+    private void bindLlfFbo(int fbo, int w, int h) {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo);
+        GLES20.glViewport(0, 0, w, h);
+    }
+
+    private void llfBindTex(int unit, int tex) {
+        GLES20.glActiveTexture(GLES30.GL_TEXTURE0 + unit);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex);
+    }
+
+    /** Runs the LLF pyramid over mHwFboTex; result in mLlfReconTexArr[0]. GL thread. */
+    private boolean runLlfPyramid() {
+        if (mHwFboTex == 0 || mHwFboW <= 0 || mHwFboH <= 0) return false;
+        if (!ensureLlfPrograms()) return false;
+        if (!ensureLlfTargets(mHwFboW, mHwFboH)) return false;
+        int n = mLlfLevels;
+        int last = n - 1;
+        GLES20.glDisable(GLES20.GL_BLEND);
+        // L0: luma extract HwFbo -> G0 (texel-for-texel correspondence so the
+        // blit can sample recon with the same uv as the color texture).
+        bindLlfFbo(mLlfGFbo[0], mLlfLevelW[0], mLlfLevelH[0]);
+        GLES20.glUseProgram(mLlfLumaProg);
+        GLES20.glUniform1i(uLlfLumaTex, 0);
+        GLES20.glUniform1i(uLlfLumaMode, 0);
+        bindQuadAttributes(mLlfLumaProg);
+        llfBindTex(0, mHwFboTex);
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+        // Gaussian pyramid: separable binomial, decimate per axis.
+        for (int i = 1; i < n; i++) {
+            int pw = mLlfLevelW[i - 1], ph = mLlfLevelH[i - 1];
+            int cw = mLlfLevelW[i], ch = mLlfLevelH[i];
+            GLES20.glUseProgram(mLlfDownProg);
+            GLES20.glUniform1i(uLlfDownTex, 0);
+            GLES20.glUniform1i(uLlfDownStage, 0);
+            GLES20.glUniform2i(uLlfDownInSize, pw, ph);
+            bindLlfFbo(mLlfScratchFbo, cw, ph);
+            bindQuadAttributes(mLlfDownProg);
+            llfBindTex(0, mLlfGTex[i - 1]);
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+            GLES20.glUniform1i(uLlfDownStage, 1);
+            GLES20.glUniform2i(uLlfDownInSize, cw, ph);
+            bindLlfFbo(mLlfGFbo[i], cw, ch);
+            llfBindTex(0, mLlfScratchTex);
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+        }
+        // recon_last = G_last.
+        bindLlfFbo(mLlfReconFboArr[last], mLlfLevelW[last], mLlfLevelH[last]);
+        GLES20.glUseProgram(mLlfLumaProg);
+        GLES20.glUniform1i(uLlfLumaTex, 0);
+        GLES20.glUniform1i(uLlfLumaMode, 1);
+        bindQuadAttributes(mLlfLumaProg);
+        llfBindTex(0, mLlfGTex[last]);
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+        // Coarse-to-fine: remap (hoisted) into S, expand into recon_i.
+        for (int i = last - 1; i >= 0; i--) {
+            int cw = mLlfLevelW[i + 1], ch = mLlfLevelH[i + 1];
+            bindLlfFbo(mLlfSFbo[i + 1], cw, ch);
+            GLES20.glUseProgram(mLlfRemapProg);
+            GLES20.glUniform1i(uLlfRemapCoarse, 0);
+            GLES20.glUniform1i(uLlfRemapFine, 1);
+            GLES20.glUniform1i(uLlfRemapRecon, 2);
+            GLES20.glUniform1i(uLlfRemapLut, 3);
+            GLES20.glUniform2i(uLlfRemapFineSize, mLlfLevelW[i], mLlfLevelH[i]);
+            bindQuadAttributes(mLlfRemapProg);
+            llfBindTex(0, mLlfGTex[i + 1]);
+            llfBindTex(1, mLlfGTex[i]);
+            llfBindTex(2, mLlfReconTexArr[i + 1]);
+            llfBindTex(3, mLlfTex);
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+
+            bindLlfFbo(mLlfReconFboArr[i], mLlfLevelW[i], mLlfLevelH[i]);
+            GLES20.glUseProgram(mLlfExpandProg);
+            GLES20.glUniform1i(uLlfExpandSrc, 0);
+            GLES20.glUniform1i(uLlfExpandFine, 1);
+            GLES20.glUniform2i(uLlfExpandCoarseSize, cw, ch);
+            bindQuadAttributes(mLlfExpandProg);
+            llfBindTex(0, mLlfSTex[i + 1]);
+            llfBindTex(1, mLlfGTex[i]);
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+        }
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        return mLlfReconTexArr[0] != 0;
     }
 
     /** Centre-crop fraction (1/digitalZoom) applied after the aspect crop. */
@@ -1582,10 +1829,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             uBlitResolution = GLES20.glGetUniformLocation(mBlitProgram, "uResolution");
             uBlitSnapshot = GLES20.glGetUniformLocation(mBlitProgram, "uSnapshot");
             uBlitSnapshotAlpha = GLES20.glGetUniformLocation(mBlitProgram, "uSnapshotAlpha");
-            uBlitBlurTex = GLES20.glGetUniformLocation(mBlitProgram, "uBlurTex");
-            uBlitLlfLut = GLES20.glGetUniformLocation(mBlitProgram, "uLlfLut");
+            uBlitLlfRecon = GLES20.glGetUniformLocation(mBlitProgram, "uLlfRecon");
             uBlitLlfOn = GLES20.glGetUniformLocation(mBlitProgram, "uLlfOn");
-            uBlitViewSize = GLES20.glGetUniformLocation(mBlitProgram, "uViewSize");
         }
         return mBlitProgram != 0;
     }

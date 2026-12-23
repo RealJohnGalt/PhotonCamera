@@ -890,6 +890,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     private boolean mRawVfParamsSigInit;
     private float[] mRawVfParamsCcmColumnMajor;
     private RawVfToneSettings mRawVfTone;
+    private float[] mLlfLutCache;
+    private long mLlfLutSig;
     private float[] mLastHsvUploaded;
     private String mLastLutKey;
     private long mLastTonePushMs;
@@ -1277,7 +1279,24 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                     t.baseContrast, t.highlightRange, t.tonemapX1, t.tonemapX2, t.tonemapX3,
                     t.saturationRed, t.toneMix);
             mTextureView.setRawHwHighlightInpaint(t.hlInpaintOpposed ? 0.987f * t.hlClip : 0f);
-            mTextureView.setRawHwLlf(t.llfEnable, t.llfEnable ? t.llfLut() : null);
+            // LLF Tier-B: identity tunables skip the pyramid entirely.
+            // Cache the generated LUT (12k exp evaluations) across the 1Hz
+            // tone pushes; regenerate only when the tunables change.
+            boolean llfOn = t.llfEnable && !t.llfIsIdentity();
+            float[] llfLut = null;
+            if (llfOn) {
+                long sig = 1469598103934665603L;
+                sig = sig * 31 + Float.floatToRawIntBits(t.llfDetail);
+                sig = sig * 31 + Float.floatToRawIntBits(t.llfHighlights);
+                sig = sig * 31 + Float.floatToRawIntBits(t.llfShadows);
+                sig = sig * 31 + Float.floatToRawIntBits(t.llfMidtone);
+                if (sig != mLlfLutSig || mLlfLutCache == null) {
+                    mLlfLutCache = t.llfLut();
+                    mLlfLutSig = sig;
+                }
+                llfLut = mLlfLutCache;
+            }
+            mTextureView.setRawHwLlf(llfOn, llfLut);
             if (mRawVfParams != null && mRawVfParams.HSVMap != null) {
                 float[] hsv = mRawVfParams.HSVMap;
                 if (!java.util.Arrays.equals(hsv, mLastHsvUploaded)) {
