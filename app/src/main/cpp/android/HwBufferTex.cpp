@@ -123,6 +123,42 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
         const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src);
         std::memcpy(unpacked.data(), s16, pixels * sizeof(uint16_t));
     }
+    // Hot/dead-pixel prefilter within each 2x2 same-color block: replace a
+    // sample deviating from the median of its 3 block neighbors by > 8 sigma
+    // (sigma from intra-block diff MAD) with that median. Prevents single
+    // outliers from smearing into coarse means and detail residuals.
+    {
+        std::vector<float> diffs;
+        diffs.reserve(1u << 18);
+        for (int y = 0; y < h; y += 4) {
+            for (int x = 0; x + 1 < w; x += 8) {
+                if ((x & 1) != 0) continue;
+                diffs.push_back(std::abs(float(unpacked[y * w + x + 1]) - float(unpacked[y * w + x])));
+            }
+        }
+        float sigma = 1.f;
+        if (!diffs.empty()) {
+            size_t mid = diffs.size() / 2;
+            std::nth_element(diffs.begin(), diffs.begin() + mid, diffs.end());
+            sigma = diffs[mid] / 0.6745f / 1.41421f;
+        }
+        const float thresh = std::max(8.f * sigma, 4.f);
+        #pragma omp parallel for schedule(static)
+        for (int by = 0; by < h / 2; by++) {
+            for (int bx = 0; bx < w / 2; bx++) {
+                int p00 = (2 * by) * w + 2 * bx;
+                uint16_t* blk[4] = {&unpacked[p00], &unpacked[p00 + 1], &unpacked[p00 + w], &unpacked[p00 + w + 1]};
+                for (int i = 0; i < 4; i++) {
+                    float o[3]; int n = 0;
+                    for (int j = 0; j < 4; j++) if (j != i) o[n++] = float(*blk[j]);
+                    // median of 3
+                    float med = o[0] + o[1] + o[2] - std::min({o[0], o[1], o[2]}) - std::max({o[0], o[1], o[2]});
+                    if (std::abs(float(*blk[i]) - med) > thresh)
+                        *blk[i] = static_cast<uint16_t>(med + 0.5f);
+                }
+            }
+        }
+    }
     // Coarse+detail remosaic (two-scale, cf. patent claim-10 structure):
     // coarse RGB from macro block-mean planes bilinearly upsampled; detail =
     // per-sample residuals (quad - coarse) interpolated over each channel's
