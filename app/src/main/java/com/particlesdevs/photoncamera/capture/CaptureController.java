@@ -770,6 +770,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
 
     private void updateRawViewfinderMode() {
         if (mTextureView == null) return;
+        // Refresh VF mirroring on every session (re)creation so toggling
+        // "Disable front mirror" in Settings applies on return to camera.
+        updatePreviewMirror();
         int eff = effectiveCfaModeForPreview();
         boolean quad = com.particlesdevs.photoncamera.processing.render.Parameters.isQuadSensorMode(eff);
         boolean rawActive = isRawViewfinderActive();
@@ -2661,6 +2664,27 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         // The first frame needs both parts of the transform regardless of size.
         preview.setOrientation(mSensorOrientation + 90);
         preview.setMirror(isActiveCameraFrontFacing());
+    }
+
+    private void updatePreviewMirror() {
+        if (mTextureView == null || mCameraCharacteristics == null) {
+            return;
+        }
+        Integer facing = mCameraCharacteristics.get(CameraCharacteristics.LENS_FACING);
+        boolean mirror = facing != null && facing == CameraCharacteristics.LENS_FACING_FRONT;
+        if (mirror) {
+            // Honor the Parameters "Disable front mirror" tunable in the
+            // viewfinder too (stills already honor it via Parameters.mirror);
+            // otherwise VF and saved selfie disagree on the front camera.
+            try {
+                boolean disableMirror = com.particlesdevs.photoncamera.settings.SettingsManagerExtensions.getBoolean(
+                        PhotonCamera.getSettingsManagerStatic(),
+                        com.particlesdevs.photoncamera.settings.SettingsManager.SCOPE_GLOBAL,
+                        "pref_tunable_parameters_disablemirror", false);
+                if (disableMirror) mirror = false;
+            } catch (Exception ignored) {}
+        }
+        mTextureView.setMirror(mirror);
     }
 
     private ArrayList<Size> getAllTargets(CameraCharacteristics characteristics, StreamConfigurationMap map,
