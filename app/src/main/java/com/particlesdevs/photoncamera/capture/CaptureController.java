@@ -874,6 +874,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         mRawVfCurveInit = false;
         mRawVfCurveWp = null;
         mRawVfAwpSmooth = 1f;
+        resetRawVfHistograms();
         // Transient native-import failures during the previous session's
         // teardown must not blacklist this buffer key for the process
         // lifetime (that silently demoted the whole next session to HAL).
@@ -1217,6 +1218,23 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         }
     }
 
+    // Histogram EMA state (Phase 1: stills estimate curve/ABLC from the
+    // merged burst histogram; averaging finder readbacks removes the
+    // single-frame noise bias in both). Background-thread only.
+    private float[] mRawVfHistSmooth;
+    private float[] mRawVfAblcSmooth;
+    private final float[] mRawVfAwpRing = new float[10];
+    private int mRawVfAwpRingPos, mRawVfAwpRingCount;
+    private int mRawVfHistIso = -1;
+
+    private void resetRawVfHistograms() {
+        mRawVfHistSmooth = null;
+        mRawVfAblcSmooth = null;
+        mRawVfAwpRingPos = 0;
+        mRawVfAwpRingCount = 0;
+        mRawVfHistIso = -1;
+    }
+
     /** GL-thread callback (5 Hz): compute the exposure curve off-thread, EMA-smooth, upload. */
     private void onRawVfLinearFrame(short[] halfRgba, int w, int h) {
         final short[] copy = halfRgba.clone();
@@ -1227,25 +1245,65 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 if (t.toneModel == 0) return;
                 float[] wp = mRawVfParams != null && mRawVfParams.whitePoint != null
                         ? mRawVfParams.whitePoint : new float[]{1f, 1f, 1f};
-                // WB/lens change: reset EMA so the curve re-converges immediately.
+                // WB/lens or large ISO change: reset accumulators so the
+                // curve/ABLC estimates re-converge immediately.
+                int isoNow = mPreviewIso;
+                boolean isoJump = mRawVfHistIso > 0 && isoNow > 0
+                        && (isoNow > mRawVfHistIso * 1.5 || isoNow * 1.5 < mRawVfHistIso);
                 if (mRawVfCurveWp == null
                         || Math.abs(wp[0] - mRawVfCurveWp[0]) > 0.02f
                         || Math.abs(wp[1] - mRawVfCurveWp[1]) > 0.02f
-                        || Math.abs(wp[2] - mRawVfCurveWp[2]) > 0.02f) {
+                        || Math.abs(wp[2] - mRawVfCurveWp[2]) > 0.02f
+                        || isoJump) {
                     mRawVfCurveInit = false;
                     mRawVfCurveWp = wp.clone();
+                    resetRawVfHistograms();
                 }
-                RawVfExposureCurve.Result r = RawVfExposureCurve.compute(
-                        copy, w, h, wp, rawVfNoiseVariance(), rawVfNoiseO(), t);
+                if (isoNow > 0) mRawVfHistIso = isoNow;
+                double noiseO = rawVfNoiseO();
+                RawVfExposureCurve.Histograms hs0 = RawVfExposureCurve.buildHistograms(
+                        copy, w, h, wp, noiseO, t);
+                if (mRawVfHistSmooth == null || mRawVfHistSmooth.length != hs0.hist.length) {
+                    mRawVfHistSmooth = hs0.hist.clone();
+                } else {
+                    for (int i = 0; i < hs0.hist.length; i++) {
+                        mRawVfHistSmooth[i] = mRawVfHistSmooth[i] * 0.7f + hs0.hist[i] * 0.3f;
+                    }
+                }
+                if (hs0.ablcHist != null) {
+                    if (mRawVfAblcSmooth == null || mRawVfAblcSmooth.length != hs0.ablcHist.length) {
+                        mRawVfAblcSmooth = hs0.ablcHist.clone();
+                    } else {
+                        for (int i = 0; i < hs0.ablcHist.length; i++) {
+                            mRawVfAblcSmooth[i] = mRawVfAblcSmooth[i] * 0.7f + hs0.ablcHist[i] * 0.3f;
+                        }
+                    }
+                } else {
+                    mRawVfAblcSmooth = null;
+                }
+                RawVfExposureCurve.Histograms hs = new RawVfExposureCurve.Histograms(
+                        mRawVfHistSmooth, mRawVfAblcSmooth, hs0.n, hs0.ab);
+                RawVfExposureCurve.Result r = RawVfExposureCurve.evaluate(
+                        hs, wp, rawVfNoiseVariance(), noiseO, t);
+                // Temporal median of raw awp estimates (~1 s window), then
+                // clamp [1,4]: replaces the old hard <=2 clamp that biased
+                // the finder bright whenever stills' awp exceeded 2.
+                float rawAwp = Float.isFinite(r.adaptiveWhitePoint) ? r.adaptiveWhitePoint : 1f;
+                mRawVfAwpRing[mRawVfAwpRingPos] = rawAwp;
+                mRawVfAwpRingPos = (mRawVfAwpRingPos + 1) % mRawVfAwpRing.length;
+                if (mRawVfAwpRingCount < mRawVfAwpRing.length) mRawVfAwpRingCount++;
+                float[] sorted = java.util.Arrays.copyOf(mRawVfAwpRing, mRawVfAwpRingCount);
+                java.util.Arrays.sort(sorted);
+                float awpTarget = Math.max(1f, Math.min(4f, sorted[sorted.length / 2]));
                 if (!mRawVfCurveInit) {
                     mRawVfCurveSmooth = r.curve.clone();
-                    mRawVfAwpSmooth = r.adaptiveWhitePoint;
+                    mRawVfAwpSmooth = awpTarget;
                     mRawVfCurveInit = true;
                 } else {
                     for (int i = 0; i < 1024; i++) {
                         mRawVfCurveSmooth[i] += (r.curve[i] - mRawVfCurveSmooth[i]) * 0.35f;
                     }
-                    mRawVfAwpSmooth += (r.adaptiveWhitePoint - mRawVfAwpSmooth) * 0.35f;
+                    mRawVfAwpSmooth += (awpTarget - mRawVfAwpSmooth) * 0.35f;
                 }
                 if (mTextureView != null) {
                     mTextureView.setRawHwExposureCurve(mRawVfCurveSmooth.clone(), mRawVfAwpSmooth,
