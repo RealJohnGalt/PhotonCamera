@@ -39,6 +39,13 @@ public final class RawVfToneSettings {
     public boolean hlInpaintOpposed = true;
     public float hlClip = 1f;
 
+    // ABLC (auto black level; finder approximation from curve histogram)
+    public boolean ablcEnable = true;
+    public int ablcHistSize = 256;
+    public float ablcNoiseEV = 0f;
+    public float ablcMinExposureMpy = 4f;
+    public float ablcMaxEV = 10f;
+
     // AutoExposureCurve
     public int aeHistSize = 256;
     public float aeTarget = 128f;
@@ -73,6 +80,11 @@ public final class RawVfToneSettings {
             t.tonemapX3 = num(prefs, "pref_tunable_initial_tonemapx3", t.tonemapX3);
             t.saturationRed = num(prefs, "pref_tunable_initial_saturationred", t.saturationRed);
             t.toneMix = num(prefs, "pref_tunable_initial_tonemix", t.toneMix);
+            t.ablcEnable = bool(prefs, "pref_tunable_ablc_enable", t.ablcEnable);
+            t.ablcHistSize = Math.max(16, (int) num(prefs, "pref_tunable_ablc_histsize", t.ablcHistSize));
+            t.ablcNoiseEV = num(prefs, "pref_tunable_ablc_noiseexposurecompensationev", t.ablcNoiseEV);
+            t.ablcMinExposureMpy = num(prefs, "pref_tunable_ablc_minexposurempy", t.ablcMinExposureMpy);
+            t.ablcMaxEV = num(prefs, "pref_tunable_ablc_maxev", t.ablcMaxEV);
             t.hlInpaintOpposed = bool(prefs, "pref_tunable_bayer2float_hlinpaintopposed", t.hlInpaintOpposed);
             t.hlClip = num(prefs, "pref_tunable_bayer2float_hlclip", t.hlClip);
             t.highlightRange = num(prefs, "pref_tunable_moderninitial_highlightrange", t.highlightRange);

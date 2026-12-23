@@ -250,9 +250,9 @@ public class GLPreview extends GLSurfaceView {
         }
     }
 
-    public void setRawHwExposureCurve(float[] curve1024, float adaptiveWhitePoint) {
+    public void setRawHwExposureCurve(float[] curve1024, float adaptiveWhitePoint, float[] blackAdjRaw) {
         if (mRenderer != null) {
-            queueEvent(() -> mRenderer.setRawHwExposureCurve(curve1024, adaptiveWhitePoint));
+            queueEvent(() -> mRenderer.setRawHwExposureCurve(curve1024, adaptiveWhitePoint, blackAdjRaw));
             requestRender();
         }
     }

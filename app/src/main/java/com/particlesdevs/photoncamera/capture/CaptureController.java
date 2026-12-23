@@ -1197,7 +1197,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                     mRawVfCurveWp = wp.clone();
                 }
                 RawVfExposureCurve.Result r = RawVfExposureCurve.compute(
-                        copy, w, h, wp, rawVfNoiseVariance(), t);
+                        copy, w, h, wp, rawVfNoiseVariance(), rawVfNoiseO(), t);
                 if (!mRawVfCurveInit) {
                     mRawVfCurveSmooth = r.curve.clone();
                     mRawVfAwpSmooth = r.adaptiveWhitePoint;
@@ -1209,7 +1209,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                     mRawVfAwpSmooth += (r.adaptiveWhitePoint - mRawVfAwpSmooth) * 0.35f;
                 }
                 if (mTextureView != null) {
-                    mTextureView.setRawHwExposureCurve(mRawVfCurveSmooth.clone(), mRawVfAwpSmooth);
+                    mTextureView.setRawHwExposureCurve(mRawVfCurveSmooth.clone(), mRawVfAwpSmooth,
+                            r.blackAdjRaw);
                 }
             } catch (Exception e) {
                 Log.w(TAG, "RawVf exposure curve failed", e);
@@ -1218,7 +1219,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     }
 
     /** Noise variance as stills AutoExposureCurve uses it (noiseS*.5 + noiseO). */
-    private double rawVfNoiseVariance() {
+    /** {noiseS, noiseO} from the finder params' noise model, or null. */
+    private double[] rawVfNoiseModel() {
         try {
             if (mRawVfParams != null && mRawVfParams.noiseModeler != null
                     && mRawVfParams.noiseModeler.computeModel != null) {
@@ -1226,27 +1228,43 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 int cnt = 0;
                 for (android.util.Pair<Double, Double> pr : mRawVfParams.noiseModeler.computeModel) {
                     if (pr == null || pr.first == null || pr.second == null) continue;
+                    // A non-finite pair (e.g. stacking model built before
+                    // FrameNumberSelector seeded its frame count) must not
+                    // poison the curve/ABLC inputs with Infinity/NaN.
+                    if (!Double.isFinite(pr.first) || !Double.isFinite(pr.second)) continue;
                     slope += pr.first;
                     offset += pr.second;
                     cnt++;
                 }
                 if (cnt > 0) {
                     double mult = Math.pow(2, PhotonCamera.getSettings().noiseRstr);
-                    double noiseS = (slope / cnt) * mult;
-                    double noiseO = (offset / cnt) * mult;
-                    // Stills build the curve from the merged burst (variance
-                    // reduced ~frameCount-fold); mirror that here so the
-                    // finder's gain cap matches output in low light. Divisor
-                    // capped at 8 to avoid over-amplifying single-frame noise.
-                    int frames = 1;
-                    try {
-                        frames = Math.max(1, Math.min(8, PhotonCamera.getSettings().getActiveFrameCount()));
-                    } catch (Exception ignored) {}
-                    return Math.max(noiseS * 0.5 + noiseO, 1e-9) / frames;
+                    double s = (slope / cnt) * mult;
+                    double o = (offset / cnt) * mult;
+                    if (Double.isFinite(s) && Double.isFinite(o)) {
+                        return new double[]{s, o};
+                    }
                 }
             }
         } catch (Exception ignored) {}
-        return 0.001;
+        return null;
+    }
+
+    private double rawVfNoiseVariance() {
+        double[] m = rawVfNoiseModel();
+        if (m == null) return 0.001;
+        // Stills build the curve from the merged burst (variance reduced
+        // ~frameCount-fold); mirror that here so the finder's gain cap
+        // matches output in low light. Divisor capped at 8.
+        int frames = 1;
+        try {
+            frames = Math.max(1, Math.min(8, PhotonCamera.getSettings().getActiveFrameCount()));
+        } catch (Exception ignored) {}
+        return Math.max(m[0] * 0.5 + m[1], 1e-9) / frames;
+    }
+
+    private double rawVfNoiseO() {
+        double[] m = rawVfNoiseModel();
+        return m == null ? 0.001 : Math.max(m[1], 1e-12);
     }
 
     /** Pushes the tone snapshot (incl. HSV/LUT textures when changed) to the fused pass. */
