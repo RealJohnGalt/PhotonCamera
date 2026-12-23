@@ -76,15 +76,21 @@ int channelAt(ivec2 px) {
     return (f.x + f.y == 1) ? 1 : (f.x == 0 ? 0 : 2);
 }
 
+float neutralOf(int c) {
+    return (c == 0) ? uNeutral.r : (c == 1) ? uNeutral.g : uNeutral.b;
+}
+
 float normAt(ivec2 px) {
     px = clampPx(px);
     int c = channelAt(px);
     float blk = (c == 0) ? uBlack.r : (c == 1 ? uBlack.g : uBlack.b);
-    return clamp((float(sampleRaw(px)) - blk) / max(uWhite - blk, 1.0), 0.0, 1.0);
-}
-
-float neutralOf(int c) {
-    return (c == 0) ? uNeutral.r : (c == 1) ? uNeutral.g : uNeutral.b;
+    float v = (float(sampleRaw(px)) - blk) / max(uWhite - blk, 1.0);
+    // Clip in the WP-normalized domain like Bayer2Float (per-channel clip
+    // at WP*white), then back to the raw domain for the single-WB CCM.
+    // Clipping every channel at raw white instead skews clipped colours
+    // into pink/magenta highlights that stills do not show.
+    float ntrl = max(neutralOf(c), 1e-4);
+    return clamp(v / ntrl, 0.0, 1.0) * ntrl;
 }
 
 float lumAt(ivec2 px) {

@@ -2,8 +2,10 @@ precision highp float;
 // Pass 1: unpack RAW + Quad-Bayer 2x2 reduction to ordinary Bayer (macro grid),
 // with black subtraction, normalization and Bayer-domain white balance.
 #ifdef RAW16
+precision mediump usampler2D;
 uniform usampler2D uRaw;
 #else
+precision mediump sampler2D;
 uniform sampler2D uRaw;
 #endif
 uniform vec2 uRawSize;       // sensor pixels
@@ -13,6 +15,7 @@ uniform vec3 uBlack;
 uniform float uWhite;
 uniform vec3 uWB;
 uniform int uBin;            // 1 = native Bayer (single sample), 2 = quad 2x2 mean
+uniform vec3 uNeutral;       // neutral point for WP-domain highlight clipping
 out vec4 Output;
 in vec2 vUv;
 
@@ -45,11 +48,13 @@ void main() {
     float gain = (ch == 0) ? uWB.r : (ch == 1 ? uWB.g : uWB.b);
     ivec2 b = m * uBin;
     float inv = 1.0 / max(uWhite - blk, 1.0);
-    float s = clamp((float(sampleRaw(b)) - blk) * inv, 0.0, 1.0);
+    // WP-domain clip like Bayer2Float (see vfraw normAt), back to raw domain.
+    float ntrl = max((ch == 0) ? uNeutral.r : (ch == 1) ? uNeutral.g : uNeutral.b, 1e-4);
+    float s = clamp((float(sampleRaw(b)) - blk) * inv / ntrl, 0.0, 1.0) * ntrl;
     if (uBin == 2) {
-        s += clamp((float(sampleRaw(b + ivec2(1, 0))) - blk) * inv, 0.0, 1.0);
-        s += clamp((float(sampleRaw(b + ivec2(0, 1))) - blk) * inv, 0.0, 1.0);
-        s += clamp((float(sampleRaw(b + ivec2(1, 1))) - blk) * inv, 0.0, 1.0);
+        s += clamp((float(sampleRaw(b + ivec2(1, 0))) - blk) * inv / ntrl, 0.0, 1.0) * ntrl;
+        s += clamp((float(sampleRaw(b + ivec2(0, 1))) - blk) * inv / ntrl, 0.0, 1.0) * ntrl;
+        s += clamp((float(sampleRaw(b + ivec2(1, 1))) - blk) * inv / ntrl, 0.0, 1.0) * ntrl;
         s *= 0.25;
     }
     Output = vec4(s * gain, 0.0, 0.0, 1.0);

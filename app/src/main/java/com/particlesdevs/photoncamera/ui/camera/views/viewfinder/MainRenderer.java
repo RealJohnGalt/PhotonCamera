@@ -865,7 +865,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private int uVfShading, uVfShadingOn, uVfShadingGrid;
     private int mBayerFbo, mBayerTex, mBayerW, mBayerH;
     private int mReduceProgram, mReduceFmt = -1;
-    private int uRedRaw, uRedRawSize, uRedTexSize, uRedPhase, uRedBlack, uRedWhite, uRedWB, uRedBin;
+    private int uRedRaw, uRedRawSize, uRedTexSize, uRedPhase, uRedBlack, uRedWhite, uRedWB, uRedBin, uRedNeutral;
     private int uVfBayer, uVfBayerSize, uVfCropFrac, uVfCropCenterUv;
     private volatile int mHwConfigVersion;
     private int mRenderedConfigVersion = -1;
@@ -1501,6 +1501,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         uRedWhite = GLES20.glGetUniformLocation(mReduceProgram, "uWhite");
         uRedWB = GLES20.glGetUniformLocation(mReduceProgram, "uWB");
         uRedBin = GLES20.glGetUniformLocation(mReduceProgram, "uBin");
+        uRedNeutral = GLES20.glGetUniformLocation(mReduceProgram, "uNeutral");
         return true;
     }
 
@@ -2089,6 +2090,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         float[] wb = mRawHwWB;
         GLES20.glUniform3f(uRedWB, wb[0], wb[1], wb[2]);
         GLES20.glUniform1i(uRedBin, bin);
+        float[] neutral = mRawHwNeutral;
+        GLES20.glUniform3f(uRedNeutral, neutral[0], neutral[1], neutral[2]);
         bindQuadAttributes(mReduceProgram);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mRawHwTex);
