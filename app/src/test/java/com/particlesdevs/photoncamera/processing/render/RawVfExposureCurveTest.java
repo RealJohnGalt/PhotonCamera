@@ -35,7 +35,7 @@ public class RawVfExposureCurveTest {
         // Dark neutral frame in B2F domain (values already /WP): raw ~0.09 grey.
         short[] frame = constantFrame(64, 48, 0.18f, 0.09f, 0.16f);
         // Low variance so the noise cap (noiseMax/sqrt(var)) does not pin gain to 1.
-        RawVfExposureCurve.Result r = RawVfExposureCurve.compute(frame, 64, 48, wp, 0.0001, t);
+        RawVfExposureCurve.Result r = RawVfExposureCurve.compute(frame, 64, 48, wp, 0.0001, 0.0001, t);
         assertTrue(r.curve.length == 1024);
         assertTrue("curve[0] must be 0", r.curve[0] == 0f);
         for (int i = 1; i < r.curve.length; i++) {
@@ -45,6 +45,34 @@ public class RawVfExposureCurveTest {
         // Dark scene: gain > 1 lifts midtones above identity.
         assertTrue("midtones should be lifted, got " + r.curve[512], r.curve[512] > 0.5f);
         assertTrue("adaptive white point must be >= 1", r.adaptiveWhitePoint >= 1f);
+        assertTrue("adaptive white point must be clamped <= 2", r.adaptiveWhitePoint <= 2f);
+        assertTrue("blackAdj must be present", r.blackAdjRaw != null && r.blackAdjRaw.length == 3);
+        for (float b : r.blackAdjRaw) {
+            assertTrue("blackAdj must be >= 0 and bounded", b >= 0f && b < 0.1f);
+        }
+    }
+
+    @Test
+    public void nonFiniteNoiseInputsAreSafe() {
+        // Fresh-process stacking model can carry Infinity (frame count not
+        // seeded yet); ABLC must degrade to zero offsets, not NaN.
+        RawVfToneSettings t = new RawVfToneSettings();
+        float[] wp = {0.5f, 1f, 0.55f};
+        short[] frame = constantFrame(64, 48, 0.18f, 0.09f, 0.16f);
+        RawVfExposureCurve.Result r = RawVfExposureCurve.compute(frame, 64, 48, wp,
+                Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY, t);
+        assertTrue(r.blackAdjRaw != null && r.blackAdjRaw.length == 3);
+        for (float b : r.blackAdjRaw) {
+            assertTrue("blackAdj must be finite and zero when noiseO is non-finite",
+                    Float.isFinite(b) && b == 0f);
+        }
+        for (float v : r.curve) assertTrue("curve must be finite", Float.isFinite(v));
+        assertTrue("awp must be finite", Float.isFinite(r.adaptiveWhitePoint));
+        // NaN inputs likewise.
+        RawVfExposureCurve.Result rn = RawVfExposureCurve.compute(frame, 64, 48, wp,
+                Double.NaN, Double.NaN, t);
+        for (float b : rn.blackAdjRaw) assertTrue(Float.isFinite(b) && b == 0f);
+        for (float v : rn.curve) assertTrue(Float.isFinite(v));
     }
 
     @Test
@@ -52,7 +80,7 @@ public class RawVfExposureCurveTest {
         RawVfToneSettings t = new RawVfToneSettings();
         short[] frame = new short[16 * 16 * 4];
         RawVfExposureCurve.Result r = RawVfExposureCurve.compute(frame, 16, 16,
-                new float[]{1f, 1f, 1f}, 0.001, t);
+                new float[]{1f, 1f, 1f}, 0.001, 0.001, t);
         assertTrue(r.curve[0] == 0f);
         for (float v : r.curve) assertTrue(v >= 0f && v <= 1f);
     }

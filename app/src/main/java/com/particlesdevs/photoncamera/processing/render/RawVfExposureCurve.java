@@ -12,10 +12,13 @@ public final class RawVfExposureCurve {
     public static final class Result {
         public final float[] curve; // 1024 samples, 0..1
         public final float adaptiveWhitePoint;
+        /** Per-channel black offsets in the raw-normalized domain (ABLC approx). */
+        public final float[] blackAdjRaw;
 
-        Result(float[] curve, float adaptiveWhitePoint) {
+        Result(float[] curve, float adaptiveWhitePoint, float[] blackAdjRaw) {
             this.curve = curve;
             this.adaptiveWhitePoint = adaptiveWhitePoint;
+            this.blackAdjRaw = blackAdjRaw;
         }
     }
 
@@ -88,9 +91,10 @@ public final class RawVfExposureCurve {
      * @param halfRgba RGBA16F readback (row-major, 4 shorts/pixel)
      * @param whitePoint neutral point of the paired result (WP domain)
      * @param variance noise variance as in stills (noiseS*.5 + noiseO)
+     * @param noiseO single-frame offset variance (ABLC noise term)
      */
     public static Result compute(short[] halfRgba, int w, int h, float[] whitePoint,
-                                 double variance, RawVfToneSettings t) {
+                                 double variance, double noiseO, RawVfToneSettings t) {
         int n = Math.max(16, Math.min(1024, t.aeHistSize));
         float[] extent = new float[3];
         for (int c = 0; c < 3; c++) {
@@ -102,16 +106,56 @@ public final class RawVfExposureCurve {
         float[] inverse = new float[3];
         for (int c = 0; c < 3; c++) inverse[c] = 1.f / extent[c];
 
+        // Sanitize noise inputs: a non-finite model (fresh-process stacking
+        // model before the frame count is seeded) must never reach the
+        // ABLC math (Inf*0 = NaN black offsets = black finder).
+        if (!Double.isFinite(variance)) variance = 0.001;
+        double safeNoiseO = Double.isFinite(noiseO) && noiseO > 0 ? noiseO : 0.0;
+
         int[] hist = new int[3 * n];
+        // ABLC histogram (own noise-scaled binning, cf. ABLC.cpp): bins over
+        // value*gain + 4*noise*gain offset, in the B2F domain of the readback.
+        int ab = Math.max(16, Math.min(1024, t.ablcHistSize));
+        int[] ablcHist = t.ablcEnable && safeNoiseO > 0 ? new int[3 * ab] : null;
+        double ablcNoise = Math.sqrt(safeNoiseO) * Math.pow(2.0, t.ablcNoiseEV);
+        double ablcFloor = Math.pow(2.0, -t.ablcMaxEV);
+        double ablcGain = 1.0 / (16.0 * ablcNoise + ablcFloor);
         int pixels = Math.min(w * h, halfRgba.length / 4);
         for (int p = 0; p < pixels; p++) {
             int base = p * 4;
             for (int c = 0; c < 3; c++) {
-                float v = halfToFloat(halfRgba[base + c] & 0xFFFF) * inverse[c] * (n - 1);
+                float v0 = halfToFloat(halfRgba[base + c] & 0xFFFF);
+                float v = v0 * inverse[c] * (n - 1);
                 int bin = (int) v;
                 if (bin < 0) bin = 0;
                 else if (bin >= n) bin = n - 1;
                 hist[c * n + bin]++;
+                if (ablcHist != null) {
+                    int abin = (int) (ablcGain * (ab - 1) * (v0 + 4.0 * ablcNoise));
+                    if (abin < 0) abin = 0;
+                    else if (abin >= ab) abin = ab - 1;
+                    ablcHist[c * ab + abin]++;
+                }
+            }
+        }
+        float[] blackAdjRaw = new float[3];
+        if (ablcHist != null) {
+            for (int c = 0; c < 3; c++) {
+                long total = 0;
+                for (int i = 0; i < ab; i++) total += ablcHist[c * ab + i];
+                long target = total / 100;
+                long sum = 0;
+                for (int i = 0; i < ab; i++) {
+                    sum += ablcHist[c * ab + i];
+                    if (sum >= target) {
+                        double black = (double) i / (ab - 1) - (4.0 - 2.326) * ablcNoise * ablcGain;
+                        double hi = t.ablcMinExposureMpy * (ablcNoise + ablcFloor) * ablcGain;
+                        double blackB2F = Math.max(0.0, Math.min(black, hi)) / ablcGain;
+                        float wp = whitePoint != null && whitePoint.length > c ? whitePoint[c] : 1f;
+                        blackAdjRaw[c] = (float) (blackB2F * wp);
+                        break;
+                    }
+                }
             }
         }
 
@@ -126,7 +170,11 @@ public final class RawVfExposureCurve {
             }
             scene = estimate(hist, mapped, n, t, variance);
             if (pass == 0 && t.aeAdaptiveWP && t.aeEnableWP && scene.white > 1) {
-                adaptiveWP = (float) Math.pow((scene.white + .055f) / 1.055f, 2.4f);
+                // Clamp for the finder: single-frame white searches are far
+                // noisier than the merged-still estimate and an over-large
+                // awp crushes shadows (everything gets divided by it).
+                adaptiveWP = Math.min(2f,
+                        (float) Math.pow((scene.white + .055f) / 1.055f, 2.4f));
                 continue;
             }
             break;
@@ -166,6 +214,6 @@ public final class RawVfExposureCurve {
             }
             curve[i] = Math.max(0f, Math.min(1f, v));
         }
-        return new Result(curve, adaptiveWP);
+        return new Result(curve, adaptiveWP, blackAdjRaw);
     }
 }

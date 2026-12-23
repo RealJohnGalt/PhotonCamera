@@ -102,8 +102,12 @@ public class NoiseModeler {
         computeStackingNoiseModel(FrameNumberSelector.frameCount);
     }
     public void computeStackingNoiseModel(int FrameCnt){
+        // FrameCnt==0 (static frameCount not seeded yet on a fresh process)
+        // would yield Infinity and poison every consumer of computeModel;
+        // treat it as a single frame. Negative counts (RAWVIDEO) unchanged.
+        int cnt = FrameCnt == 0 ? 1 : FrameCnt;
         for (int c = 0; c < baseModel.length; c++) {
-            computeModel[c] = scaledNoise(baseModel[c], adaptiveMpy / FrameCnt);
+            computeModel[c] = scaledNoise(baseModel[c], adaptiveMpy / cnt);
         }
     }
 

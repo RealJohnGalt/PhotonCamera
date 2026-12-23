@@ -34,6 +34,7 @@ uniform int uToneModel;      // 0 off, 1 curve (Initial), 2 modern
 uniform sampler2D uExposureCurve;
 uniform float uExposureOn;
 uniform float uAdaptiveWhitePoint;
+uniform vec3 uBlackAdj;      // ABLC black offsets, raw-normalized domain
 uniform float uSaturation;
 uniform float uContrast;
 uniform float uShadows;
@@ -364,6 +365,7 @@ void main() {
     vec3 sg = shadingGain(center / uRawSize);
     float gainsVal = max((sg.r + sg.g + sg.b) / 3.0, 1e-4);
     col *= sg / gainsVal;
+    col = max(col - uBlackAdj, vec3(0.0)); // ABLC (stills: post-demosaic black re-estimate)
 #ifdef OUTPUT_LINEAR
     // B2F-domain linear RGB (raw/WP) for the exposure-curve histogram.
     Output = vec4(col / max(uNeutral, vec3(1e-4)), 1.0);
