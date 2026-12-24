@@ -865,6 +865,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private volatile float[] mRawHwNeutral = new float[]{1f, 1f, 1f}; // peaking luma only
     private float mRawHwRenderScale = 1f; // fused FBO scale vs sharp rect (governor-adapted)
     private float mRawHwUserScaleMax = 1f; // user ceiling from General settings slider
+    private volatile float mRawHwIsoScaleMax = 1f; // ISO ceiling (finder is noise-limited at high ISO)
     private int mFusedProgram;
     private int mFusedFmt = -1;
     private int mFusedFailCount;
@@ -1854,12 +1855,32 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         float v = Math.max(0.4f, Math.min(1f, frac));
         if (Math.abs(v - mRawHwUserScaleMax) < 0.001f) return;
         mRawHwUserScaleMax = v;
-        if (mRawHwRenderScale > v) {
-            mRawHwRenderScale = v;
+        applyRawHwScaleCeiling();
+    }
+
+    /** Effective render-scale ceiling: user slider intersected with ISO cap. */
+    private float rawHwScaleCeiling() {
+        return Math.min(mRawHwUserScaleMax, mRawHwIsoScaleMax);
+    }
+
+    private void applyRawHwScaleCeiling() {
+        float ceil = rawHwScaleCeiling();
+        if (mRawHwRenderScale > ceil) {
+            mRawHwRenderScale = ceil;
             mHwFboValid = false;
         }
-        if (v >= 1f) mLlfHalfStart = false;
+        if (ceil >= 1f) mLlfHalfStart = false;
         mHwConfigVersion++;
+    }
+
+    /** ISO render-scale cap: at high ISO the finder is noise-limited, so a
+     *  lower render scale averages more sensor pixels per display pixel and
+     *  cuts noise with no temporal artifacts. 1.0 = uncapped. */
+    public void setRawHwIsoScaleCap(float frac) {
+        float v = Math.max(0.4f, Math.min(1f, frac));
+        if (Math.abs(v - mRawHwIsoScaleMax) < 0.001f) return;
+        mRawHwIsoScaleMax = v;
+        applyRawHwScaleCeiling();
     }
 
     /** Per-channel black levels + CCM (column-major) for the RAW quad viewfinder. */
@@ -2291,9 +2312,10 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
 
     /** Steps the fused render scale down/up on sustained slow/fast windows. */
     private void adaptRenderScale(double avgMs) {
+        float ceil = rawHwScaleCeiling();
         if (avgMs > 22.0) {
             mRawHwFastWindows = 0;
-            float floor = Math.min(0.5f, mRawHwUserScaleMax);
+            float floor = Math.min(0.5f, ceil);
             if (++mRawHwSlowWindows >= 2 && mRawHwRenderScale > floor) {
                 mRawHwRenderScale = Math.max(floor, mRawHwRenderScale * 0.75f);
                 mRawHwSlowWindows = 0;
@@ -2304,11 +2326,11 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             }
         } else if (avgMs < 11.0) {
             mRawHwSlowWindows = 0;
-            if (++mRawHwFastWindows >= 10 && mRawHwRenderScale < mRawHwUserScaleMax) {
-                mRawHwRenderScale = Math.min(mRawHwUserScaleMax, mRawHwRenderScale * 1.25f);
+            if (++mRawHwFastWindows >= 10 && mRawHwRenderScale < ceil) {
+                mRawHwRenderScale = Math.min(ceil, mRawHwRenderScale * 1.25f);
                 mRawHwFastWindows = 0;
                 mHwFboValid = false;
-                if (mRawHwRenderScale >= mRawHwUserScaleMax) mLlfHalfStart = false;
+                if (mRawHwRenderScale >= ceil) mLlfHalfStart = false;
             }
         } else {
             mRawHwSlowWindows = 0;
