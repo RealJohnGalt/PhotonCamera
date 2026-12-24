@@ -695,6 +695,85 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         }
     }
 
+    /**
+     * Pre-flight for the GPU RAW reader: test-allocates one buffer with the
+     * gralloc format/usage the reader will request. Some MTK/Mali gralloc
+     * builds reject RAW10+HW_TEXTURE outright (lapis Mali-G615/Android 17:
+     * "unsupported format 0x20 and usage ...HW_TEXTURE"); the session then
+     * configures but fails every frame allocation and the finder is dead.
+     * Returns the usage to create the reader with: the preferred GPU combo
+     * when the probe passes, else CPU-only (GPU_SAMPLED_IMAGE dropped) with
+     * RAW_VF_FAILED seeded so the finder falls back to HAL cleanly.
+     * Verdicts are cached per physical|fmt|size for the process lifetime.
+     */
+    private int rawReaderUsage(int fmt, int w, int h, int preferredUsage) {
+        if (android.os.Build.VERSION.SDK_INT < 31) return preferredUsage;
+        String key = rawVfKey(fmt, w, h);
+        synchronized (RAW_VF_RESOLVED_USAGE) {
+            Integer cached = RAW_VF_RESOLVED_USAGE.get(key);
+            if (cached != null) {
+                if ((cached & 0x100) == 0) {
+                    synchronized (RAW_VF_FAILED) { RAW_VF_FAILED.add(key); }
+                }
+                return cached;
+            }
+        }
+        int ahbFmt = 32; // gralloc RAW10 (HAL_PIXEL_FORMAT_RAW10) for RAW_SENSOR/RAW10 streams
+        int resolved;
+        try {
+            if (com.particlesdevs.photoncamera.processing.processor.KomputeBurst
+                    .probeRawGpuAlloc(w, h, ahbFmt, preferredUsage)) {
+                Log.d(TAG, "RAW GPU alloc probe ok " + w + "x" + h + " usage=0x"
+                        + Integer.toHexString(preferredUsage));
+                resolved = preferredUsage;
+            } else if ((preferredUsage & ~0x100) != preferredUsage
+                    && com.particlesdevs.photoncamera.processing.processor.KomputeBurst
+                    .probeRawGpuAlloc(w, h, ahbFmt, preferredUsage & ~0x100)) {
+                // Private bit was the problem; GPU sampling itself is fine.
+                Log.w(TAG, "RAW GPU alloc probe: private usage bit refused " + w + "x" + h
+                        + "; retrying without it");
+                resolved = preferredUsage & ~0x100;
+            } else {
+                Log.w(TAG, "RAW GPU alloc probe refused " + w + "x" + h
+                        + " fmt=" + fmt + "; CPU-only reader, RAW VF unavailable");
+                resolved = preferredUsage & ~0x100;
+                synchronized (RAW_VF_FAILED) { RAW_VF_FAILED.add(key); }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "RAW GPU alloc probe failed", e);
+            return preferredUsage;
+        }
+        synchronized (RAW_VF_RESOLVED_USAGE) { RAW_VF_RESOLVED_USAGE.put(key, resolved); }
+        return resolved;
+    }
+
+    /**
+     * Frame-starvation watchdog: a configured RAW-VF session that delivers
+     * no frame within 3s (e.g. gralloc rejecting the stream combo at frame
+     * allocation time despite the pre-flight passing) falls back to the HAL
+     * finder via the existing onRawViewfinderFailed path instead of a dead
+     * preview. Runs on the UI thread (View.postDelayed).
+     */
+    private void armRawVfWatchdog() {
+        try {
+            if (!isRawViewfinderActive()) return;
+            final long startNs = SystemClock.elapsedRealtimeNanos();
+            mRawVfSessionStartNs = startNs;
+            mRawVfLastFrameNs = 0L;
+            if (mTextureView != null) {
+                mTextureView.postDelayed(() -> {
+                    try {
+                        if (mRawVfSessionStartNs != startNs) return;
+                        if (mRawVfLastFrameNs > startNs) return;
+                        if (!isRawViewfinderActive()) return;
+                        Log.w(TAG, "RAW VF starved: no frame 3s after configure; falling back to HAL");
+                        onRawViewfinderFailed();
+                    } catch (Exception ignored) {}
+                }, 3000L);
+            }
+        } catch (Exception ignored) {}
+    }
+
     /** Selected preview FPS range, intersected with the RAW stream cap when the RAW VF drives. */
     private Range<Integer> getPreviewFpsRange() {
         Range<Integer> sel = getSelectedFpsRange();
@@ -914,6 +993,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     private boolean mRawVfProbeOk;
     private int mRawVfFpsCap;
     private static final Set<String> RAW_VF_FAILED = Collections.synchronizedSet(new HashSet<>());
+    /** Resolved RAW reader usage per rawVfKey (GPU alloc pre-flight verdicts). */
+    private static final java.util.Map<String, Integer> RAW_VF_RESOLVED_USAGE =
+            Collections.synchronizedMap(new HashMap<>());
+    private volatile long mRawVfSessionStartNs;
+    private volatile long mRawVfLastFrameNs;
     /** Whether the HAL preview surface is in the current session (gates still-capture HAL target + fallback path). */
     private boolean mHalStreamInSession = true;
     private volatile int mRawVfSettleFrames;
@@ -947,6 +1031,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     /** Zero-copy RAW viewfinder feed: hands the frame HardwareBuffer to GL. */
     private void feedRawViewfinder(Image img) {
         if (mTextureView == null || android.os.Build.VERSION.SDK_INT < 31) return;
+        mRawVfLastFrameNs = SystemClock.elapsedRealtimeNanos();
         if (!isRawViewfinderActive()) return;
         // ISZ settle mask: count raw arrivals instead of feeding the finder.
         if (mRawVfSettleFrames > 0) { mRawVfSettleFrames--; return; }
@@ -3929,6 +4014,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
 
         if(mImageReaderRaw != null)
             mImageReaderRaw.close();
+        int preferredRawUsage;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && (PhotonCamera.getSettings().QuadBayer
                 || !(Build.BRAND.equalsIgnoreCase("oppo")
                 || Build.BRAND.equalsIgnoreCase("vivo")
@@ -3945,10 +4031,15 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             // 0x100000 private bit Adreno allocations expect alongside it,
             // and always request sampled-image usage (the unflagged branch
             // previously got none, demoting the finder to HAL on such devices).
-            mImageReaderRaw = ImageReader.newInstance(target.getWidth(), target.getHeight(), mTargetFormat, maxjpg, 0x00100000 | 0x100);
+            preferredRawUsage = 0x00100000 | 0x100;
         } else {
-            mImageReaderRaw = ImageReader.newInstance(target.getWidth(), target.getHeight(), mTargetFormat, maxjpg, 0x100);
+            preferredRawUsage = 0x100;
         }
+        // Pre-flight: some MTK/Mali gralloc builds reject RAW10+HW_TEXTURE
+        // at allocation time (lapis) — never configure a doomed GPU reader.
+        int rawUsage = rawReaderUsage(mTargetFormat, target.getWidth(), target.getHeight(),
+                preferredRawUsage);
+        mImageReaderRaw = ImageReader.newInstance(target.getWidth(), target.getHeight(), mTargetFormat, maxjpg, rawUsage);
         mImageReaderRaw.setOnImageAvailableListener(mOnRawImageAvailableListener, mBackgroundHandler);
         CameraMode mode = PhotonCamera.getSettings().selectedMode;
         if (mTargetFormat == RAW_FORMAT && PhotonCamera.getSettings().frameCount != 1
@@ -4227,6 +4318,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                     }
                     // When the session is ready, we start displaying the preview.
                     mCaptureSession = cameraCaptureSession;
+                    armRawVfWatchdog();
                     try {
                         // Auto focus should be continuous for camera preview.
                         //mPreviewRequestBuilder.set(CaptureRequest.CONTROL_AF_MODE,CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);

@@ -170,6 +170,28 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_MainRenderer_nati
     return static_cast<jint>(tex);
 }
 
+// Pre-flight for the RAW viewfinder GPU reader: test-allocate one buffer
+// with the exact gralloc format (0x20 for RAW10/RAW_SENSOR streams) and
+// usage the ImageReader will request. Some MTK/Mali gralloc builds reject
+// RAW10+HW_TEXTURE outright (lapis: "unsupported format 0x20 and usage
+// ...HW_TEXTURE"), which otherwise configures fine and then fails every
+// frame allocation, leaving a dead viewfinder.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeProbeRawGpuAlloc(
+        JNIEnv* /*env*/, jclass /*clazz*/, jint w, jint h, jint ahbFormat, jint usage) {
+    if (w <= 0 || h <= 0) return JNI_FALSE;
+    AHardwareBuffer_Desc desc{};
+    desc.width = static_cast<uint32_t>(w);
+    desc.height = static_cast<uint32_t>(h);
+    desc.layers = 1;
+    desc.format = static_cast<uint32_t>(ahbFormat);
+    desc.usage = static_cast<uint64_t>(usage);
+    AHardwareBuffer* buf = nullptr;
+    if (AHardwareBuffer_allocate(&desc, &buf) != 0 || buf == nullptr) return JNI_FALSE;
+    AHardwareBuffer_release(buf);
+    return JNI_TRUE;
+}
+
 static inline float halfToFloatH(uint16_t h) {
     int exp = (h >> 10) & 31;
     if (!exp) return float(h & 1023) * 0x1p-24f;

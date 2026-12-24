@@ -24,7 +24,7 @@ import java.util.ArrayList;
 
 // One synchronous capture. JNI borrows the direct buffers only for the duration of each call.
 @Keep
-final class KomputeBurst {
+public final class KomputeBurst {
     private final ArrayList<ImageFrame> frames;
     private final Parameters params;
     ByteBuffer bayer;
@@ -100,6 +100,23 @@ final class KomputeBurst {
             boolean binned, float strength, double[] tunables, String cache, AssetManager assets, Object replayDiagnostics);
     private static native void nativeRemosaicQuad(java.nio.ByteBuffer in, int bits, boolean fp16,
             java.nio.ByteBuffer out, int w, int h, int phase, float gainR, float gainG, float gainB);
+
+    private static native boolean nativeProbeRawGpuAlloc(int w, int h, int ahbFormat, int usage);
+
+    /**
+     * Test-allocates one RAW buffer with the given gralloc format/usage
+     * (RAW viewfinder GPU-reader pre-flight). Library-load failure is
+     * reported as "unknown" (true) so the caller keeps today's behavior
+     * and the frame-starvation watchdog remains the safety net.
+     */
+    public static boolean probeRawGpuAlloc(int w, int h, int ahbFormat, int usage) {
+        try {
+            System.loadLibrary("ncnnMl");
+            return nativeProbeRawGpuAlloc(w, h, ahbFormat, usage);
+        } catch (UnsatisfiedLinkError e) {
+            return true;
+        }
+    }
 
     /** ESD4D writes normalized fp16. */
     boolean outputIsF16 = true;
