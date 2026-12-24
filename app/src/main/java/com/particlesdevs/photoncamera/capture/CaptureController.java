@@ -1425,6 +1425,12 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         return Math.max(m[0] * 0.5 + m[1], 1e-9) / rawVfFrameDivisor();
     }
 
+    /** Single-frame offset variance (baseModel; undiminished). */
+    private double rawVfNoiseOSingle() {
+        double[] m = rawVfNoiseModel();
+        return m == null ? 0.001 : Math.max(m[1], 1e-12);
+    }
+
     private double rawVfNoiseO() {
         double[] m = rawVfNoiseModel();
         if (m == null) return 0.001;
@@ -1469,7 +1475,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             {
                 double nO = rawVfNoiseO();
                 double sig0 = Math.sqrt(Math.max(nO, 0.0));
-                float eps = (float) Math.max(1.0 / 4096.0, Math.min(0.015, sig0));
+                // Eps/denoise strength describe the *displayed* (single-frame)
+                // noise: use un-divided baseModel sigma. (Stacked sigma made
+                // denoise-lite inert at all ISOs since the divisor change.)
+                double sigSingle = Math.sqrt(Math.max(rawVfNoiseOSingle(), 0.0));
+                float eps = (float) Math.max(1.0 / 4096.0, Math.min(0.015, sigSingle * 0.5));
                 if (Math.abs(eps - mLastLlfEps) > 0.0005f) {
                     mLastLlfEps = eps;
                     mTextureView.setRawHwLlfEps(eps);
@@ -1493,8 +1503,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                             (float) (5.0 * sigM * wpF[1]),
                             (float) (5.0 * sigM * wpF[2])});
                 }
-                float dAmt = (float) Math.max(0.0, Math.min(0.85, sig0 * 30.0 - 0.15));
-                float dSig = (float) Math.max(0.02, Math.min(0.18, sig0 * 3.0));
+                // Gamma-domain shadow sigma ~3.5x linear sigma (derivative
+                // at L~0.02); amount ramps from there, off at low ISO.
+                double sigG = sigSingle * 3.5;
+                float dAmt = (float) Math.max(0.0, Math.min(0.85, (sigG - 0.008) * 18.0));
+                float dSig = (float) Math.max(0.01, Math.min(0.15, sigG));
                 if (Math.abs(dAmt - mLastDenoiseAmt) > 0.01f) {
                     mLastDenoiseAmt = dAmt;
                     mTextureView.setRawHwDenoise(dAmt, dSig);
