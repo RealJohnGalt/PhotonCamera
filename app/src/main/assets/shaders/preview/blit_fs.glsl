@@ -34,9 +34,13 @@ void main() {
     vec2 huv = vec2(vUv.x, 1.0 - vUv.y);
     vec4 sampled = texture(uTex, huv);
     float llfGain = 1.0;
+    float denomLuma = 0.0;
+    bool haveDenom = false;
     if (uLlfOn > 0.5) {
         float recon = texture(uLlfRecon, huv).r;
         float denom = texture(uLlfG1, huv).r;
+        denomLuma = denom;
+        haveDenom = true;
         llfGain = clamp((recon + uLlfEps) / (denom + uLlfEps), 0.25, 4.0);
         sampled.rgb *= llfGain;
     }
@@ -44,6 +48,15 @@ void main() {
         const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
         float lc = dot(sampled.rgb, LUMA);
         float shadowW = 1.0 - smoothstep(0.03, 0.35, lc);
+        if (haveDenom && shadowW > 0.001) {
+            // Pyramid-luma shadow blend: substitute the binomial-filtered
+            // G1 luma (denoised by construction) for the noisy per-pixel
+            // luma, keeping chroma. Nearly free (denom already fetched).
+            float target = denomLuma * llfGain;
+            vec3 pyr = sampled.rgb * (target / max(lc, 1e-4));
+            sampled.rgb = mix(sampled.rgb, pyr, uDenoiseAmt * shadowW * 0.7);
+            lc = dot(sampled.rgb, LUMA);
+        }
         if (shadowW > 0.001) {
             vec2 ts = vec2(1.0) / vec2(textureSize(uTex, 0));
             float inv2s2 = 1.0 / max(2.0 * uDenoiseSigma * uDenoiseSigma, 1e-6);
