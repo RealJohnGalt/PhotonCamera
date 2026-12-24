@@ -267,7 +267,7 @@ static void render(
         p.timings = &wall;
         p.gpuTimings = &gpu;
         wall.mark("metadataAndAssets");
-        auto ctx = ComputeContext::shared(cache, ComputeContext::QueuePriority::background);
+        auto ctx = ComputeContext::shared(cache, ComputeContext::QueuePriority::normal);
         wall.mark("createContext");
         SdrImage gain{};
         auto readback = renderPostReadback(*ctx, size, input, bytes / 2, p, shot.flag("hdr") ? &gain : nullptr, gainScale);
