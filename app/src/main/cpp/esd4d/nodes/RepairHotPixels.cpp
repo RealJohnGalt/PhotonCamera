@@ -17,7 +17,7 @@ struct RepairHotPixelsSettings {
     int MAX_REASONABLE_HOTPIXELS = 16000;
 
     TUNABLE_OPTION("Merge", "Enable hot-pixel correction",
-            "Repair isolated bright sensor defects before alignment. Uses the saved map even on single frames")
+            "Repair isolated bright sensor defects before alignment. Single frames and Unlimited use the saved map")
     bool enableHotPixelCorrection = false;
 
     TUNABLE_OPTION("Merge", "Detect hot pixels",
@@ -40,6 +40,7 @@ struct RepairHotPixelsSettings {
 #ifndef PHOTON_DISCOVER_TUNABLES
 #include "BurstPipeline.hpp"
 #include "EsdShaders.hpp"
+#include "RawTasks.hpp"
 #include "HotPixelMap.hpp"
 #include "framework/kompute/ComputeContext.hpp"
 #include "normalizeRaw.hpp"
@@ -456,12 +457,10 @@ struct Repair {
 };
 
 // Precompute which interpolation pairs are usable once, not for every frame.
-std::vector<Repair> makeRepairs(const Sensor& sensor, const std::vector<BurstFrame>& frames,
+std::vector<Repair> makeRepairs(const Sensor& sensor, int64_t longest,
                                 const HotPixelMap& history, const HotPixelMap& found, std::vector<size_t>& sites) {
     int w = sensor.width;
     std::vector<Repair> repairs;
-    int64_t longest = 0;
-    for (const auto& f : frames) longest = std::max(longest, f.exposureNs);
     auto add = [&](const HotPixel& p, int64_t minimum) {
         if (minimum > longest || !p.trusted()) return;
         const bool odd = (p.x + p.y) % 2;
@@ -501,15 +500,18 @@ std::vector<Repair> makeRepairs(const Sensor& sensor, const std::vector<BurstFra
     return repairs;
 }
 
-int repairFrame(BurstFrame& f, const std::vector<Repair>& repairs, NoiseModel noise) {
+template<class Read, class Write>
+int repairRange(const std::vector<Repair>& repairs, int64_t exposureNs, NoiseModel noise,
+                int begin, int end, Read read, Write write) {
     int count = 0;
-    for (const auto& r : repairs) {
-        if (r.minExposureNs && f.exposureNs < r.minExposureNs) continue;
+    for (int i = begin; i < end; ++i) {
+        const auto& r = repairs[i];
+        if (r.minExposureNs && exposureNs < r.minExposureNs) continue;
         float sum = 0, mass = 0;
         for (int k = 0; k < 4; ++k) {
             const int d = r.offsets[k];
             if (!d) continue;
-            const float a = halfValue(f.pixels[r.site - d]), b = halfValue(f.pixels[r.site + d]);
+            const float a = read(r.site - d), b = read(r.site + d);
             const float mean = .5f * (a + b);
             const float epsilon = std::max(1.f / 65535, std::sqrt(float(noise.s * mean + noise.o)));
             const float weight = 1 / ((k < 2 ? 2.f : 1.41421356f * r.diagonal) * (std::abs(a - b) + epsilon));
@@ -517,13 +519,48 @@ int repairFrame(BurstFrame& f, const std::vector<Repair>& repairs, NoiseModel no
             mass += weight;
         }
         if (mass > 0) {
-            f.pixels[r.site] = f32ToF16(sum / mass);
+            write(r.site, sum / mass);
             ++count;
         }
     }
     return count;
 }
+
+int repairFrame(BurstFrame& f, const std::vector<Repair>& repairs, NoiseModel noise) {
+    const int size = int(repairs.size());
+    auto repair = [&](int begin, int end) {
+        return repairRange(repairs, f.exposureNs, noise, begin, end,
+                           [&](size_t i) { return halfValue(f.pixels[i]); },
+                           [&](size_t i, float value) { f.pixels[i] = f32ToF16(value); });
+    };
+    if (size < 4096) return repair(0, size);
+    // makeRepairs excludes all repair sites from every interpolation pair.
+    // Each chunk writes distinct sites and only reads immutable neighbors.
+    std::atomic<int> count{0};
+    forRawChunks(size, 512, [&](int begin, int end) {
+        count.fetch_add(repair(begin, end), std::memory_order_relaxed);
+    });
+    return count.load(std::memory_order_relaxed);
+}
 } // namespace
+
+void repairMappedStack(const BurstOptions& opt, int64_t exposureNs, uint16_t* pixels) {
+    const auto& sensor = opt.sensor;
+    if (!opt.tunables.enableHotPixelCorrection || exposureNs <= 0 || opt.hotPixelDirectory.empty() ||
+        sensor.cfa < 0 || sensor.cfa > 3 || sensor.width < 10 || sensor.height < 10) return;
+    HotPixelMap history;
+    {
+        std::lock_guard lock(hotPixelStorageMutex);
+        history = loadHotPixels(opt, {});
+    }
+    // Unlimited never aligns or crops frames. Repair once in the final U16
+    // plane without quantizing the rest of the stack to half precision.
+    std::vector<size_t> sites;
+    auto repairs = makeRepairs(sensor, exposureNs, history, {}, sites);
+    repairRange(repairs, exposureNs, opt.sensorNoise, 0, int(repairs.size()),
+                [&](size_t i) { return pixels[i] / 65535.f; },
+                [&](size_t i, float value) { pixels[i] = std::lround(std::clamp(value, 0.f, 1.f) * 65535.f); });
+}
 
 void RepairHotPixels::run(BurstState& state) {
     const auto& opt = state.options;
@@ -538,8 +575,10 @@ void RepairHotPixels::run(BurstState& state) {
     Samples samples(sensor);
     auto matches = [&](const BurstFrame& f) { return f.exposureNs == ref.exposureNs && f.iso == ref.iso; };
     uint64_t matching = 0;
+    int64_t longest = 0;
     for (const auto& f : frames) {
         if (f.cropOrigin != ref.cropOrigin || f.binned != ref.binned) return;
+        longest = std::max(longest, f.exposureNs);
         if (matches(f)) ++matching;
     }
     // Select the same evenly spaced ranks without retaining a pointer per frame.
@@ -563,7 +602,7 @@ void RepairHotPixels::run(BurstState& state) {
     std::optional<std::promise<FrameRepair>> pending;
     if (search && !state.loader && state.useHalide && !history.empty()) {
         std::vector<size_t> sites;
-        auto prior = makeRepairs(sensor, frames, history, {}, sites);
+        auto prior = makeRepairs(sensor, longest, history, {}, sites);
         if (std::any_of(prior.begin(), prior.end(), [&](const Repair& r) { return r.minExposureNs <= ref.exposureNs; })) {
             BurstFrame preview;
             preview.pixels = ref.pixels;
@@ -589,7 +628,7 @@ void RepairHotPixels::run(BurstState& state) {
             saveHotPixels(opt, ref, history);
     }
     auto& sites = state.result.hotPixelSites;
-    auto repairs = makeRepairs(sensor, frames, history, found, sites);
+    auto repairs = makeRepairs(sensor, longest, history, found, sites);
     if (opt.hotPixelStats) stats.correctedPerFrame.resize(frames.size());
     if (!repairs.empty()) {
         state.repairFrame = [repairs = std::move(repairs), noise = state.result.appliedNoise,
