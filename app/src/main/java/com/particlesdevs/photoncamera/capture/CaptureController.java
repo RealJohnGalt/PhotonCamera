@@ -1498,15 +1498,20 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                             && mRawVfParams.whitePoint.length >= 3
                             ? mRawVfParams.whitePoint : new float[]{1f, 1f, 1f};
                     double sigM = Math.sqrt(Math.max(nO, 0.0));
+                    // Cap the linear floor: uncapped 5*sigma_merged floats
+                    // blacks away at extreme ISO (washout at 18000).
+                    double fl = Math.min(5.0 * sigM, 0.0063);
                     mTextureView.setRawHwBlackFloor(new float[]{
-                            (float) (5.0 * sigM * wpF[0]),
-                            (float) (5.0 * sigM * wpF[1]),
-                            (float) (5.0 * sigM * wpF[2])});
+                            (float) (fl * wpF[0]),
+                            (float) (fl * wpF[1]),
+                            (float) (fl * wpF[2])});
                 }
                 // Gamma-domain shadow sigma ~3.5x linear sigma (derivative
                 // at L~0.02); amount ramps from there, off at low ISO.
+                // Ramp recalibrated: previous mapping left denoise inert
+                // even at ISO 18000 (sigG~0.021 -> amt 0.23).
                 double sigG = sigSingle * 3.5;
-                float dAmt = (float) Math.max(0.0, Math.min(0.85, (sigG - 0.008) * 18.0));
+                float dAmt = (float) Math.max(0.0, Math.min(0.9, (sigG - 0.004) * 45.0));
                 float dSig = (float) Math.max(0.01, Math.min(0.15, sigG));
                 if (Math.abs(dAmt - mLastDenoiseAmt) > 0.01f) {
                     mLastDenoiseAmt = dAmt;

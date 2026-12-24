@@ -13,6 +13,7 @@ uniform float uSnapshotAlpha;
 // foggy lifted blacks. Epsilon adapts to the noise model (uniform).
 uniform sampler2D uLlfRecon;
 uniform sampler2D uLlfG1;
+uniform sampler2D uLlfG2;
 uniform float uLlfEps;
 uniform float uLlfOn;
 // Shadow denoise-lite: 4-tap luma-similarity bilateral, masked to deep
@@ -49,12 +50,20 @@ void main() {
         float lc = dot(sampled.rgb, LUMA);
         float shadowW = 1.0 - smoothstep(0.03, 0.35, lc);
         if (haveDenom && shadowW > 0.001) {
-            // Pyramid-luma shadow blend: substitute the binomial-filtered
-            // G1 luma (denoised by construction) for the noisy per-pixel
-            // luma, keeping chroma. Nearly free (denom already fetched).
-            float target = denomLuma * llfGain;
-            vec3 pyr = sampled.rgb * (target / max(lc, 1e-4));
-            sampled.rgb = mix(sampled.rgb, pyr, uDenoiseAmt * shadowW * 0.7);
+            // Wavelet-shrinkage luma denoise from pyramid levels: shrink
+            // detail coefficients (G1-G2, G0-G1) by noise-scaled soft
+            // thresholds, substitute resulting luma, keep chroma. G1/G2
+            // are binomial-filtered (denoised by construction); G2 falls
+            // back to G1 when the pyramid has <3 levels (d1 = 0).
+            float g1 = denomLuma * llfGain;
+            float g2 = texture(uLlfG2, huv).r * llfGain;
+            float d1 = g1 - g2;
+            float s1 = sign(d1) * max(abs(d1) - uDenoiseSigma * 0.8, 0.0);
+            float d0 = lc - g1;
+            float s0 = sign(d0) * max(abs(d0) - uDenoiseSigma * 1.6, 0.0);
+            float denLuma = g2 + s1 + s0;
+            vec3 wav = sampled.rgb * (denLuma / max(lc, 1e-4));
+            sampled.rgb = mix(sampled.rgb, wav, uDenoiseAmt * shadowW);
             lc = dot(sampled.rgb, LUMA);
         }
         if (shadowW > 0.001) {
@@ -71,7 +80,15 @@ void main() {
                 sum += n * wgt;
                 wsum += wgt;
             }
-            sampled.rgb = mix(sampled.rgb, sum / wsum, uDenoiseAmt * shadowW);
+            vec3 filt = sum / wsum;
+            sampled.rgb = mix(sampled.rgb, filt, uDenoiseAmt * shadowW);
+            // Chroma lowpass in shadows (reuses bilateral taps): perceived
+            // washout at high ISO is largely chroma speckle.
+            float lf = dot(filt, LUMA);
+            if (lf > 1e-4) {
+                vec3 filtChroma = filt * (lc / lf);
+                sampled.rgb = mix(sampled.rgb, filtChroma, uDenoiseAmt * shadowW * 0.5);
+            }
         }
     }
     // Mode/aspect switch crossfade (same mapping as main_fs).

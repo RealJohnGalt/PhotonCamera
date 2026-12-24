@@ -552,6 +552,11 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
                 GLES20.glUniform1i(uBlitLlfG1, 3);
                 GLES20.glActiveTexture(GLES30.GL_TEXTURE3);
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, g1Tex);
+                int g2Tex = (mLlfLevels >= 3 && mLlfGTex != null && mLlfGTex[2] != 0)
+                        ? mLlfGTex[2] : g1Tex;
+                GLES20.glUniform1i(uBlitLlfG2, 5);
+                GLES20.glActiveTexture(GLES30.GL_TEXTURE5);
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, g2Tex);
                 GLES20.glUniform1f(uBlitLlfEps, mLlfEps);
                 GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             }
@@ -944,7 +949,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private volatile int mPendingShadingCols, mPendingShadingRows;
     private int mHwFbo, mHwFboTex, mHwFboW, mHwFboH;
     private int mBlitProgram, uBlitTex, uBlitCornerRadius, uBlitSharpOrigin, uBlitResolution,
-            uBlitSnapshot, uBlitSnapshotAlpha, uBlitLlfRecon, uBlitLlfG1, uBlitLlfEps, uBlitLlfOn,
+            uBlitSnapshot, uBlitSnapshotAlpha, uBlitLlfRecon, uBlitLlfG1, uBlitLlfG2, uBlitLlfEps, uBlitLlfOn,
             uBlitDenoiseAmt, uBlitDenoiseSigma;
     private volatile float mLlfEps = 1f / 4096f;
     private volatile float mDenoiseAmt;
@@ -1933,6 +1938,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             uBlitSnapshotAlpha = GLES20.glGetUniformLocation(mBlitProgram, "uSnapshotAlpha");
             uBlitLlfRecon = GLES20.glGetUniformLocation(mBlitProgram, "uLlfRecon");
             uBlitLlfG1 = GLES20.glGetUniformLocation(mBlitProgram, "uLlfG1");
+            uBlitLlfG2 = GLES20.glGetUniformLocation(mBlitProgram, "uLlfG2");
             uBlitLlfEps = GLES20.glGetUniformLocation(mBlitProgram, "uLlfEps");
             uBlitLlfOn = GLES20.glGetUniformLocation(mBlitProgram, "uLlfOn");
             uBlitDenoiseAmt = GLES20.glGetUniformLocation(mBlitProgram, "uDenoiseAmt");
