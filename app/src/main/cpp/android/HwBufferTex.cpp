@@ -12,6 +12,7 @@
 #include <vector>
 #include <cstring>
 #include <cmath>
+#include <omp.h>
 #include <unordered_map>
 
 // Declared in hardware_buffer.h only for newer API levels; resolve directly.
@@ -186,11 +187,17 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
     uint16_t* out = static_cast<uint16_t*>(env->GetDirectBufferAddress(outBuffer));
     if (!src || !out || w < 4 || h < 4) return;
     const int pixels = w * h;
+    // Explicit thread count: the global libomp pin is owned by the ncnn
+    // nets (2-4 threads) and must not throttle this compute/memory-heavy
+    // kernel (50MP frames took >100s under the inherited pin). Static
+    // scratch below assumes the serial caller in KomputeBurst.collect()
+    // (same contract as `unpacked`).
+    const int nThreads = std::min(8, std::max(1, omp_get_num_procs()));
     static std::vector<uint16_t> unpacked;
     unpacked.resize(pixels);
     if (fp16) {
         const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src);
-        #pragma omp parallel for schedule(static)
+        #pragma omp parallel for schedule(static) num_threads(nThreads)
         for (int p = 0; p < pixels; p++) {
             float v = halfToFloatH(s16[p]) * 1023.f;
             unpacked[p] = static_cast<uint16_t>(v <= 0.f ? 0 : v >= 1023.f ? 1023 : int(v + 0.5f));
@@ -221,7 +228,7 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
             sigma = diffs[mid] / 0.6745f / 1.41421f;
         }
         const float thresh = std::max(8.f * sigma, 4.f);
-        #pragma omp parallel for schedule(static)
+        #pragma omp parallel for schedule(static) num_threads(nThreads)
         for (int by = 0; by < h / 2; by++) {
             for (int bx = 0; bx < w / 2; bx++) {
                 int p00 = (2 * by) * w + 2 * bx;
@@ -247,8 +254,9 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
         int fx = (mx & 1) ^ px, fy = (my & 1) ^ py;
         return (fx + fy == 1) ? 1 : (fx == 0 ? 0 : 2);
     };
-    std::vector<float> Mblk(mw * mh);
-    #pragma omp parallel for schedule(static)
+    static std::vector<float> Mblk;
+    Mblk.resize(mw * mh);
+    #pragma omp parallel for schedule(static) num_threads(nThreads)
     for (int my = 0; my < mh; my++) {
         for (int mx = 0; mx < mw; mx++) {
             int p00 = (2 * my) * w + 2 * mx;
@@ -275,7 +283,10 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
         float bot = at(iv + 1, iu) * (1 - fu) + at(iv + 1, iu + 1) * fu;
         return top * (1 - fv) + bot * fv;
     };
-    std::vector<float> subR(gw * gh), subB(gw * gh), subG1(gw * gh), subG2(gw * gh);
+    static std::vector<float> subR, subB, subG1, subG2;
+    subR.resize(gw * gh); subB.resize(gw * gh);
+    subG1.resize(gw * gh); subG2.resize(gw * gh);
+    #pragma omp parallel for schedule(static) num_threads(nThreads)
     for (int j = 0; j < gh; j++) {
         for (int i = 0; i < gw; i++) {
             subR[j * gw + i] = Mblk[(2 * j + py) * mw + (2 * i + px)];
@@ -284,9 +295,15 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
             subG2[j * gw + i] = Mblk[(2 * j + (py ^ 1)) * mw + (2 * i + px)];
         }
     }
-    // Coarse RGB planes (full res, separable output channels computed on fly below)
-    std::vector<float> coarseR(pixels), coarseG(pixels), coarseB(pixels);
-    #pragma omp parallel for schedule(static)
+    // Coarse RGB planes + per-sample residuals in one pass: the residual
+    // at p needs only p's own coarse value, so the separate sweep over
+    // three full-res planes is redundant. Static scratch is reused across
+    // frames (every element is written before read), avoiding per-frame
+    // mmap + zero-fill of ~800MB at 50MP.
+    static std::vector<float> coarseR, coarseG, coarseB, resid;
+    coarseR.resize(pixels); coarseG.resize(pixels);
+    coarseB.resize(pixels); resid.resize(pixels);
+    #pragma omp parallel for schedule(static) num_threads(nThreads)
     for (int y = 0; y < h; y++) {
         for (int x = 0; x < w; x++) {
             int p = y * w + x;
@@ -294,14 +311,6 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
             coarseB[p] = upsampleSub(subB, px ^ 1, py ^ 1, float(x), float(y));
             coarseG[p] = 0.5f * (upsampleSub(subG1, px ^ 1, py, float(x), float(y)) +
                                  upsampleSub(subG2, px, py ^ 1, float(x), float(y)));
-        }
-    }
-    // Residuals at quad sample positions
-    std::vector<float> resid(pixels, 0.f);
-    #pragma omp parallel for schedule(static)
-    for (int y = 0; y < h; y++) {
-        for (int x = 0; x < w; x++) {
-            int p = y * w + x;
             int ch = macroColor(x >> 1, y >> 1);
             float c0 = ch == 0 ? coarseR[p] : (ch == 1 ? coarseG[p] : coarseB[p]);
             resid[p] = float(unpacked[p]) - c0;
@@ -357,7 +366,7 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
         if (L < 1e-3f) return d;
         return L * std::tanh(d / L);
     };
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for schedule(static) num_threads(nThreads)
     for (int y = 0; y < h; y++) {
         const int fy = (y & 1) ^ py;
         uint16_t* orow = &out[y * w];
