@@ -929,6 +929,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     private RawVfToneSettings mRawVfTone;
     private float[] mLlfLutCache;
     private float mLastVfRenderScale = -1f;
+    private float mLastVfIsoCap = 1f;
+    private int mRawVfIsoCapLevel;
     private float mLastLlfEps = -1f;
     private float mLastDenoiseAmt = -1f;
     private long mLlfLutSig;
@@ -1530,6 +1532,24 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 if (Math.abs(vfScale - mLastVfRenderScale) > 0.001f) {
                     mLastVfRenderScale = vfScale;
                     mTextureView.setRawHwUserScale(vfScale);
+                }
+            } catch (Exception ignored) {}
+            // ISO render-scale cap: at high ISO the finder is noise-limited,
+            // so rendering lower averages more sensor pixels per display
+            // pixel (pure spatial lowpass, no temporal artifacts). Hysteresis
+            // bands keep AE ISO bounce from pumping the scale.
+            try {
+                int isoNow = mRawVfParams != null ? mRawVfParams.iso : 0;
+                if (isoNow >= 3600) mRawVfIsoCapLevel = 2;
+                else if (isoNow >= 2800) { if (mRawVfIsoCapLevel < 1) mRawVfIsoCapLevel = 1; }
+                else if (isoNow >= 1800) mRawVfIsoCapLevel = 1;
+                else if (isoNow >= 1400) { if (mRawVfIsoCapLevel == 2) mRawVfIsoCapLevel = 1; }
+                else mRawVfIsoCapLevel = 0;
+                float isoCap = mRawVfIsoCapLevel >= 2 ? 0.62f
+                        : mRawVfIsoCapLevel == 1 ? 0.80f : 1f;
+                if (Math.abs(isoCap - mLastVfIsoCap) > 0.001f) {
+                    mLastVfIsoCap = isoCap;
+                    mTextureView.setRawHwIsoScaleCap(isoCap);
                 }
             } catch (Exception ignored) {}
             if (mRawVfParams != null && mRawVfParams.HSVMap != null) {

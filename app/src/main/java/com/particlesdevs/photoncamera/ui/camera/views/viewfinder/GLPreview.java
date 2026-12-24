@@ -312,6 +312,14 @@ public class GLPreview extends GLSurfaceView {
         }
     }
 
+    /** ISO render-scale cap (1.0 = uncapped) for the RAW viewfinder governor. */
+    public void setRawHwIsoScaleCap(float frac) {
+        if (mRenderer != null) {
+            queueEvent(() -> mRenderer.setRawHwIsoScaleCap(frac));
+            requestRender();
+        }
+    }
+
     /** Per-channel black levels + CCM for the RAW quad viewfinder. */
     public void setRawQuadHwColor(float[] black3, float[] ccmColumnMajor) {
         if (mRenderer != null) {
