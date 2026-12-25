@@ -1,0 +1,42 @@
+#version 450
+// Compute port of llf_expand_fs: exact binomial 2x expansion phases.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uSrc;
+layout(set = 0, binding = 1) uniform sampler2D uFine;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D uOut;
+layout(push_constant) uniform Push {
+    ivec2 uCoarseSize;
+    vec2 _pad;
+} P;
+float at(ivec2 q) {
+    q = clamp(q, ivec2(0), P.uCoarseSize - ivec2(1));
+    return texelFetch(uSrc, q, 0).r;
+}
+float expandBinom(ivec2 p) {
+    ivec2 c = p >> 1;
+    bool ox = (p.x & 1) != 0;
+    bool oy = (p.y & 1) != 0;
+    if (!ox && !oy) {
+        return (at(c + ivec2(-1, -1)) + 6.0 * at(c + ivec2(0, -1)) + at(c + ivec2(1, -1))
+                + 6.0 * at(c + ivec2(-1, 0)) + 36.0 * at(c) + 6.0 * at(c + ivec2(1, 0))
+                + at(c + ivec2(-1, 1)) + 6.0 * at(c + ivec2(0, 1)) + at(c + ivec2(1, 1)))
+                * (1.0 / 64.0);
+    } else if (ox && !oy) {
+        return ((at(c + ivec2(0, -1)) + at(c + ivec2(1, -1)))
+                + 6.0 * (at(c) + at(c + ivec2(1, 0)))
+                + (at(c + ivec2(0, 1)) + at(c + ivec2(1, 1)))) * (1.0 / 16.0);
+    } else if (!ox && oy) {
+        return ((at(c + ivec2(-1, 0)) + at(c + ivec2(-1, 1)))
+                + 6.0 * (at(c) + at(c + ivec2(0, 1)))
+                + (at(c + ivec2(1, 0)) + at(c + ivec2(1, 1)))) * (1.0 / 16.0);
+    } else {
+        return (at(c) + at(c + ivec2(1, 0)) + at(c + ivec2(0, 1)) + at(c + ivec2(1, 1)))
+                * 0.25;
+    }
+}
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= imageSize(uOut).x || p.y >= imageSize(uOut).y) return;
+    float g = texelFetch(uFine, p, 0).r;
+    imageStore(uOut, p, vec4(g + expandBinom(p), 0.0, 0.0, 1.0));
+}

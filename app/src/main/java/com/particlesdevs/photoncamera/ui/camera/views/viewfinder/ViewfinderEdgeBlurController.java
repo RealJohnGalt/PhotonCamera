@@ -14,7 +14,7 @@ import androidx.constraintlayout.widget.ConstraintLayout;
  */
 public class ViewfinderEdgeBlurController {
     private final ConstraintLayout root;
-    private final GLPreview preview;
+    private final VulkanPreview preview;
     private final View frame;
     private boolean enabled;
     private int lastLeft = Integer.MIN_VALUE;
@@ -28,7 +28,7 @@ public class ViewfinderEdgeBlurController {
     private boolean lastFullBleed;
     private boolean lastPreviewEnabled;
 
-    public ViewfinderEdgeBlurController(ConstraintLayout root, GLPreview preview, View frame) {
+    public ViewfinderEdgeBlurController(ConstraintLayout root, VulkanPreview preview, View frame) {
         this.root = root;
         this.preview = preview;
         this.frame = frame;

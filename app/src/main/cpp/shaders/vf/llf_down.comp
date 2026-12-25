@@ -1,0 +1,29 @@
+#version 450
+// Compute port of llf_down_fs: separable binomial [1 4 6 4 1], decimate x2.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uTex;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D uOut;
+layout(push_constant) uniform Push {
+    ivec2 uInSize;
+    int uStage; // 0 = horizontal, 1 = vertical
+    int _pad;
+} P;
+float at(ivec2 p) {
+    p = clamp(p, ivec2(0), P.uInSize - ivec2(1));
+    return texelFetch(uTex, p, 0).r;
+}
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= imageSize(uOut).x || p.y >= imageSize(uOut).y) return;
+    float s;
+    if (P.uStage == 0) {
+        ivec2 c = ivec2(p.x * 2, p.y);
+        s = at(c + ivec2(-2, 0)) + 4.0 * at(c + ivec2(-1, 0)) + 6.0 * at(c)
+                + 4.0 * at(c + ivec2(1, 0)) + at(c + ivec2(2, 0));
+    } else {
+        ivec2 c = ivec2(p.x, p.y * 2);
+        s = at(c + ivec2(0, -2)) + 4.0 * at(c + ivec2(0, -1)) + 6.0 * at(c)
+                + 4.0 * at(c + ivec2(0, 1)) + at(c + ivec2(0, 2));
+    }
+    imageStore(uOut, p, vec4(s * (1.0 / 16.0), 0.0, 0.0, 1.0));
+}

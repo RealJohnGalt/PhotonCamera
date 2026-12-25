@@ -1,0 +1,33 @@
+#version 450
+// HAL preview conversion: sampled YUV/RGBA source image -> RGBA8
+// intermediate at display orientation. Rotation quarter-turns and mirror
+// are baked here (identity transform to SurfaceFlinger). YUV sources use a
+// YCbCr-conversion sampler (binding 0 declared with conversion via the
+// pipeline's sampler creation; RGBA sources sample normally).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uSrc;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D uOut;
+layout(push_constant) uniform Push {
+    vec4 srcSizeMirror; // xy: source texels, z: mirror, w: unused
+    ivec4 rot;          // x: quarter-turns
+} P;
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 outSize = imageSize(uOut);
+    if (id.x >= outSize.x || id.y >= outSize.y) return;
+    vec2 uv = (vec2(id) + 0.5) / vec2(outSize);
+    // Display uv (top-origin) -> sensor uv via the same centered rotation
+    // as the GL sharp pass (texCoord there was bottom-origin; flip y here
+    // to land in the same sensor orientation).
+    vec2 c = vec2(uv.x, 1.0 - uv.y) - 0.5;
+    vec2 suv;
+    int rot = P.rot.x & 3;
+    if (rot == 0) suv = vec2(c.x, c.y);
+    else if (rot == 1) suv = vec2(c.y, -c.x);
+    else if (rot == 2) suv = vec2(-c.x, -c.y);
+    else suv = vec2(-c.y, c.x);
+    if (P.srcSizeMirror.z > 0.5) suv.x = -suv.x;
+    suv += 0.5;
+    vec4 col = textureLod(uSrc, clamp(suv, vec2(0.0), vec2(1.0)), 0.0);
+    imageStore(uOut, id, col);
+}

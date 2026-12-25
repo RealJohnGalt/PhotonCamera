@@ -1,0 +1,49 @@
+#version 450
+// Separable gaussian blur pass (compute port of blur2d_fs / blur_oes_fs
+// dual-iteration scheme): 17-tap gaussian, sigma^2 = 18, tap offsets in
+// source texels. uMode 0: sample the source image through the sharp-rect
+// uv mapping (first pass, folds the copy/scale into the blur); mode 1:
+// sample the blur ping-pong image directly.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uSrc;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D uOut;
+layout(push_constant) uniform Push {
+    vec2 srcSize;       // source image texels
+    vec2 dstSize;       // blur target texels (= sharp rect size)
+    vec2 sharpUvMin;    // sharp rect in source uv
+    vec2 sharpUvSize;   // sharp rect size in source uv
+    vec2 offsetPx;      // tap spread in destination texels (one axis nonzero)
+    int mode;
+    int _pad;
+} P;
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    if (id.x >= int(P.dstSize.x) || id.y >= int(P.dstSize.y)) return;
+    vec2 baseUv;
+    vec2 tapStepUv;
+    if (P.mode == 0) {
+        // texel -> sharp-rect-local uv -> source uv
+        vec2 local = (vec2(id) + 0.5) / P.dstSize;
+        baseUv = P.sharpUvMin + local * P.sharpUvSize;
+        tapStepUv = P.offsetPx * P.sharpUvSize / P.dstSize / (8.0 * P.srcSize);
+        // Note: offsetPx is in destination texels; one destination texel
+        // spans sharpUvSize/dstSize of source uv; taps span +-offsetPx.
+    } else {
+        baseUv = (vec2(id) + 0.5) / P.dstSize;
+        tapStepUv = P.offsetPx / (8.0 * P.srcSize);
+    }
+    vec3 sum = vec3(0.0);
+    float wsum = 0.0;
+    for (int i = -8; i <= 8; i++) {
+        float w = exp(-0.5 * float(i * i) / 18.0);
+        vec2 uv = baseUv + tapStepUv * float(i);
+        if (P.mode == 0) {
+            uv = clamp(uv, P.sharpUvMin, P.sharpUvMin + P.sharpUvSize);
+        } else {
+            uv = clamp(uv, vec2(0.0), vec2(1.0));
+        }
+        sum += textureLod(uSrc, uv, 0.0).rgb * w;
+        wsum += w;
+    }
+    imageStore(uOut, id, vec4(sum / wsum, 1.0));
+}

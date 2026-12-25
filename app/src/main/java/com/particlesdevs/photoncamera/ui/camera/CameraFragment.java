@@ -118,10 +118,9 @@ import com.particlesdevs.photoncamera.ui.camera.model.CameraFragmentModel;
 import com.particlesdevs.photoncamera.ui.camera.viewmodel.*;
 import com.particlesdevs.photoncamera.ui.camera.views.LensZoomBarController;
 import com.particlesdevs.photoncamera.ui.camera.views.viewfinder.ViewfinderEdgeBlurController;
-import com.particlesdevs.photoncamera.ui.camera.views.viewfinder.MainRenderer;
 import com.particlesdevs.photoncamera.ui.camera.views.settingsbar.SettingsBarLayout;
 import com.particlesdevs.photoncamera.util.BlurSupport;
-import com.particlesdevs.photoncamera.ui.camera.views.viewfinder.GLPreview;
+import com.particlesdevs.photoncamera.ui.camera.views.viewfinder.VulkanPreview;
 import com.particlesdevs.photoncamera.ui.camera.views.viewfinder.SurfaceViewOverViewfinder;
 import com.particlesdevs.photoncamera.ui.settings.SettingsActivity;
 import com.particlesdevs.photoncamera.util.SecureCameraHelper;
@@ -213,7 +212,7 @@ public class CameraFragment extends Fragment {
     // callback threads; volatile + local-copy access keeps them consistent.
     private volatile MediaPlayer burstPlayer;
     private volatile MediaPlayer endPlayer;
-    public GLPreview textureView;
+    public VulkanPreview textureView;
     private NotificationManagerCompat notificationManager;
     private SettingsManager settingsManager;
     private SupportedDevice supportedDevice;
@@ -802,8 +801,8 @@ public class CameraFragment extends Fragment {
             };
 
     /** Scratch/applied spec lists so the renderer only receives real changes. */
-    private final List<MainRenderer.PanelBlurSpec> scratchBlurSpecs = new ArrayList<>(8);
-    private List<MainRenderer.PanelBlurSpec> appliedBlurSpecs;
+    private final List<VulkanPreview.PanelBlurSpec> scratchBlurSpecs = new ArrayList<>(8);
+    private List<VulkanPreview.PanelBlurSpec> appliedBlurSpecs;
     private boolean settingsBarScrimActive;
 
     /**
@@ -1080,7 +1079,7 @@ public class CameraFragment extends Fragment {
                 + view.getTranslationY() - previewLocation[1];
         float halfW = view.getWidth() * scaleX / 2f;
         float halfH = view.getHeight() * scaleY / 2f;
-        scratchBlurSpecs.add(new MainRenderer.PanelBlurSpec(true,
+        scratchBlurSpecs.add(new VulkanPreview.PanelBlurSpec(true,
                 centerX, centerY, halfW, halfH, view.getRotation(),
                 radiusIsScaled ? cornerRadiusPx : cornerRadiusPx * scaleX,
                 camPanelBlurPx, alpha,
@@ -1088,8 +1087,8 @@ public class CameraFragment extends Fragment {
                 shoulderRadiusPx * Math.min(scaleX, scaleY)));
     }
 
-    private static boolean sameBlurSpecs(List<MainRenderer.PanelBlurSpec> a,
-                                         List<MainRenderer.PanelBlurSpec> b) {
+    private static boolean sameBlurSpecs(List<VulkanPreview.PanelBlurSpec> a,
+                                         List<VulkanPreview.PanelBlurSpec> b) {
         if (b == null) {
             return a.isEmpty();
         }
@@ -1097,8 +1096,8 @@ public class CameraFragment extends Fragment {
             return false;
         }
         for (int i = 0; i < a.size(); i++) {
-            MainRenderer.PanelBlurSpec s = a.get(i);
-            MainRenderer.PanelBlurSpec t = b.get(i);
+            VulkanPreview.PanelBlurSpec s = a.get(i);
+            VulkanPreview.PanelBlurSpec t = b.get(i);
             if (changed(s.centerX, t.centerX) || changed(s.centerY, t.centerY)
                     || changed(s.halfW, t.halfW) || changed(s.halfH, t.halfH)
                     || changed(s.angle, t.angle) || changed(s.cornerRadius, t.cornerRadius)

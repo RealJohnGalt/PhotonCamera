@@ -1,0 +1,88 @@
+#version 450
+// Compute port of panel_blur_fs: frosted-glass panel rects sampled from the
+// blurred preview, composited over the sharp frame in the presentation
+// image (load-modify-store per texel). Panel geometry arrives via UBO in
+// GL framebuffer coordinates (origin bottom-left, as the Java side packs
+// it, mirroring compositePanels); fragCoord here reproduces GL coords.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uBlur;
+layout(set = 0, binding = 1, rgba8) uniform image2D uOut;
+layout(std140, binding = 2) uniform Panels {
+    vec4 centerHalf[8];  // xy center (GL coords), zw half size
+    vec4 misc[8];        // angle, radius, alpha, pillTop
+    vec4 dome[8];        // domeHeight, shoulderRadius, enabled, pad
+    vec4 sampleMinMax;   // xy sampleMin uv, zw sampleMax uv
+    vec4 viewSize;       // xy surface size
+    int panelCount;
+    int _pad[3];
+} Pn;
+float panelDist(int idx, vec2 fragCoord) {
+    vec2 center = Pn.centerHalf[idx].xy;
+    vec2 halfSize = Pn.centerHalf[idx].zw;
+    float angle = Pn.misc[idx].x;
+    float radius = Pn.misc[idx].y;
+    float pillTop = Pn.misc[idx].w;
+    float domeHeight = Pn.dome[idx].x;
+    float shoulderRadius = Pn.dome[idx].y;
+    vec2 d = fragCoord - center;
+    float c = cos(angle);
+    float s = sin(angle);
+    vec2 lp = vec2(c * d.x + s * d.y, -s * d.x + c * d.y);
+    float dist;
+    if (pillTop > 0.5) {
+        if (domeHeight > 0.5) {
+            vec2 p = vec2(lp.x, halfSize.y - lp.y);
+            float a = halfSize.x;
+            float h = 2.0 * halfSize.y;
+            float rb = shoulderRadius;
+            float aspect = a / domeHeight;
+            float domeR = (domeHeight / 2.0) * (1.0 + aspect * aspect);
+            float domeCy = pillTop - domeHeight + domeR;
+            float sq = sqrt(max((domeR - rb) * (domeR - rb) - (a - rb) * (a - rb), 0.0));
+            float sy = domeCy - sq;
+            float tRy = domeCy - domeR * sq / max(domeR - rb, 0.001);
+            float sdUncut = length(vec2(abs(p.x) - (a - rb), p.y - sy)) - rb;
+            float upperBox = max(max(max(abs(p.x) - a, pillTop - p.y), p.y - (h - radius)),
+                    min(min(abs(p.x) - (a - rb), sdUncut), min(p.y - tRy, sy - p.y)));
+            float innerRect = max(max(max(abs(p.x) - (a - radius), pillTop - p.y), p.y - h),
+                    min(min(abs(p.x) - (a - rb), sdUncut), min(p.y - tRy, sy - p.y)));
+            vec2 cq = vec2(abs(p.x) - (a - radius), p.y - (h - radius));
+            float cornerDiscs = length(cq) - radius;
+            dist = min(upperBox, min(innerRect, cornerDiscs));
+            vec2 dq = p - vec2(0.0, domeCy);
+            float dd = max(length(dq) - domeR, max(p.y - sy, abs(p.x) - a));
+            float sd = max(sdUncut, p.y - sy);
+            dd = max(dd, min(min(abs(p.x) - (a - rb), sd), p.y - tRy));
+            dist = min(dist, min(dd, sd));
+        } else {
+            vec2 pillCentre = vec2(0.0, -pillTop / 2.0);
+            vec2 pillHalf = max(vec2(halfSize.x - radius,
+                    halfSize.y - pillTop / 2.0 - radius), vec2(0.0));
+            vec2 q = abs(lp - pillCentre) - pillHalf;
+            dist = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+        }
+    } else {
+        vec2 q = abs(lp) - max(halfSize - vec2(radius), vec2(0.0));
+        dist = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+    }
+    return dist;
+}
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 outSize = imageSize(uOut);
+    if (id.x >= outSize.x || id.y >= outSize.y) return;
+    vec2 fragCoord = vec2(float(id.x) + 0.5, float(outSize.y - 1 - id.y) + 0.5);
+    vec4 cur = imageLoad(uOut, id);
+    vec3 acc = cur.rgb;
+    for (int i = 0; i < 8; i++) {
+        if (i >= Pn.panelCount) break;
+        if (Pn.dome[i].z < 0.5) continue;
+        float dist = panelDist(i, fragCoord);
+        float mask = 1.0 - smoothstep(-1.0, 1.0, dist);
+        if (mask <= 0.001) continue;
+        vec2 uv = clamp(fragCoord / Pn.viewSize.xy, Pn.sampleMinMax.xy, Pn.sampleMinMax.zw);
+        vec3 blurred = textureLod(uBlur, uv, 0.0).rgb;
+        acc = mix(acc, blurred, mask * Pn.misc[i].z);
+    }
+    imageStore(uOut, id, vec4(acc, cur.a));
+}

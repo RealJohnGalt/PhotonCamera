@@ -23,7 +23,7 @@
                 sizes it to the viewfinder frame (default) or the whole layout when the
                 edge-blur option is on; the renderer letterboxes the sharp image and paints
                 the mirrored blurred bands around it. -->
-        <com.particlesdevs.photoncamera.ui.camera.views.viewfinder.GLPreview
+        <com.particlesdevs.photoncamera.ui.camera.views.viewfinder.VulkanPreview
                 android:id="@+id/texture"
                 android:layout_width="0dp"
                 android:layout_height="0dp"

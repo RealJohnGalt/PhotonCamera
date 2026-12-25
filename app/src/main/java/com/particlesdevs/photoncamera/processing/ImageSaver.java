@@ -76,32 +76,31 @@ public class ImageSaver {
 
     public void initProcess(ImageReader mReader) {
         Log.v(TAG, "initProcess()");
+        Image mImage;
+        try {
+            mImage = mReader.acquireNextImage();
+        } catch (Exception ignored) {
+            return;
+        }
+        if (mImage == null)
+            return;
+        initProcessImage(mImage);
+    }
+
+    /** As {@link #initProcess(ImageReader)} for an already-acquired image
+     *  (shared with the Vulkan HAL presenter, which holds its own AHB ref).
+     *  Ownership of the image transfers to the saver implementation. */
+    public void initProcessImage(Image mImage) {
         if((frameCounter < desiredFrameCount) || desiredFrameCount == -1) {
             Log.v(TAG, "initProcess() : called from \"" + Thread.currentThread().getName() + "\" Thread");
-            Image mImage;
-            try {
-                mImage = mReader.acquireNextImage();
-            } catch (Exception ignored) {
-                return;
-            }
-            if (mImage == null)
-                return;
             int format = mImage.getFormat();
-            imageFormat = mReader.getImageFormat();
+            imageFormat = format;
             implementation = getImageSaver(format, implementation);
             Log.d(TAG,"Implementation:" + implementation);
             implementation.frameCount = desiredFrameCount;
             implementation.newBurst = newBurst;
             implementation.addImage(mImage);
         } else {
-            Image mImage;
-            try {
-                mImage = mReader.acquireNextImage();
-            } catch (Exception ignored) {
-                return;
-            }
-            if (mImage == null)
-                return;
             mImage.close();
         }
         frameCounter++;

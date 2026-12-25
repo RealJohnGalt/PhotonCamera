@@ -1,0 +1,442 @@
+#version 450
+// Fused RAW viewfinder pass at display resolution (compute port of the GL
+// vfraw_fs): unpack + footprint area demosaic/downsample (box accumulation
+// per channel; the quad 2x2 bin is absorbed by the accumulation) or point
+// bilinear demosaic when zoomed in, then lens shading + CCM + the stills
+// tone trunk. OUTPUT_LINEAR variant feeds the exposure-curve estimator.
+//
+// Coordinate convention: Vulkan image row 0 is the top row. The GL shader
+// worked in bottom-origin gl_FragCoord/vUv space; vUv below reproduces the
+// GL values exactly (y flipped), and results are stored at the invocation's
+// own texel, so the stored image is the display-oriented picture.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform usampler2D uRaw;
+layout(set = 0, binding = 1) uniform sampler2D uShading;
+layout(set = 0, binding = 2) uniform sampler2D uHSVMap;
+layout(set = 0, binding = 3) uniform sampler2D uPostLut;
+layout(set = 0, binding = 4) uniform sampler2D uExposureCurve;
+#ifdef OUTPUT_LINEAR
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D uOut;
+#else
+layout(set = 0, binding = 5, rgba8) uniform writeonly image2D uOut;
+#endif
+// std140 packing: every field in its own vec4 slot (vec2/vec3 in .xy/.xyz,
+// scalars in .w or dedicated slots) so the C++ mirror cannot drift.
+layout(std140, binding = 6) uniform Params {
+    vec4 rawSize;       // xy: sensor pixels
+    vec4 texSize;       // xy: raw texture texels (rowStride or width)
+    vec4 black;         // pattern-position blacks [TL, TR, BL, BR]
+    vec4 ccm0;          // xyz: CCM column 0 (column-major)
+    vec4 ccm1;
+    vec4 ccm2;
+    vec4 shadingGrid;   // xy: grid dims, z: shadingOn
+    vec4 cropCenter;    // xy: raw px
+    vec4 cropSize;      // xy: raw px
+    vec4 outSize;       // xy: output pixel dimensions
+    vec4 neutral;       // xyz: neutral point, w: peak enable
+    vec4 blackAdjHl;    // xyz: ABLC offsets, w: hlClip threshold
+    vec4 blackFloorW;   // xyz: residual floor, w: white level
+    vec4 tonemapXW;     // xyz: tonemap poly coeffs, w: exposureOn
+    vec4 toneMapCoeffs;
+    vec4 toneScalars0;  // saturation, contrast, shadows, baseContrast
+    vec4 toneScalars1;  // highlightRange, saturationRed, adaptiveWP, hsvOn
+    vec4 misc;          // lutOn, postLutSize, postLutTiles, mirror
+    ivec4 phaseBinRotTone; // phase, bin, rot, toneModel
+} P;
+#define uRawSize P.rawSize.xy
+#define uTexSize P.texSize.xy
+#define uBlack P.black
+#define uCCM mat3(P.ccm0.xyz, P.ccm1.xyz, P.ccm2.xyz)
+#define uShadingGrid P.shadingGrid.xy
+#define uShadingOn P.shadingGrid.z
+#define uCropCenter P.cropCenter.xy
+#define uCropSize P.cropSize.xy
+#define uOutSize P.outSize.xy
+#define uNeutral P.neutral.xyz
+#define uPeak P.neutral.w
+#define uBlackAdj P.blackAdjHl.xyz
+#define uHlClip P.blackAdjHl.w
+#define uBlackFloor P.blackFloorW.xyz
+#define uWhite P.blackFloorW.w
+#define uTonemapX P.tonemapXW.xyz
+#define uExposureOn P.tonemapXW.w
+#define uToneMapCoeffs P.toneMapCoeffs
+#define uSaturation P.toneScalars0.x
+#define uContrast P.toneScalars0.y
+#define uShadows P.toneScalars0.z
+#define uBaseContrast P.toneScalars0.w
+#define uHighlightRange P.toneScalars1.x
+#define uSaturationRed P.toneScalars1.y
+#define uAdaptiveWhitePoint P.toneScalars1.z
+#define uHsvOn P.toneScalars1.w
+#define uLutOn P.misc.x
+#define uPostLutSize P.misc.y
+#define uPostLutTiles P.misc.z
+#define uMirror P.misc.w
+#define uPhase P.phaseBinRotTone.x
+#define uBin P.phaseBinRotTone.y
+#define uRot P.phaseBinRotTone.z
+#define uToneModel P.phaseBinRotTone.w
+
+int sampleRaw(ivec2 px) {
+    px = clamp(px, ivec2(0), ivec2(uRawSize) - ivec2(1));
+    return int(texelFetch(uRaw, px, 0).r);
+}
+
+ivec2 clampPx(ivec2 px) {
+    return clamp(px, ivec2(0), ivec2(uRawSize) - ivec2(1));
+}
+
+int channelAt(ivec2 px) {
+    ivec2 cell = (uBin == 2) ? (px / 2) : px;
+    ivec2 ph = ivec2(uPhase % 2, uPhase / 2);
+    ivec2 f = (((cell & 1) + ph) & 1);
+    return (f.x + f.y == 1) ? 1 : (f.x == 0 ? 0 : 2);
+}
+
+float neutralOf(int c) {
+    return (c == 0) ? uNeutral.r : (c == 1) ? uNeutral.g : uNeutral.b;
+}
+
+float normAt(ivec2 px) {
+    px = clampPx(px);
+    int c = channelAt(px);
+    // Per-position pattern black (stills parity): collapsing G1/G2 to one
+    // value leaves a green pedestal in deep shadows.
+    ivec2 cell = (uBin == 2) ? (px / 2) : px;
+    int bi = ((cell.y & 1) * 2) + (cell.x & 1);
+    float blk = bi == 0 ? uBlack.x : bi == 1 ? uBlack.y : bi == 2 ? uBlack.z : uBlack.w;
+    float v = (float(sampleRaw(px)) - blk) / max(uWhite - blk, 1.0);
+    float ntrl = max(neutralOf(c), 1e-4);
+#ifdef OUTPUT_LINEAR
+    // Estimation domain must match stills' histogram input (Bayer2Float +
+    // convert output, WP-divided but NOT WP-clipped).
+    return max(v, 0.0);
+#else
+    return clamp(v / ntrl, 0.0, 1.0) * ntrl;
+#endif
+}
+
+float lumAt(ivec2 px) {
+    px = clampPx(px);
+    return normAt(px) / max(neutralOf(channelAt(px)), 1e-4);
+}
+
+ivec2 nearestOfChannel(int ch, ivec2 center) {
+    for (int dy = -2; dy <= 2; dy++) {
+        for (int dx = -2; dx <= 2; dx++) {
+            ivec2 p = clampPx(center + ivec2(dx, dy));
+            if (channelAt(p) == ch) return p;
+        }
+    }
+    return clampPx(center);
+}
+
+vec3 shadingGain(vec2 uv) {
+    if (uShadingOn < 0.5) return vec3(1.0);
+    if (uShadingGrid.x < 2.0 || uShadingGrid.y < 2.0) {
+        vec4 c = texelFetch(uShading, ivec2(0), 0);
+        return vec3(c.r, (c.g + c.b) * 0.5, c.a);
+    }
+    vec2 g = clamp(uv, 0.0, 1.0) * (uShadingGrid - 1.0);
+    ivec2 i0 = clamp(ivec2(floor(g)), ivec2(0), ivec2(uShadingGrid) - ivec2(2));
+    vec2 f = clamp(g - vec2(i0), 0.0, 1.0);
+    vec4 c00 = texelFetch(uShading, i0, 0);
+    vec4 c10 = texelFetch(uShading, i0 + ivec2(1, 0), 0);
+    vec4 c01 = texelFetch(uShading, i0 + ivec2(0, 1), 0);
+    vec4 c11 = texelFetch(uShading, i0 + ivec2(1, 1), 0);
+    vec4 c = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+    return vec3(c.r, (c.g + c.b) * 0.5, c.a);
+}
+
+float gammaEncode0(float x) {
+    return x <= 0.0031308 ? x * 12.92 : 1.055 * pow(x, 0.4166667) - 0.055;
+}
+vec3 gammaEncode0(vec3 x) {
+    return vec3(gammaEncode0(x.r), gammaEncode0(x.g), gammaEncode0(x.b));
+}
+float reinhardExt(float v, float w) {
+    return v * (1.0 + v / (w * w)) / (1.0 + v);
+}
+vec3 reinhardExt(vec3 v, float w) {
+    return v * (1.0 + v / (w * w)) / (1.0 + v);
+}
+float convSin(float x) {
+    return 0.5 + 0.5 * sin((2.0 * x - 1.0) * 1.5707963);
+}
+vec3 contrastSin(vec3 value, float contrast) {
+    vec3 contr = vec3(convSin(value.r), convSin(value.g), convSin(value.b));
+    return mix(value, contr, contrast);
+}
+vec3 rgb2hsl(vec3 col) {
+    float minc = min(col.r, min(col.g, col.b));
+    float maxc = max(col.r, max(col.g, col.b));
+    vec3 mask = step(col.grr, col.rgb) * step(col.bbg, col.rgb);
+    vec3 h = mask * (vec3(0.0, 2.0, 4.0) + (col.gbr - col.brg) / (maxc - minc + 1e-7)) / 6.0;
+    return vec3(fract(1.0 + h.x + h.y + h.z),
+                (maxc - minc) / (1.0 - abs(minc + maxc - 1.0) + 1e-7),
+                (minc + maxc) * 0.5);
+}
+vec3 hsl2rgb(vec3 c) {
+    vec3 rgb = clamp(abs(mod(c.x * 6.0 + vec3(0.0, 4.0, 2.0), 6.0) - 3.0) - 1.0, 0.0, 1.0);
+    return c.z + c.y * (rgb - 0.5) * (1.0 - abs(2.0 * c.z - 1.0));
+}
+vec3 rgb2hsv(vec3 c) {
+    vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+    vec4 p = mix(vec4(c.bg, K.wz), vec4(c.gb, K.xy), step(c.b, c.g));
+    vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));
+    float d = q.x - min(q.w, q.y);
+    return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + 1e-10)), d / (q.x + 1e-10), q.x);
+}
+vec3 hsv2rgb(vec3 c) {
+    vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+    vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+    return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+}
+
+vec3 applyHsv(vec3 rgb) {
+    if (uHsvOn < 0.5) return rgb;
+    vec3 h = rgb2hsl(rgb);
+    vec3 modv = textureLod(uHSVMap, vec2(h.y, h.x), 0.0).rgb;
+    h.x = mod(h.x + modv.x * 0.5, 1.0);
+    h.y *= modv.y;
+    return hsl2rgb(h);
+}
+float sampleExposureCurve(float x) {
+    return textureLod(uExposureCurve, vec2(clamp(x, 0.0, 1.0), 0.5), 0.0).r;
+}
+vec3 saturateOem(vec3 rgb, float sat) {
+    float br = dot(rgb, vec3(0.299, 0.587, 0.114));
+    return max(mix(vec3(br), rgb, sat), vec3(0.0));
+}
+vec3 saturateInitial(vec3 rgb, float sat) {
+    float br = (rgb.r + rgb.g + rgb.b) / 3.0;
+    vec3 hsv = rgb2hsv(rgb);
+    float mw = max(1.0, sat * 0.7);
+    float s = hsv.g * sat;
+    hsv.g = (s * (1.0 + s / (mw * mw))) / (1.0 + s);
+    rgb = hsv2rgb(hsv);
+    rgb.r = mix((rgb.r + br) * 0.5, rgb.r, uSaturationRed);
+    return rgb;
+}
+vec3 tonemapMM(vec3 rgb) {
+    float mn = min(rgb.r, min(rgb.g, rgb.b));
+    float mx = max(rgb.r, max(rgb.g, rgb.b));
+    float mid = dot(rgb, vec3(1.0)) - mn - mx;
+    vec2 mm = vec2(mn, mx);
+    mm = mm * mm * mm * uToneMapCoeffs.x + mm * mm * uToneMapCoeffs.y
+       + mm * uToneMapCoeffs.z + uToneMapCoeffs.w;
+    float yprog = (mid - mn) / (mx - mn + 1e-10);
+    float newMid = mm.x + (mm.y - mm.x) * yprog;
+    return vec3(
+        mix(mix(newMid, mm.y, float(rgb.r == mx)), mm.x, float(rgb.r == mn)),
+        mix(mix(newMid, mm.y, float(rgb.g == mx)), mm.x, float(rgb.g == mn)),
+        mix(mix(newMid, mm.y, float(rgb.b == mx)), mm.x, float(rgb.b == mn)));
+}
+vec3 postlookup(in vec3 textureColor) {
+    textureColor = clamp(textureColor, 0.0, 1.0);
+    float blueColor = textureColor.b * (uPostLutSize - 1.0);
+    vec2 quad1;
+    quad1.y = floor(floor(blueColor) / uPostLutTiles);
+    quad1.x = floor(blueColor) - (quad1.y * uPostLutTiles);
+    vec2 quad2;
+    quad2.y = floor(ceil(blueColor) / uPostLutTiles);
+    quad2.x = ceil(blueColor) - (quad2.y * uPostLutTiles);
+    float denom = uPostLutSize * uPostLutTiles;
+    float span = 1.0 / uPostLutTiles - 1.0 / denom;
+    vec2 texPos1 = vec2(quad1.x / uPostLutTiles + 0.5 / denom + span * textureColor.r,
+                        quad1.y / uPostLutTiles + 0.5 / denom + span * textureColor.g);
+    vec2 texPos2 = vec2(quad2.x / uPostLutTiles + 0.5 / denom + span * textureColor.r,
+                        quad2.y / uPostLutTiles + 0.5 / denom + span * textureColor.g);
+    vec3 c1 = textureLod(uPostLut, texPos1, 0.0).rgb;
+    vec3 c2 = textureLod(uPostLut, texPos2, 0.0).rgb;
+    return mix(c1, c2, fract(blueColor));
+}
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    if (id.x >= int(uOutSize.x) || id.y >= int(uOutSize.y)) return;
+    // GL-convention vUv (bottom-origin) reproduced from Vulkan top-origin id.
+    vec2 vUv = vec2((float(id.x) + 0.5) / uOutSize.x,
+                    1.0 - (float(id.y) + 0.5) / uOutSize.y);
+    vec2 c = vUv - 0.5;
+    vec2 suv;
+    if (uRot == 0) suv = vec2(c.x, c.y);
+    else if (uRot == 1) suv = vec2(c.y, -c.x);
+    else if (uRot == 2) suv = vec2(-c.x, -c.y);
+    else suv = vec2(-c.y, c.x);
+    if (uMirror > 0.5) suv.x = -suv.x;
+    suv += 0.5;
+
+    vec2 center = uCropCenter + (suv - 0.5) * uCropSize;
+    vec2 fp = uCropSize / max(uOutSize, vec2(1.0));
+    vec3 col;
+    float peakDiff = 0.0;
+    if (max(fp.x, fp.y) < 2.0) {
+        // Point demosaic (zoomed in): bilinear 3x3 around the nearest photosite.
+        ivec2 p = clampPx(ivec2(floor(center)));
+        float ctr = normAt(p);
+        float l = normAt(p + ivec2(-1, 0));
+        float r = normAt(p + ivec2(1, 0));
+        float u = normAt(p + ivec2(0, -1));
+        float d = normAt(p + ivec2(0, 1));
+        float ul = normAt(p + ivec2(-1, -1));
+        float ur = normAt(p + ivec2(1, -1));
+        float dl = normAt(p + ivec2(-1, 1));
+        float dr = normAt(p + ivec2(1, 1));
+        int ch = channelAt(p);
+        if (uHlClip > 0.0) {
+            float ctrW = ctr / max(neutralOf(ch), 1e-4);
+            if (ctrW >= uHlClip) {
+                vec3 csum = vec3(0.0);
+                vec3 ccnt = vec3(0.0);
+                for (int dy = -1; dy <= 1; dy++) {
+                    for (int dx = -1; dx <= 1; dx++) {
+                        ivec2 tp = clampPx(p + ivec2(dx, dy));
+                        int tc = channelAt(tp);
+                        float wv = normAt(tp) / max(neutralOf(tc), 1e-4);
+                        if (tc == 0) { csum.r += wv; ccnt.r += 1.0; }
+                        else if (tc == 1) { csum.g += wv; ccnt.g += 1.0; }
+                        else { csum.b += wv; ccnt.b += 1.0; }
+                    }
+                }
+                float m0 = pow(csum.r / max(ccnt.r, 1.0), 1.0 / 3.0);
+                float m1 = pow(csum.g / max(ccnt.g, 1.0), 1.0 / 3.0);
+                float m2 = pow(csum.b / max(ccnt.b, 1.0), 1.0 / 3.0);
+                float opp = (ch == 0) ? 0.5 * (m1 + m2) : (ch == 1) ? 0.5 * (m0 + m2) : 0.5 * (m0 + m1);
+                float oppVal = opp * opp * opp;
+                if (oppVal > ctrW) ctr = oppVal * neutralOf(ch);
+            }
+        }
+        col = vec3(0.0);
+        if (ch == 1) {
+            col.g = ctr;
+            if (channelAt(clampPx(p + ivec2(1, 0))) == 0) {
+                col.r = 0.5 * (l + r);
+                col.b = 0.5 * (u + d);
+            } else {
+                col.b = 0.5 * (l + r);
+                col.r = 0.5 * (u + d);
+            }
+        } else if (ch == 0) {
+            col.r = ctr;
+            col.g = 0.25 * (l + r + u + d);
+            col.b = 0.25 * (ul + ur + dl + dr);
+        } else {
+            col.b = ctr;
+            col.g = 0.25 * (l + r + u + d);
+            col.r = 0.25 * (ul + ur + dl + dr);
+        }
+        if (uPeak > 0.5) {
+            float lumN = 0.25 * (lumAt(p + ivec2(-1, 0)) + lumAt(p + ivec2(1, 0))
+                               + lumAt(p + ivec2(0, -1)) + lumAt(p + ivec2(0, 1)));
+            peakDiff = abs(lumAt(p) - lumN);
+        }
+    } else {
+        // Area demosaic+downsample: box-accumulate the footprint per channel
+        // (strided, capped at 8x8 taps; the box is the anti-alias filter).
+        int nx = int(clamp(ceil(fp.x), 1.0, 8.0));
+        int ny = int(clamp(ceil(fp.y), 1.0, 8.0));
+        vec2 step = fp / vec2(float(nx), float(ny));
+        ivec2 base = ivec2(floor(center - fp * 0.5));
+        vec3 acc = vec3(0.0);
+        vec3 cnt = vec3(0.0);
+        float lsum = 0.0, lsq = 0.0;
+        int ln = 0;
+        for (int j = 0; j < 8; j++) {
+            if (j >= ny) break;
+            for (int i = 0; i < 8; i++) {
+                if (i >= nx) break;
+                ivec2 tp = clampPx(base + ivec2(int((float(i) + 0.5) * step.x),
+                                                int((float(j) + 0.5) * step.y)));
+                int ch = channelAt(tp);
+                float v = normAt(tp);
+                if (ch == 0) { acc.r += v; cnt.r += 1.0; }
+                else if (ch == 1) { acc.g += v; cnt.g += 1.0; }
+                else { acc.b += v; cnt.b += 1.0; }
+                if (uPeak > 0.5) {
+                    float lum = v / max(neutralOf(ch), 1e-4);
+                    lsum += lum; lsq += lum * lum; ln++;
+                }
+            }
+        }
+        col = acc / max(cnt, vec3(1.0));
+        ivec2 pc = clampPx(ivec2(floor(center)));
+        if (cnt.r < 0.5) col.r = normAt(nearestOfChannel(0, pc));
+        if (cnt.g < 0.5) col.g = normAt(nearestOfChannel(1, pc));
+        if (cnt.b < 0.5) col.b = normAt(nearestOfChannel(2, pc));
+        if (uHlClip > 0.0) {
+            vec3 wpMean = col / max(uNeutral, vec3(1e-4));
+            vec3 m = pow(max(wpMean, vec3(0.0)), vec3(1.0 / 3.0));
+            if (wpMean.r >= uHlClip) {
+                float opp = 0.5 * (m.g + m.b);
+                float oppVal = opp * opp * opp;
+                if (oppVal > wpMean.r) col.r = oppVal * uNeutral.r;
+            }
+            if (wpMean.g >= uHlClip) {
+                float opp = 0.5 * (m.r + m.b);
+                float oppVal = opp * opp * opp;
+                if (oppVal > wpMean.g) col.g = oppVal * uNeutral.g;
+            }
+            if (wpMean.b >= uHlClip) {
+                float opp = 0.5 * (m.r + m.g);
+                float oppVal = opp * opp * opp;
+                if (oppVal > wpMean.b) col.b = oppVal * uNeutral.b;
+            }
+        }
+        if (uPeak > 0.5 && ln > 0) {
+            float mean = lsum / float(ln);
+            peakDiff = sqrt(max(lsq / float(ln) - mean * mean, 0.0));
+        }
+    }
+
+    vec3 sg = shadingGain(center / uRawSize);
+    float gainsVal = max((sg.r + sg.g + sg.b) / 3.0, 1e-4);
+    col *= sg / gainsVal;
+    col = max(col - uBlackAdj, vec3(0.0));
+#ifndef OUTPUT_LINEAR
+    col += uBlackFloor;
+#endif
+#ifdef OUTPUT_LINEAR
+    imageStore(uOut, id, vec4(col / max(uNeutral, vec3(1e-4)), 1.0));
+    return;
+#endif
+    if (uExposureOn > 0.5) {
+        vec3 wp = max(uNeutral, vec3(1e-4));
+        float br = dot(col / wp, vec3(0.299, 0.587, 0.114)) / max(uAdaptiveWhitePoint, 1e-4);
+        col *= (sampleExposureCurve(br) / (br + 1e-3)) / max(uAdaptiveWhitePoint, 1e-4);
+    }
+    col = uCCM * col;
+    vec3 toned;
+    if (uToneModel == 2) {
+        toned = applyHsv(col);
+        float gv = max(gainsVal * uHighlightRange, 1.0);
+        toned = clamp(reinhardExt(clamp(toned, 0.0, 1.0) * gv, gv), 0.0, 1.0);
+        toned = gammaEncode0(toned);
+        toned = contrastSin(toned, uBaseContrast
+                + mix(uContrast + uShadows, uContrast, dot(toned, vec3(0.299, 0.587, 0.114))));
+        toned = clamp(saturateOem(toned, uSaturation), 0.0, 1.0);
+    } else if (uToneModel == 1) {
+        toned = applyHsv(col);
+        float gv = max(gainsVal, 1e-4);
+        toned = clamp(toned, 0.0, 1.0);
+        toned = clamp(reinhardExt(toned * gv, max(1.0, gv)), 0.0, 1.0);
+        toned = gammaEncode0(toned);
+        toned = tonemapMM(toned);
+        vec3 poly = toned * toned * toned * uTonemapX.z + toned * toned * uTonemapX.y + toned * uTonemapX.x;
+        toned = mix(poly, toned, clamp(toned * 0.8 + 0.55, 0.0, 1.0));
+        toned = saturateInitial(toned, uSaturation);
+        toned = contrastSin(toned, mix(uContrast + uShadows, uContrast,
+                dot(toned, vec3(0.299, 0.587, 0.114))));
+        toned = clamp(toned, 0.0, 1.0);
+        if (uLutOn > 0.5) toned = postlookup(toned);
+    } else {
+        toned = gammaEncode0(clamp(col, 0.0, 1.0));
+    }
+    col = toned;
+    if (uPeak > 0.5) {
+        float w = (peakDiff * peakDiff) / (0.05 + peakDiff * peakDiff);
+        col += vec3(1.0, 0.0, 1.0) * 32.0 * peakDiff * w;
+    }
+    imageStore(uOut, id, vec4(col, 1.0));
+}

@@ -1,0 +1,22 @@
+#version 450
+// Compute port of llf_luma_fs: mode 0 = luma extract (texel-exact),
+// 1 = copy .r, 2 = luma extract scaled (sample at uOutSize).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uTex;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D uOut;
+layout(push_constant) uniform Push {
+    int uMode;
+    vec2 uOutSize;
+} P;
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    if (id.x >= imageSize(uOut).x || id.y >= imageSize(uOut).y) return;
+    vec3 c;
+    if (P.uMode == 2) {
+        c = textureLod(uTex, (vec2(id) + 0.5) / P.uOutSize, 0.0).rgb;
+    } else {
+        c = texelFetch(uTex, id, 0).rgb;
+    }
+    float v = P.uMode == 1 ? c.r : dot(c, vec3(0.2126, 0.7152, 0.0722));
+    imageStore(uOut, id, vec4(v, 0.0, 0.0, 1.0));
+}

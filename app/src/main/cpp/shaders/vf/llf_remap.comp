@@ -1,0 +1,26 @@
+#version 450
+// Compute port of llf_remap_fs: hoisted anchor remap at coarse texels.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uCoarse;
+layout(set = 0, binding = 1) uniform sampler2D uFine;
+layout(set = 0, binding = 2) uniform sampler2D uRecon;
+layout(set = 0, binding = 3) uniform sampler2D uLut;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D uOut;
+layout(push_constant) uniform Push {
+    ivec2 uFineSize;
+    vec2 _pad;
+} P;
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (q.x >= imageSize(uOut).x || q.y >= imageSize(uOut).y) return;
+    float g = texelFetch(uCoarse, q, 0).r;
+    ivec2 fp0 = clamp(q * 2, ivec2(0), P.uFineSize - ivec2(1));
+    ivec2 fp1 = clamp(q * 2 + 1, ivec2(0), P.uFineSize - ivec2(1));
+    float anchor = 0.25 * (texelFetch(uFine, fp0, 0).r
+            + texelFetch(uFine, ivec2(fp1.x, fp0.y), 0).r
+            + texelFetch(uFine, ivec2(fp0.x, fp1.y), 0).r
+            + texelFetch(uFine, fp1, 0).r);
+    float m = textureLod(uLut, vec2(clamp(g, 0.0, 1.0), clamp(anchor, 0.0, 1.0)), 0.0).r;
+    float s = texelFetch(uRecon, q, 0).r - m;
+    imageStore(uOut, q, vec4(s, 0.0, 0.0, 1.0));
+}

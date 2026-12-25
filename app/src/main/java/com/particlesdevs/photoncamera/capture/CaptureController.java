@@ -106,7 +106,7 @@ import com.particlesdevs.photoncamera.ui.camera.CameraFragment;
 import com.particlesdevs.photoncamera.ui.camera.data.CameraLensData;
 import com.particlesdevs.photoncamera.ui.camera.viewmodel.TimerFrameCountViewModel;
 import com.particlesdevs.photoncamera.ui.camera.views.viewfinder.AutoFitPreviewView;
-import com.particlesdevs.photoncamera.ui.camera.views.viewfinder.GLPreview;
+import com.particlesdevs.photoncamera.ui.camera.views.viewfinder.VulkanPreview;
 import com.particlesdevs.photoncamera.ui.camera.views.viewfinder.ViewfinderFrameView;
 import com.particlesdevs.photoncamera.util.log.Logger;
 
@@ -928,6 +928,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         int eff = effectiveCfaModeForPreview();
         boolean quad = com.particlesdevs.photoncamera.processing.render.Parameters.isQuadSensorMode(eff);
         boolean rawActive = isRawViewfinderActive();
+        if (mTextureView != null) {
+            mTextureView.setHalPresentationEnabled(!rawActive && mTextureView.isVulkanHalReady() && !mForceDirectHal);
+        }
         // HAL quad correction only matters when the HAL surface is presented.
         mTextureView.setQuadColorFix(quad && !rawActive, quad ? quadColorFixMatrix(eff) : null);
         int[] phaseBin = rawActive ? resolveRawVfPhaseBin(eff) : null;
@@ -1000,6 +1003,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     private volatile long mRawVfLastFrameNs;
     /** Whether the HAL preview surface is in the current session (gates still-capture HAL target + fallback path). */
     private boolean mHalStreamInSession = true;
+    /** Vulkan HAL presentation failed at runtime: stay on the direct holder surface. */
+    private boolean mForceDirectHal;
     private volatile int mRawVfSettleFrames;
     private float mLastVfZoomFrac = 1f;
     private final HashMap<Long, CaptureResult> mCaptureResultsByTimestamp = new HashMap<>();
@@ -1760,7 +1765,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     /**
      * An {@link AutoFitPreviewView} for camera preview.
      */
-    private GLPreview mTextureView;
+    private VulkanPreview mTextureView;
     /**
      * A {@link CameraCaptureSession } for camera preview.
      */
@@ -2074,19 +2079,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
      * {@link TextureView.SurfaceTextureListener} handles several lifecycle events on a
      * {@link TextureView}.
      */
-    public final TextureView.SurfaceTextureListener mSurfaceTextureListener
-            = new TextureView.SurfaceTextureListener() {
+    public final VulkanPreview.ReadyListener mVfReadyListener
+            = new VulkanPreview.ReadyListener() {
 
         @Override
-        public void onSurfaceTextureAvailable(@NonNull SurfaceTexture texture, int width, int height) {
-            // The availability callback is delivered through the main-thread
-            // handler; if the GL surface was recreated in the meantime, verify
-            // against an already active texture before dropping the request.
-            SurfaceTexture currentTexture = (mTextureView != null) ? mTextureView.getSurfaceTexture() : null;
-            if (currentTexture != null && texture != currentTexture) {
-                Log.d(TAG, "onSurfaceTextureAvailable(): stale texture ignored");
-                return;
-            }
+        public void onVfReady(int width, int height) {
             try {
                 String curID = PhotonCamera.getSettings().mCameraID;
                 parseCameraIds(curID);
@@ -2116,24 +2113,18 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 openCamera(optimal.getWidth(), optimal.getHeight());
             } catch (Exception e){
                 Log.e(TAG,Log.getStackTraceString(e));
-                showToast("Error onSurfaceTextureAvailable:"+e.getLocalizedMessage());
+                showToast("Error onVfReady:"+e.getLocalizedMessage());
             }
         }
 
         @Override
-        public void onSurfaceTextureSizeChanged(@NonNull SurfaceTexture texture, int width, int height) {
+        public void onVfResized(int width, int height) {
             Log.d(TAG, " CHANGED SIZE:" + width + ' ' + height);
             configureTransform(width, height);
         }
 
         @Override
-
-        public boolean onSurfaceTextureDestroyed(@NonNull SurfaceTexture texture) {
-            return true;
-        }
-
-        @Override
-        public void onSurfaceTextureUpdated(@NonNull SurfaceTexture texture) {
+        public void onVfDestroyed() {
         }
 
     };
@@ -2146,6 +2137,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         this.activity = activity;
         this.cameraEventsListener = cameraEventsListener;
         this.mTextureView = activity.findViewById(R.id.texture);
+        wireVfViewListeners();
         this.mCameraManager = (CameraManager) activity.getSystemService(Context.CAMERA_SERVICE);
         this.mCameraManager2 = new CameraManager2(mCameraManager, PhotonCamera.getInstance(activity).getSettingsManager());
         PreferenceKeys.addIds(mCameraManager2.getCameraIdList());
@@ -3998,6 +3990,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             maxjpg = PhotonCamera.getSettings().getActiveFrameCount() + 3;
         if (isZslMode())
             maxjpg = Math.min(PhotonCamera.getSettings().getActiveFrameCount() + 3, 40);
+        boolean vulkanHal = mTextureView != null && mTextureView.isVulkanHalReady() && !mForceDirectHal;
+        if (vulkanHal) maxjpg = Math.max(maxjpg, 6);
         Size target = getCameraOutputSize(allTargets.toArray(new Size[0]), preview);
         Size aspect = getAspect(PhotonCamera.getSettings().selectedMode);
         if(preview.getWidth() > preview.getHeight())
@@ -4008,7 +4002,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         if(mImageReaderPreview != null)
             mImageReaderPreview.close();
 
-        mImageReaderPreview = ImageReader.newInstance(preview.getWidth(), preview.getHeight(), mPreviewTargetFormat, maxjpg);
+        int previewReaderFmt = vulkanHal ? ImageFormat.YUV_420_888 : mPreviewTargetFormat;
+        mImageReaderPreview = ImageReader.newInstance(preview.getWidth(), preview.getHeight(), previewReaderFmt, maxjpg);
         mImageReaderPreview.setOnImageAvailableListener(mOnYuvImageAvailableListener, mBackgroundHandler);
             mBufferSize = getPreviewOutputSize(getSafeDisplay(),characteristics,PhotonCamera.getSettings().selectedMode);
 
@@ -4191,6 +4186,27 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         }
     }
 
+    /** Wires Vulkan VF failure callbacks into the HAL-fallback paths. */
+    private void wireVfViewListeners() {
+        if (mTextureView == null) return;
+        mTextureView.setRawFailureListener(this::onRawViewfinderFailed);
+        mTextureView.setHalFailureListener(() -> {
+            mForceDirectHal = true;
+            createCameraPreviewSession(false);
+        });
+    }
+
+    /** HAL preview target for a session: Vulkan-presented preview-reader
+     *  surface when HAL import probed OK and not forced direct, else the
+     *  holder (direct) surface. */
+    private Surface halSessionSurface() {
+        if (!mForceDirectHal && mTextureView != null && mTextureView.isVulkanHalReady()
+                && mImageReaderPreview != null) {
+            return mImageReaderPreview.getSurface();
+        }
+        return mTextureView != null ? mTextureView.getHolder().getSurface() : null;
+    }
+
     public void createCameraPreviewSession(boolean isBurstSession) {
         if (mCameraDevice == null) {
             // The device is gone (error or disconnect). Recovery reopens it and
@@ -4202,10 +4218,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         cancelLogicalZoom();
         try {
             SensorConfigInjector.applyToSensor(getTunablePhysicalId(), this); updateRawViewfinderMode();
-            SurfaceTexture texture = mTextureView.getSurfaceTexture();
-            if (texture == null) {
-                Log.w(TAG, "createCameraPreviewSession(): SurfaceTexture not ready, waiting for surface");
-                mTextureView.setSurfaceTextureListener(mSurfaceTextureListener);
+            if (mTextureView == null || !mTextureView.isAvailable()) {
+                Log.w(TAG, "createCameraPreviewSession(): viewfinder surface not ready, waiting for surface");
+                if (mTextureView != null) mTextureView.setReadyListener(mVfReadyListener);
                 // Report the missing session so a lens-switch cycle cannot stay
                 // active forever with no preview.
                 onPreviewSessionFailed(sessionToken);
@@ -4213,22 +4228,22 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             }
             // We configure the size of default buffer to be the size of camera preview we want.
             Log.d(TAG, "createCameraPreviewSession() mTextureView:" + mTextureView);
-            Log.d(TAG, "createCameraPreviewSession() Texture:" + texture);
             Log.d(TAG, "bufferSize:" + mBufferSize);
             Log.d(TAG, "previewSize:" + mPreviewSize);
             Log.d(TAG, "ID:" + PhotonCamera.getSettings().mCameraID + " deviceID:" + mCameraDevice.getId() + " logicalID:" + logicalID + " physicalID:" + physicalID);
 
-            //Camera output
-            texture.setDefaultBufferSize(mBufferSize.getHeight(), mBufferSize.getWidth());
-
+            // HAL surface geometry mirrors the legacy SurfaceTexture default
+            // buffer size (swapped) so HAL sensor-mode selection is unchanged.
+            try {
+                mTextureView.getHolder().setFixedSize(mBufferSize.getHeight(), mBufferSize.getWidth());
+            } catch (Exception ignored) {}
             // This is the output Surface we need to start preview.
-            if(surface == null)
-                surface = new Surface(texture);
+            surface = halSessionSurface();
             // We set up a CaptureRequest.Builder with the output Surface.
             setCaptureRequestBuilder();
 
             // Here, we create a CameraCaptureSession for camera preview.
-            List<Surface> surfaces = configureSurfaces(isBurstSession);
+            List<Surface> surfaces = new java.util.ArrayList<>(new java.util.LinkedHashSet<>(configureSurfaces(isBurstSession)));
             Log.d(TAG, "createCameraPreviewSession() surfaces:" + Arrays.toString(surfaces.toArray()));
             ArrayList<OutputConfiguration> outputConfigurations = new ArrayList<>();
             long videoDynamicRange = android.hardware.camera2.params.DynamicRangeProfiles.STANDARD;
@@ -7006,8 +7021,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             mPreviewTargetFormat = ImageFormat.JPEG;
         }
         processExecutor.execute(() -> {
-            if (mTextureView == null)
-                mTextureView = new GLPreview(activity);
+            if (mTextureView == null) {
+                mTextureView = new VulkanPreview(activity);
+                wireVfViewListeners();
+            }
             if (mTextureView.isAvailable()) {
                 // The GL surface survived backgrounding (no onSurfaceCreated will
                 // fire on resume), so open the camera directly against the
@@ -7018,7 +7035,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                         PhotonCamera.getSettings().selectedMode);
                 openCamera(optimal.getWidth(), optimal.getHeight());
             } else {
-                mTextureView.setSurfaceTextureListener(mSurfaceTextureListener);
+                mTextureView.setReadyListener(mVfReadyListener); wireVfViewListeners();
                 // The availability callback is delivered through the main-thread
                 // handler; it may have fired between the check above and arming
                 // the listener. Re-check so the camera is never left waiting for

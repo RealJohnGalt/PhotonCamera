@@ -1,0 +1,42 @@
+#version 450
+// Compute port of edge_blur_fs: full-surface letterbox backdrop. Every band
+// pixel samples the blurred image at the strip adjacent to the sharp rect
+// (translated inward, unflipped), corners continue the adjacent band, then
+// the panel scrim is mixed in. Runs before the sharp composite; the sharp
+// pass overwrites the rect.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uBlur;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D uOut;
+layout(push_constant) uniform Push {
+    vec4 viewSize;      // xy: surface size, z: cornerRadius, w: scrimAlpha
+    vec4 sharpOrigin;   // xy: sharp origin (GL bottom-origin), zw: size
+    vec4 scrimColor;    // rgb
+} P;
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 outSize = imageSize(uOut);
+    if (id.x >= outSize.x || id.y >= outSize.y) return;
+    vec2 size = P.viewSize.xy;
+    vec2 fragCoord = vec2(float(id.x) + 0.5, float(outSize.y - 1 - id.y) + 0.5);
+    vec2 rectMin = P.sharpOrigin.xy;
+    vec2 rectMax = P.sharpOrigin.xy + P.sharpOrigin.zw;
+    vec2 p = fragCoord;
+    vec2 samplePos = p;
+    float r = P.viewSize.z;
+    bool nearTop = p.y > rectMax.y - r;
+    bool nearBottom = p.y < rectMin.y + r;
+    bool nearLeft = p.x < rectMin.x + r;
+    bool nearRight = p.x > rectMax.x - r;
+    if (p.y > rectMax.y || (nearTop && (nearLeft || nearRight))) {
+        samplePos.y = p.y + rectMax.y - size.y;
+    } else if (p.y < rectMin.y || (nearBottom && (nearLeft || nearRight))) {
+        samplePos.y = p.y + rectMin.y;
+    } else if (p.x < rectMin.x) {
+        samplePos.x = p.x + rectMin.x;
+    } else if (p.x > rectMax.x) {
+        samplePos.x = p.x + rectMax.x - size.x;
+    }
+    vec2 uv = clamp(samplePos / size, rectMin / size, rectMax / size);
+    vec3 blurred = textureLod(uBlur, uv, 0.0).rgb;
+    imageStore(uOut, id, vec4(mix(blurred, P.scrimColor.rgb, P.viewSize.w), 1.0));
+}
