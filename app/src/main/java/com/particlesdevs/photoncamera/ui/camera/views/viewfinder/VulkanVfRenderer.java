@@ -1168,7 +1168,7 @@ public final class VulkanVfRenderer {
         if (ana != null && mPendingAnalysisCb != null) {
             AnalysisCallback cb = mPendingAnalysisCb;
             mPendingAnalysisCb = null;
-            try { cb.onAnalysisFrame(ana, viewW, viewH); } catch (Throwable ignored) {}
+            try { cb.onAnalysisFrame(ana, 480, Math.max(1, (480 * viewH + viewW / 2) / Math.max(1, viewW))); } catch (Throwable ignored) {}
         }
         scheduleWakeup();
     }

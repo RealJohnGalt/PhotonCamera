@@ -179,6 +179,10 @@ struct Renderer {
     int linearNextSlot = 0;
     // Analysis (scopes) staging: single buffer, harvested before slot reuse.
     Staging analysisStage;
+    ImageRes analysisImg; // downscaled scope-analysis source
+    VkQueryPool queryPool = VK_NULL_HANDLE;
+    float timestampPeriodNs = 0.f;
+    bool queryPending[2] = {false, false};
     bool analysisPending = false;
     bool analysisWanted = false;
 
@@ -383,6 +387,15 @@ bool Renderer::initDevice() {
         dr = vkCreateDevice(phys, &dci, nullptr, &device);
     }
     if (dr != VK_SUCCESS) { LOGW("vkCreateDevice %d", (int)dr); return false; }
+    {
+        VkPhysicalDeviceProperties devProps{};
+        vkGetPhysicalDeviceProperties(phys, &devProps);
+        timestampPeriodNs = devProps.limits.timestampPeriod;
+        VkQueryPoolCreateInfo qp{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qp.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qp.queryCount = 4;
+        if (vkCreateQueryPool(device, &qp, nullptr, &queryPool) != VK_SUCCESS) queryPool = VK_NULL_HANDLE;
+    }
     vkGetDeviceQueue(device, queueFamily, 0, &queue);
     pGetAahbProps = (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)vkGetDeviceProcAddr(device, "vkGetAndroidHardwareBufferPropertiesANDROID");
     pGetFmtProps2 = (PFN_vkGetPhysicalDeviceImageFormatProperties2)vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceImageFormatProperties2");
@@ -1145,6 +1158,8 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
         r->freeImage(r->halIntermediate);
         r->freeImage(r->shadingTex); r->freeImage(r->hsvTex); r->freeImage(r->postLutTex);
         r->freeImage(r->curveTex); r->freeImage(r->llfLutTex);
+        r->freeImage(r->analysisImg);
+        if (r->queryPool) { vkDestroyQueryPool(r->device, r->queryPool, nullptr); r->queryPool = VK_NULL_HANDLE; }
         for (auto& up : r->pendingUploads) r->retireBuffers.push_back(Renderer::RetiredBuffer{up.staging, up.stagingMem, 0});
         r->pendingUploads.clear();
         r->processRetireQueue(true);
@@ -1482,12 +1497,12 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
     env->ReleaseIntArrayElements(heights, h, JNI_ABORT);
     uint32_t maxW = 0, maxH = 0;
     for (int i = 0; i < n; i++) { maxW = std::max(maxW, (uint32_t)r->llfLevelW[i]); maxH = std::max(maxH, (uint32_t)r->llfLevelH[i]); }
-    if (maxW > 0) r->ensureImage(r->llfScratch, VK_FORMAT_R16G16B16A16_SFLOAT, maxW, maxH,
+    if (maxW > 0) r->ensureImage(r->llfScratch, VK_FORMAT_R16_SFLOAT, maxW, maxH, // R16F: only .r used
                                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     for (int i = 0; i < n; i++) {
-        r->ensureImage(r->llfLevels[i], VK_FORMAT_R16G16B16A16_SFLOAT, (uint32_t)r->llfLevelW[i], (uint32_t)r->llfLevelH[i],
+        r->ensureImage(r->llfLevels[i], VK_FORMAT_R16_SFLOAT, (uint32_t)r->llfLevelW[i], (uint32_t)r->llfLevelH[i],
                        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-        r->ensureImage(r->llfRecon[i], VK_FORMAT_R16G16B16A16_SFLOAT, (uint32_t)r->llfLevelW[i], (uint32_t)r->llfLevelH[i],
+        r->ensureImage(r->llfRecon[i], VK_FORMAT_R16_SFLOAT, (uint32_t)r->llfLevelW[i], (uint32_t)r->llfLevelH[i],
                        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     }
 }
@@ -1540,6 +1555,17 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
     auto frameT0 = std::chrono::steady_clock::now();
     r->frameCounter++;
     r->processRetireQueue(false);
+    // Reap this slot's GPU timestamps from its last frame (fence waited).
+    uint64_t gpuNsReaped = 0;
+    if (r->queryPool && r->queryPending[slot]) {
+        uint64_t ts[2] = {0, 0};
+        if (vkGetQueryPoolResults(r->device, r->queryPool, (uint32_t)(slot * 2), 2, sizeof(ts), ts, sizeof(ts[0]), 0) == VK_SUCCESS) {
+            if (ts[1] >= ts[0] && r->timestampPeriodNs > 0.f) {
+                gpuNsReaped = (uint64_t)((ts[1] - ts[0]) * (double)r->timestampPeriodNs);
+            }
+            r->queryPending[slot] = false;
+        }
+    }
     // Pack this slot's UBOs now that its previous frame has retired.
     if (r->fusedUbo[slot].map) {
         std::memcpy(r->fusedUbo[slot].map, r->fusedParams, sizeof(r->fusedParams));
@@ -1604,6 +1630,10 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
         r->retireBuffers.push_back(Renderer::RetiredBuffer{up.staging, up.stagingMem, r->frameCounter});
     }
     r->pendingUploads.clear();
+    if (r->queryPool) {
+        vkCmdResetQueryPool(cmd, r->queryPool, (uint32_t)(slot * 2), 2);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, r->queryPool, (uint32_t)(slot * 2));
+    }
     const VkImage swapImg = r->swapImages[swapIdx];
     const VkImageView swapView = r->swapViews[swapIdx];
     r->transition(cmd, swapImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
@@ -1933,7 +1963,11 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
         }
         if (r->analysisWanted) {
             r->analysisWanted = false;
-            size_t needBytes = (size_t)viewW * viewH * 4;
+            // Downscaled scope source (480 wide): blit the presented frame
+            // down in GPU instead of copying the full swapchain to host.
+            const uint32_t anaW = 480;
+            const uint32_t anaH = (uint32_t)std::max(1, (480 * (int)viewH + (int)viewW / 2) / std::max(1, (int)viewW));
+            size_t needBytes = (size_t)anaW * anaH * 4;
             auto& ast = r->analysisStage;
             if (ast.buf == VK_NULL_HANDLE || ast.mapSize < needBytes) {
                 if (ast.buf) { vkUnmapMemory(r->device, ast.mem); vkDestroyBuffer(r->device, ast.buf, nullptr); vkFreeMemory(r->device, ast.mem, nullptr); ast = {}; }
@@ -1959,15 +1993,28 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
                     }
                 }
             }
-            if (ast.buf) {
+            bool anaOk = r->ensureImage(r->analysisImg, VK_FORMAT_R8G8B8A8_UNORM, anaW, anaH,
+                                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+            if (anaOk) r->analysisImg.general = true;
+            if (ast.buf && anaOk) {
                 r->barrier(cmd, swapImg, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                r->barrier(cmd, r->analysisImg.image, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                VkImageBlit blit{};
+                blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                blit.srcOffsets[1] = {(int32_t)r->swapW, (int32_t)r->swapH, 1};
+                blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                blit.dstOffsets[1] = {(int32_t)anaW, (int32_t)anaH, 1};
+                vkCmdBlitImage(cmd, swapImg, VK_IMAGE_LAYOUT_GENERAL, r->analysisImg.image, VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_LINEAR);
+                r->barrier(cmd, r->analysisImg.image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
                 VkBufferImageCopy region{};
                 region.bufferRowLength = 0;
                 region.bufferImageHeight = 0;
                 region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                region.imageExtent = {r->swapW, r->swapH, 1};
-                vkCmdCopyImageToBuffer(cmd, swapImg, VK_IMAGE_LAYOUT_GENERAL, ast.buf, 1, &region);
+                region.imageExtent = {anaW, anaH, 1};
+                vkCmdCopyImageToBuffer(cmd, r->analysisImg.image, VK_IMAGE_LAYOUT_GENERAL, ast.buf, 1, &region);
                 VkBufferMemoryBarrier bb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
                 bb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
                 bb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
@@ -2030,6 +2077,10 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
         }
     }
 
+    if (r->queryPool) {
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, r->queryPool, (uint32_t)(slot * 2 + 1));
+        r->queryPending[slot] = true;
+    }
     r->transition(cmd, swapImg, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                   VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT, 0,
                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
@@ -2061,7 +2112,8 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
     }
     r->frameSlot = (slot + 1) % 2;
     long submitNs = (long)std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
-    // Pack: high 32 bits = fused generation, low 32 = submit ns.
+    if (gpuNsReaped > 0) submitNs = (long)std::min<uint64_t>(gpuNsReaped, 0xffffffffull);
+    // Pack: high 32 bits = fused generation, low 32 = frame ns (GPU when available).
     return (jlong)(((uint64_t)r->fusedGeneration << 32) | (uint32_t)submitNs);
 }
 

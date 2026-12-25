@@ -3,7 +3,7 @@
 // 1 = copy .r, 2 = luma extract scaled (sample at uOutSize).
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D uTex;
-layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D uOut;
+layout(set = 0, binding = 1, r16f) uniform writeonly image2D uOut;
 layout(push_constant) uniform Push {
     int uMode;
     vec2 uOutSize;

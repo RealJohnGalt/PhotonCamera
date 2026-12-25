@@ -1636,7 +1636,7 @@ public class CameraFragment extends Fragment {
     }
 
     private long lastHistTime = 0;
-    private static final long HIST_INTERVAL_MS = 120; // 8.3 Hz sampling rate for zero CPU load
+    private static final long HIST_INTERVAL_MS = 50; // 20 Hz (downscaled analysis copy is cheap)
     private final Object mWaveLock = new Object();
     private int[][] mWaveCounts;
     private int[][] mWavePixelBuffers;
