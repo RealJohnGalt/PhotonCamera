@@ -465,12 +465,32 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         boolean llfDone = false;
         long pyrNs = 0;
         if (llfActive) {
-            long pyrT0 = System.nanoTime();
-            try { llfDone = runLlfPyramid(); } catch (Throwable t) {
-                android.util.Log.w("RawVf", "LLF pyramid failed", t);
-                llfDone = false;
+            // Skip the rebuild when the pyramid still matches the current
+            // FBO content (renderRawHw short-circuits cached frames; the
+            // pyramid textures are still valid in that case).
+            int expectBaseW = mLlfHalfStart ? Math.max(2, (mHwFboW + 1) / 2) : mHwFboW;
+            int expectBaseH = mLlfHalfStart ? Math.max(2, (mHwFboH + 1) / 2) : mHwFboH;
+            boolean pyramidStale = !mLlfPyramidValid
+                    || mLlfBuiltContentVersion != mHwContentVersion
+                    || mLlfBuiltHalfStart != mLlfHalfStart
+                    || mLlfBaseW != expectBaseW || mLlfBaseH != expectBaseH;
+            if (!pyramidStale) {
+                llfDone = true;
+            } else {
+                long pyrT0 = System.nanoTime();
+                try { llfDone = runLlfPyramid(); } catch (Throwable t) {
+                    android.util.Log.w("RawVf", "LLF pyramid failed", t);
+                    llfDone = false;
+                }
+                pyrNs = System.nanoTime() - pyrT0;
+                if (llfDone) {
+                    mLlfPyramidValid = true;
+                    mLlfBuiltContentVersion = mHwContentVersion;
+                    mLlfBuiltHalfStart = mLlfHalfStart;
+                } else {
+                    mLlfPyramidValid = false;
+                }
             }
-            pyrNs = System.nanoTime() - pyrT0;
         }
 
         // Blur first: both the panel backdrops and the edge backdrop sample it.
@@ -942,6 +962,15 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private volatile int mHwConfigVersion;
     private int mRenderedConfigVersion = -1;
     private boolean mHwFboValid;
+    // LLF pyramid cache key: the pyramid is a pure function of the FBO
+    // content (+ LUT via config version, + half-start mode, + base size).
+    // Rebuilding it every vsync even when nothing changed wastes GPU in
+    // preview (and saturates it while stills process, when draws are
+    // driven only by the linear-analysis tone-push loop).
+    private int mHwContentVersion;
+    private int mLlfBuiltContentVersion = -1;
+    private boolean mLlfBuiltHalfStart;
+    private boolean mLlfPyramidValid;
     private int mRawHwTexFmt = -1;
     private long mPerfAccumNs;
     private int mPerfCount;
@@ -994,6 +1023,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         mHwFbo = 0; mHwFboTex = 0; mHwFboW = 0; mHwFboH = 0; mBlitProgram = 0;
         mBayerFbo = 0; mBayerTex = 0; mBayerW = 0; mBayerH = 0; mReduceProgram = 0; mReduceFmt = -1;
         mHwFboValid = false; mRenderedConfigVersion = -1; mRawHwTexFmt = -1;
+        mLlfPyramidValid = false; mLlfBuiltContentVersion = -1;
         mRawHwProgram = 0;
         mRawHwProgramFmt = -1;
         mFusedProgram = 0; mFusedFmt = -1; mFusedFailCount = 0; mFusedDisabledFmt = -1;
@@ -2629,6 +2659,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
                     // (fused + pyramid + blur); just record this pass here.
                     mLastHwPassNs = System.nanoTime() - passT0;
                     mHwFboValid = true;
+                    mHwContentVersion++;
                     mRenderedConfigVersion = mHwConfigVersion;
                     return true;
                 }
@@ -2689,6 +2720,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
         mLastHwPassNs = System.nanoTime() - legacyT0;
         mHwFboValid = true;
+        mHwContentVersion++;
         mRenderedConfigVersion = mHwConfigVersion;
         return true;
     }
