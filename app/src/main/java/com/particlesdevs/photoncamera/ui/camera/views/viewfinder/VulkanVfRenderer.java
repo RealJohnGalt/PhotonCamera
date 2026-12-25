@@ -990,10 +990,7 @@ public final class VulkanVfRenderer {
         final boolean pyramidStale = !mPyramidValid || mBuiltContentVersion != mContentVersion
                 || mBuiltHalfStart != mHalfStart || mBuiltBaseW != baseW || mBuiltBaseH != baseH;
         final boolean llfUsable = mLlfEnabled && mLlfLutValid && mLlfLevelCount > 0;
-        // Always rebuild when presenting: reusing a stale pyramid against
-        // recomputed fused content (config-dirty presents) made the LLF
-        // gain alternate frame-to-frame (visible highlight flicker).
-        final boolean needPyramid = llfUsable && mMode == 1 && mHasRawOnce;
+        final boolean needPyramid = llfUsable && pyramidStale && mMode == 1 && mHasRawOnce;
 
         boolean anyPanel = false;
         float panelBlurRadius = mEdgeBlurRadiusPx;

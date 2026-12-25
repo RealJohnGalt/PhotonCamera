@@ -211,6 +211,13 @@ struct Renderer {
     struct RetiredImport { std::shared_ptr<Imported> imp; uint64_t queuedFrame = 0; };
     std::vector<RetiredImage> retireImages;
     std::vector<RetiredImport> retireImports;
+    // Deferred texture uploads: recorded into the frame command buffer
+    // (the old one-shot path reset the slot command pool and fence-waited
+    // mid-frame-loop, stalling presents and racing in-flight work).
+    struct PendingUpload { ImageRes* img = nullptr; VkBuffer staging = VK_NULL_HANDLE; VkDeviceMemory stagingMem = VK_NULL_HANDLE; uint32_t w = 0, h = 0; };
+    struct RetiredBuffer { VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; uint64_t queuedFrame = 0; };
+    std::vector<PendingUpload> pendingUploads;
+    std::vector<RetiredBuffer> retireBuffers;
     uint64_t frameCounter = 0;
     void processRetireQueue(bool force);
 
@@ -684,6 +691,15 @@ void Renderer::processRetireQueue(bool force) {
             ++i;
         }
     }
+    for (size_t i = 0; i < retireBuffers.size();) {
+        if (force || retireBuffers[i].queuedFrame + 2 <= frameCounter) {
+            if (retireBuffers[i].buf) vkDestroyBuffer(device, retireBuffers[i].buf, nullptr);
+            if (retireBuffers[i].mem) vkFreeMemory(device, retireBuffers[i].mem, nullptr);
+            retireBuffers.erase(retireBuffers.begin() + (long)i);
+        } else {
+            ++i;
+        }
+    }
     for (size_t i = 0; i < retireImports.size();) {
         if (force || retireImports[i].queuedFrame + 2 <= frameCounter) {
             auto& imp = retireImports[i].imp;
@@ -740,28 +756,16 @@ bool Renderer::uploadTex(ImageRes& img, VkFormat fmt, uint32_t w, uint32_t h, co
     void* mapped = nullptr;
     if (ok) ok = vkBindBufferMemory(device, staging, stagingMem, 0) == VK_SUCCESS;
     if (ok) ok = vkMapMemory(device, stagingMem, 0, bytes, 0, &mapped) == VK_SUCCESS;
-    if (ok) {
-        std::memcpy(mapped, data, bytes);
-        vkUnmapMemory(device, stagingMem);
-        int slot = frameSlot;
-        vkResetCommandPool(device, cmdPools[slot], 0);
-        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        vkBeginCommandBuffer(cmdBufs[slot], &begin);
-        transition(cmdBufs[slot], img.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-                   0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        VkBufferImageCopy region{};
-        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        region.imageExtent = {w, h, 1};
-        vkCmdCopyBufferToImage(cmdBufs[slot], staging, img.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
-        transition(cmdBufs[slot], img.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
-                   VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-        vkEndCommandBuffer(cmdBufs[slot]);
-        if (ok) { img.general = true; }
-        ok = oneShotSubmit(cmdBufs[slot]);
+    if (!ok) {
+        if (staging) vkDestroyBuffer(device, staging, nullptr);
+        if (stagingMem) vkFreeMemory(device, stagingMem, nullptr);
+        return false;
     }
-    if (staging) vkDestroyBuffer(device, staging, nullptr);
-    if (stagingMem) vkFreeMemory(device, stagingMem, nullptr);
-    return ok;
+    std::memcpy(mapped, data, bytes);
+    vkUnmapMemory(device, stagingMem);
+    img.general = true; // stays GENERAL; in-frame copy barriers handle access
+    pendingUploads.push_back(PendingUpload{&img, staging, stagingMem, w, h});
+    return true;
 }
 
 std::shared_ptr<Imported> Renderer::importAhb(AHardwareBuffer* ahb, bool wantYcbcr) {
@@ -954,10 +958,10 @@ std::shared_ptr<Imported> Renderer::importAhb(AHardwareBuffer* ahb, bool wantYcb
     }
     {
         std::lock_guard<std::mutex> lock(importMutex);
-        // Evict LRU beyond 80 entries (never the just-imported one, and
+        // Evict LRU beyond 48 entries (never the just-imported one, and
         // never an entry still referenced outside the cache such as
         // lastRawImp — destroying its image mid-flight faults the driver).
-        while (importCache.size() >= 80) {
+        while (importCache.size() >= 48) {
             auto victim = importCache.end();
             for (auto it = importCache.begin(); it != importCache.end(); ++it) {
                 if (it->second == imp || it->second.use_count() > 1) continue;
@@ -1098,6 +1102,8 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
         r->freeImage(r->halIntermediate);
         r->freeImage(r->shadingTex); r->freeImage(r->hsvTex); r->freeImage(r->postLutTex);
         r->freeImage(r->curveTex); r->freeImage(r->llfLutTex);
+        for (auto& up : r->pendingUploads) r->retireBuffers.push_back(Renderer::RetiredBuffer{up.staging, up.stagingMem, 0});
+        r->pendingUploads.clear();
         r->processRetireQueue(true);
         for (int i = 0; i < 2; i++) {
             if (r->fusedUbo[i].map) vkUnmapMemory(r->device, r->fusedUbo[i].mem);
@@ -1541,6 +1547,20 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
         return -1;
     }
     VkCommandBuffer cmd = r->beginCmd(slot);
+    // Deferred texture uploads (see uploadTex): copy staging into place
+    // before any dispatch samples these textures this frame.
+    for (auto& up : r->pendingUploads) {
+        r->barrier(cmd, up.img->image, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {up.w, up.h, 1};
+        vkCmdCopyBufferToImage(cmd, up.staging, up.img->image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+        r->barrier(cmd, up.img->image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        r->retireBuffers.push_back(Renderer::RetiredBuffer{up.staging, up.stagingMem, r->frameCounter});
+    }
+    r->pendingUploads.clear();
     const VkImage swapImg = r->swapImages[swapIdx];
     const VkImageView swapView = r->swapViews[swapIdx];
     r->transition(cmd, swapImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
@@ -1671,7 +1691,12 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
             || (r->mode == 2 && r->hasHalFrame && r->halIntermediate.valid());
 
     // LLF pyramid (RAW mode only; HAL mode passes llfOn=0 in blit push).
-    if (needPyramid && r->mode == 1 && haveSrc && srcImg && srcImg->valid()) {
+    // Rebuild whenever fused was dispatched this frame (didSource): Java's
+    // consumedNew misses native importedNow frames when queueing drops,
+    // and a stale pyramid against fresh fused content alternates the LLF
+    // gain frame-to-frame (highlight flicker). Duplicate presents
+    // (didSource=false, flags&2 clear) reuse the matched pair.
+    if ((didSource || needPyramid) && r->llfLutTex.valid() && r->mode == 1 && haveSrc && srcImg && srcImg->valid()) {
         const int n = r->llfLevelCount;
         toGeneral(r->llfScratch);
         bool halfStart = (flags & 32) != 0;
@@ -1772,11 +1797,11 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
                 dispatch(r->blurPipe, r->blurLayout, set, &push, sizeof(push), blurW, blurH);
                 imgBarrier(dst.image);
             };
-            // Blur FBO is view-sized; the sharp source only occupies the
-            // sharp-rect subregion (GL-faithful placement). Top-origin uv
-            // (Vulkan sampling) from the GL-bottom sharp rect.
+            // Blur FBO is view-sized; the sharp source occupies the
+            // sharp-rect subregion in sampler/GL uv space (matching the
+            // backdrop/panel sampling rect).
             float bMinU = viewW > 0 ? sharpLeft / (float)viewW : 0.f;
-            float bMinV = viewH > 0 ? (viewH - (sharpBottomGL + sharpH)) / (float)viewH : 0.f;
+            float bMinV = viewH > 0 ? sharpBottomGL / (float)viewH : 0.f; // sampler-space (GL) rect
             float bSizeU = viewW > 0 ? sharpW / (float)viewW : 1.f;
             float bSizeV = viewH > 0 ? sharpH / (float)viewH : 1.f;
             blurPass(srcImg->view, r->blurA, 0, ff[0], 0.f, (float)srcImg->w, (float)srcImg->h, bMinU, bMinV, bSizeU, bSizeV);
