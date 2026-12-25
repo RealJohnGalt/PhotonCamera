@@ -1,174 +1,17 @@
-// Zero-copy AHardwareBuffer -> GL texture for the RAW quad viewfinder.
-// Called on the GL thread; the returned texture is owned by the caller.
+// Native helpers for capture: RAW GPU alloc probe + quad remosaic.
+// (The former GL EGLImage import moved to the Vulkan viewfinder's
+// AHardwareBuffer import in vf/VulkanVf.cpp.)
 #include <jni.h>
-#include <EGL/egl.h>
-#include <EGL/eglext.h>
-#include <GLES3/gl3.h>
-#include <GLES2/gl2ext.h>
 #include <android/hardware_buffer.h>
 #include <android/log.h>
-#include <dlfcn.h>
 #include "../packedRaw.hpp"
 #include <vector>
 #include <cstring>
 #include <cmath>
 #include <omp.h>
-#include <unordered_map>
-
-// Declared in hardware_buffer.h only for newer API levels; resolve directly.
-extern "C" AHardwareBuffer* AHardwareBuffer_fromHardwareBuffer(JNIEnv* env, jobject hardwareBuffer);
 
 #define LOG_TAG "HwBufferTex"
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
-
-// EGLImage cache: the ImageReader pool recycles a bounded set of
-// AHardwareBuffers, so create/destroy per frame is wasted driver work on
-// the GL thread. One texture (already targeted at its EGLImage) is kept
-// per buffer; content updates flow through the gralloc memory itself.
-// Textures are cache-owned — callers must not delete returned names.
-// GL-thread only (sole caller is the renderer GL thread).
-namespace {
-struct ImageCacheEntry {
-    EGLImageKHR image = EGL_NO_IMAGE_KHR;
-    GLuint tex = 0;
-    uint64_t lastUse = 0;
-};
-std::unordered_map<AHardwareBuffer*, ImageCacheEntry> gImageCache;
-EGLDisplay gCacheDisplay = EGL_NO_DISPLAY;
-EGLContext gCacheContext = EGL_NO_CONTEXT;
-uint64_t gCacheTick = 0;
-constexpr size_t kMaxCachedImages = 32;
-
-PFNEGLDESTROYIMAGEKHRPROC cachedDestroyImage() {
-    static auto proc = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(
-            eglGetProcAddress("eglDestroyImageKHR"));
-    return proc;
-}
-
-// Drops all entries. With destroyObjects=false (context/display changed:
-// old objects are dead with the old context) only our AHardwareBuffer
-// references are released and no GL/EGL calls are made.
-void clearImageCache(bool destroyObjects) {
-    auto pDestroyImage = cachedDestroyImage();
-    for (auto& kv : gImageCache) {
-        if (destroyObjects) {
-            if (pDestroyImage && kv.second.image != EGL_NO_IMAGE_KHR)
-                pDestroyImage(gCacheDisplay, kv.second.image);
-            if (kv.second.tex) glDeleteTextures(1, &kv.second.tex);
-        }
-        AHardwareBuffer_release(kv.first);
-    }
-    gImageCache.clear();
-}
-
-void evictLruIfNeeded() {
-    while (gImageCache.size() > kMaxCachedImages) {
-        auto victim = gImageCache.begin();
-        for (auto it = gImageCache.begin(); it != gImageCache.end(); ++it) {
-            if (it->second.lastUse < victim->second.lastUse) victim = it;
-        }
-        auto pDestroyImage = cachedDestroyImage();
-        if (pDestroyImage && victim->second.image != EGL_NO_IMAGE_KHR)
-            pDestroyImage(gCacheDisplay, victim->second.image);
-        if (victim->second.tex) glDeleteTextures(1, &victim->second.tex);
-        AHardwareBuffer_release(victim->first);
-        gImageCache.erase(victim);
-    }
-}
-} // namespace
-
-extern "C" JNIEXPORT jint JNICALL
-Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_MainRenderer_nativeTextureFromHardwareBuffer(
-        JNIEnv* env, jobject /*thiz*/, jobject hardwareBuffer, jint /*existingTex*/) {
-    if (!hardwareBuffer) return 0;
-    AHardwareBuffer* buffer = AHardwareBuffer_fromHardwareBuffer(env, hardwareBuffer);
-    if (!buffer) {
-        LOGE("AHardwareBuffer_fromHardwareBuffer failed");
-        return 0;
-    }
-    EGLDisplay display = eglGetCurrentDisplay();
-    if (display == EGL_NO_DISPLAY) {
-        LOGE("no current EGL display");
-        return 0;
-    }
-    EGLContext context = eglGetCurrentContext();
-    if (!gImageCache.empty() && (display != gCacheDisplay || context != gCacheContext)) {
-        clearImageCache(false);
-    }
-    gCacheDisplay = display;
-    gCacheContext = context;
-    auto hit = gImageCache.find(buffer);
-    if (hit != gImageCache.end()) {
-        hit->second.lastUse = ++gCacheTick;
-        return static_cast<jint>(hit->second.tex);
-    }
-    auto pGetNativeClientBuffer = reinterpret_cast<PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC>(
-            eglGetProcAddress("eglGetNativeClientBufferANDROID"));
-    auto pCreateImage = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(
-            eglGetProcAddress("eglCreateImageKHR"));
-    auto pDestroyImage = cachedDestroyImage();
-    if (!pGetNativeClientBuffer || !pCreateImage || !pDestroyImage) {
-        LOGE("EGL extensions missing");
-        return 0;
-    }
-    EGLClientBuffer nativeBuf = pGetNativeClientBuffer(buffer);
-    if (!nativeBuf) {
-        LOGE("eglGetNativeClientBufferANDROID failed");
-        return 0;
-    }
-    const EGLint attrs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
-    EGLImageKHR image = pCreateImage(display, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID,
-                                     nativeBuf, attrs);
-    if (!image || image == EGL_NO_IMAGE_KHR) {
-        // Some drivers (Mali/PowerVR variants) reject the PRESERVED attribute;
-        // retry once without it before giving up.
-        eglGetError();
-        const EGLint attrsPlain[] = {EGL_NONE};
-        image = pCreateImage(display, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID,
-                             nativeBuf, attrsPlain);
-    }
-    if (!image || image == EGL_NO_IMAGE_KHR) {
-        LOGE("eglCreateImageKHR failed: 0x%x", eglGetError());
-        return 0;
-    }
-    GLuint tex = 0;
-    glGenTextures(1, &tex);
-    glBindTexture(GL_TEXTURE_2D, tex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    auto pTarget = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
-            eglGetProcAddress("glEGLImageTargetTexture2DOES"));
-    if (!pTarget) {
-        pTarget = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
-                eglGetProcAddress("glEGLImageTargetTexture2D"));
-    }
-    if (!pTarget) {
-        void* h = dlopen("libGLESv2.so", RTLD_NOW);
-        if (h) pTarget = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
-                dlsym(h, "glEGLImageTargetTexture2DOES"));
-    }
-    if (!pTarget) {
-        static bool logged = false;
-        if (!logged) { logged = true; LOGE("glEGLImageTargetTexture2D missing"); }
-        pDestroyImage(display, image);
-        glDeleteTextures(1, &tex);
-        return 0;
-    }
-    pTarget(GL_TEXTURE_2D, image);
-    const GLenum err = glGetError();
-    if (err != GL_NO_ERROR) {
-        LOGE("glEGLImageTargetTexture2D failed: 0x%x", err);
-        pDestroyImage(display, image);
-        glDeleteTextures(1, &tex);
-        return 0;
-    }
-    AHardwareBuffer_acquire(buffer);
-    gImageCache[buffer] = ImageCacheEntry{image, tex, ++gCacheTick};
-    evictLruIfNeeded();
-    return static_cast<jint>(tex);
-}
 
 // Pre-flight for the RAW viewfinder GPU reader: test-allocate one buffer
 // with the exact gralloc format (0x20 for RAW10/RAW_SENSOR streams) and
