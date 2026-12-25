@@ -508,29 +508,20 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             = new ImageReader.OnImageAvailableListener() {
         @Override
         public void onImageAvailable(ImageReader reader) {
-            // Metering owns one acquired image; presentation acquires its
-            // own (latest) image and owns it until GPU consumption retires
-            // (deferred close in the renderer). Sharing one Image forced
-            // the saver's close to race the GPU import/sample (torn HAL
-            // frames / wrong-frame flashes).
-            Image meterImg;
+            // Single shared acquire: the saver owns the Image (closes after
+            // metering); the presenter extracts a HardwareBuffer ref (its
+            // own refcount) and imports that. A second acquireLatestImage
+            // for the presenter starves in practice (saver drains the
+            // queue first), so presentation must share this acquire.
+            Image img;
             try {
-                meterImg = reader.acquireNextImage();
+                img = reader.acquireNextImage();
             } catch (Exception ignored) {
-                meterImg = null;
+                return;
             }
-            if (meterImg != null) mImageSaver.initProcessImage(meterImg);
-            if (mTextureView != null && mTextureView.isVulkanHalActive()) {
-                Image presImg;
-                try {
-                    presImg = reader.acquireLatestImage();
-                } catch (Exception ignored) {
-                    presImg = null;
-                }
-                if (presImg != null && !mTextureView.presentHalImage(presImg)) {
-                    try { presImg.close(); } catch (Throwable ignored) {}
-                }
-            }
+            if (img == null) return;
+            if (mTextureView != null) mTextureView.presentHalImage(img);
+            mImageSaver.initProcessImage(img);
         }
     };
     private final ImageReader.OnImageAvailableListener mOnRawImageAvailableListener
