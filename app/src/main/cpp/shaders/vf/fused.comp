@@ -20,6 +20,18 @@ layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D uOut;
 #else
 layout(set = 0, binding = 5, rgba8) uniform writeonly image2D uOut;
 #endif
+#ifdef DUAL_LINEAR
+// Dual-output variant: also writes the linear-analysis target (512x384)
+// from the same dispatch, with its own UBO (outSize differs).
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D uLinearOut;
+layout(std140, binding = 8) uniform ParamsL {
+    vec4 rawSize; vec4 texSize; vec4 black; vec4 ccm0; vec4 ccm1; vec4 ccm2;
+    vec4 shadingGrid; vec4 cropCenter; vec4 cropSize; vec4 outSize;
+    vec4 neutral; vec4 blackAdjHl; vec4 blackFloorW; vec4 tonemapXW;
+    vec4 toneMapCoeffs; vec4 toneScalars0; vec4 toneScalars1; vec4 misc;
+    ivec4 phaseBinRotTone;
+} PL;
+#endif
 // std140 packing: every field in its own vec4 slot (vec2/vec3 in .xy/.xyz,
 // scalars in .w or dedicated slots) so the C++ mirror cannot drift.
 layout(std140, binding = 6) uniform Params {
@@ -253,12 +265,10 @@ vec3 postlookup(in vec3 textureColor) {
     return mix(c1, c2, fract(blueColor));
 }
 
-void main() {
-    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
-    if (id.x >= int(uOutSize.x) || id.y >= int(uOutSize.y)) return;
+vec4 processTile(ivec2 id, vec2 outSize, bool linearOut) {
     // GL-convention vUv (bottom-origin) reproduced from Vulkan top-origin id.
-    vec2 vUv = vec2((float(id.x) + 0.5) / uOutSize.x,
-                    1.0 - (float(id.y) + 0.5) / uOutSize.y);
+    vec2 vUv = vec2((float(id.x) + 0.5) / outSize.x,
+                    1.0 - (float(id.y) + 0.5) / outSize.y);
     vec2 c = vUv - 0.5;
     vec2 suv;
     if (uRot == 0) suv = vec2(c.x, c.y);
@@ -269,7 +279,7 @@ void main() {
     suv += 0.5;
 
     vec2 center = uCropCenter + (suv - 0.5) * uCropSize;
-    vec2 fp = uCropSize / max(uOutSize, vec2(1.0));
+    vec2 fp = uCropSize / max(outSize, vec2(1.0));
     vec3 col;
     float peakDiff = 0.0;
     if (max(fp.x, fp.y) < 2.0) {
@@ -394,13 +404,10 @@ void main() {
     float gainsVal = max((sg.r + sg.g + sg.b) / 3.0, 1e-4);
     col *= sg / gainsVal;
     col = max(col - uBlackAdj, vec3(0.0));
-#ifndef OUTPUT_LINEAR
-    col += uBlackFloor;
-#endif
-#ifdef OUTPUT_LINEAR
-    imageStore(uOut, id, vec4(col / max(uNeutral, vec3(1e-4)), 1.0));
-    return;
-#endif
+    if (!linearOut) col += uBlackFloor;
+    if (linearOut) {
+        return vec4(col / max(uNeutral, vec3(1e-4)), 1.0);
+    }
     if (uExposureOn > 0.5) {
         vec3 wp = max(uNeutral, vec3(1e-4));
         float br = dot(col / wp, vec3(0.299, 0.587, 0.114)) / max(uAdaptiveWhitePoint, 1e-4);
@@ -434,9 +441,29 @@ void main() {
         toned = gammaEncode0(clamp(col, 0.0, 1.0));
     }
     col = toned;
-    if (uPeak > 0.5) {
+    if (!linearOut && uPeak > 0.5) {
         float w = (peakDiff * peakDiff) / (0.05 + peakDiff * peakDiff);
         col += vec3(1.0, 0.0, 1.0) * 32.0 * peakDiff * w;
     }
-    imageStore(uOut, id, vec4(col, 1.0));
+    return vec4(col, 1.0);
+}
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+#ifdef DUAL_LINEAR
+    if (id.x < int(uOutSize.x) && id.y < int(uOutSize.y)) {
+        imageStore(uOut, id, processTile(id, uOutSize, false));
+    }
+    vec2 lo = PL.outSize.xy;
+    if (id.x < int(lo.x) && id.y < int(lo.y)) {
+        imageStore(uLinearOut, id, processTile(id, lo, true));
+    }
+#else
+    if (id.x >= int(uOutSize.x) || id.y >= int(uOutSize.y)) return;
+#ifdef OUTPUT_LINEAR
+    imageStore(uOut, id, processTile(id, uOutSize, true));
+#else
+    imageStore(uOut, id, processTile(id, uOutSize, false));
+#endif
+#endif
 }

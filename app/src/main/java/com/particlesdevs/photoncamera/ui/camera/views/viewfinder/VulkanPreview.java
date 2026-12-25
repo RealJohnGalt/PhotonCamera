@@ -332,6 +332,10 @@ public class VulkanPreview extends SurfaceView implements SurfaceHolder.Callback
         if (mRenderer != null) mRenderer.queueShadingMap(rgbaGains, cols, rows);
     }
 
+    public void flushImportCache() {
+        if (mRenderer != null) mRenderer.flushImportCache();
+    }
+
     public void queueRawImage(android.media.Image img, int width, int height, int shaderFmt) {
         if (mRenderer != null) {
             mRenderer.queueRawImage(img, width, height, shaderFmt);

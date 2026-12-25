@@ -5773,6 +5773,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 return;
             }
             SensorConfigInjector.applyToSensor(getTunablePhysicalId(), this); updateRawViewfinderMode();
+            // Release cached AHB imports so post-processing allocations get
+            // the memory (entries retire by frame age; see native flush).
+            if (mTextureView != null) mTextureView.flushImportCache();
             if (isZslMode()) {
                 triggerZslCapture();
                 return;

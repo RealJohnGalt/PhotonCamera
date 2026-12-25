@@ -647,6 +647,10 @@ public final class VulkanVfRenderer {
         }
     }
 
+    void flushImportCache() {
+        mHandler.post(() -> { if (mHandle != 0) nativeFlushImportCache(mHandle); });
+    }
+
     void queueRawHardwareBuffer(HardwareBuffer hb, int width, int height, int shaderFmt) {
         mHandler.post(() -> {
             if (mSettleTracking && !mSettleCounter.onFrame()) {
@@ -1254,6 +1258,7 @@ public final class VulkanVfRenderer {
     private native boolean nativeSetWindow(long handle, Surface surface, int w, int h);
     private native void nativeReleaseWindow(long handle);
     private native boolean nativeProbeImport(long handle, int w, int h, int ahbFormat, int usage);
+    private native void nativeFlushImportCache(long handle);
     private native void nativeSetMode(long handle, int mode);
     private native boolean nativeQueueRawFrame(long handle, HardwareBuffer hb, int w, int h, int fmt);
     private native boolean nativeQueueHalFrame(long handle, HardwareBuffer hb, int w, int h, int fmt);

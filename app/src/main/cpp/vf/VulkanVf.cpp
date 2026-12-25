@@ -33,6 +33,7 @@
 
 #include "vf_fused_spv.h"
 #include "vf_fused_linear_spv.h"
+#include "vf_fused_dual_spv.h"
 #include "vf_llf_luma_spv.h"
 #include "vf_llf_down_spv.h"
 #include "vf_llf_remap_spv.h"
@@ -109,20 +110,20 @@ struct Renderer {
     VkSampler linearSampler = VK_NULL_HANDLE;
     VkSampler nearestSampler = VK_NULL_HANDLE;
 
-    VkPipelineLayout fusedLayout = VK_NULL_HANDLE, fusedLinearLayout = VK_NULL_HANDLE;
+    VkPipelineLayout fusedLayout = VK_NULL_HANDLE, fusedLinearLayout = VK_NULL_HANDLE, fusedDualLayout = VK_NULL_HANDLE;
     VkPipelineLayout lumaLayout = VK_NULL_HANDLE, downLayout = VK_NULL_HANDLE;
     VkPipelineLayout remapLayout = VK_NULL_HANDLE, expandLayout = VK_NULL_HANDLE;
     VkPipelineLayout blitLayout = VK_NULL_HANDLE, panelsLayout = VK_NULL_HANDLE;
     VkPipelineLayout blurLayout = VK_NULL_HANDLE, backdropLayout = VK_NULL_HANDLE;
     VkPipelineLayout halLayout = VK_NULL_HANDLE;
-    VkPipeline fusedPipe = VK_NULL_HANDLE, fusedLinearPipe = VK_NULL_HANDLE;
+    VkPipeline fusedPipe = VK_NULL_HANDLE, fusedLinearPipe = VK_NULL_HANDLE, fusedDualPipe = VK_NULL_HANDLE;
     VkPipeline lumaPipe = VK_NULL_HANDLE, downPipe = VK_NULL_HANDLE;
     VkPipeline remapPipe = VK_NULL_HANDLE, expandPipe = VK_NULL_HANDLE;
     VkPipeline blitPipe = VK_NULL_HANDLE, panelsPipe = VK_NULL_HANDLE;
     VkPipeline blurPipe = VK_NULL_HANDLE, backdropPipe = VK_NULL_HANDLE;
     VkPipeline halPipe = VK_NULL_HANDLE;
     bool pipelinesReady = false;
-    VkDescriptorSetLayout fusedSetLayout = VK_NULL_HANDLE, fusedLinearSetLayout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout fusedSetLayout = VK_NULL_HANDLE, fusedLinearSetLayout = VK_NULL_HANDLE, fusedDualSetLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout lumaSetLayout = VK_NULL_HANDLE, downSetLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout remapSetLayout = VK_NULL_HANDLE, expandSetLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout blitSetLayout = VK_NULL_HANDLE, panelsSetLayout = VK_NULL_HANDLE;
@@ -135,6 +136,17 @@ struct Renderer {
     VkDescriptorSet blitSets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkImageView lastFusedViews[2][6] = {};
     VkImageView lastBlitViews[2][6] = {};
+    // Persistent descriptor-set cache (pyramid/blur/backdrop/panels):
+    // keyed by (kind, slot, idx); bindings rewritten only on view change.
+    struct PersistEntry {
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        bool persistent = false;
+        VkImageView views[8] = {};
+        VkBuffer ubo = VK_NULL_HANDLE;
+    };
+    std::map<std::tuple<int, int, int>, PersistEntry> persistCache;
+    // Panels dispatch bounds (image texels, union AABB of enabled panels).
+    int32_t panelDispX = 0, panelDispY = 0, panelDispW = 0, panelDispH = 0;
     std::shared_ptr<Imported> lastRawImp;
 
     // Uniform buffers (host-visible, persistently mapped)
@@ -500,13 +512,13 @@ bool Renderer::initDevice() {
     if (!buildPipelines()) return false;
     for (int i = 0; i < 2; i++) {
         VkDescriptorPoolSize psz[] = {
-            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16},
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4},
-            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 160},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 80},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16},
         };
         VkDescriptorPoolCreateInfo pp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         pp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-        pp.maxSets = 4;
+        pp.maxSets = 96;
         pp.poolSizeCount = 3;
         pp.pPoolSizes = psz;
         if (vkCreateDescriptorPool(device, &pp, nullptr, &persistPools[i]) != VK_SUCCESS) continue;
@@ -588,7 +600,8 @@ bool Renderer::buildPipelines() {
     if (!createLayout({B(0, SI), B(1, SI), B(2, SI), B(3, SI), B(4, ST)}, push16, remapLayout, remapSetLayout)) return false;
     if (!createLayout({B(0, SI), B(1, SI), B(2, ST)}, push16, expandLayout, expandSetLayout)) return false;
     if (!createLayout({B(0, SI), B(1, SI), B(2, SI), B(3, SI), B(4, SI), B(5, ST)}, push112, blitLayout, blitSetLayout)) return false;
-    if (!createLayout({B(0, SI), B(1, ST), B(2, UB)}, none, panelsLayout, panelsSetLayout)) return false;
+    if (!createLayout({B(0, SI), B(1, ST), B(2, UB)}, push16, panelsLayout, panelsSetLayout)) return false;
+    if (!createLayout({B(0, SI), B(1, SI), B(2, SI), B(3, SI), B(4, SI), B(5, ST), B(6, UB), B(7, ST), B(8, UB)}, none, fusedDualLayout, fusedDualSetLayout)) return false;
     if (!createLayout({B(0, SI), B(1, ST)}, push48, blurLayout, blurSetLayout)) return false;
     if (!createLayout({B(0, SI), B(1, ST)}, push48, backdropLayout, backdropSetLayout)) return false;
     if (!createLayout({B(0, SI), B(1, SI), B(2, ST)}, push32, halLayout, halSetLayout)) return false;
@@ -610,6 +623,7 @@ bool Renderer::buildPipelines() {
     pipelinesReady =
         createPipe(fusedLayout, vf_fused_spv, vf_fused_spv_size, fusedPipe) &&
         createPipe(fusedLinearLayout, vf_fused_linear_spv, vf_fused_linear_spv_size, fusedLinearPipe) &&
+        createPipe(fusedDualLayout, vf_fused_dual_spv, vf_fused_dual_spv_size, fusedDualPipe) &&
         createPipe(lumaLayout, vf_llf_luma_spv, vf_llf_luma_spv_size, lumaPipe) &&
         createPipe(downLayout, vf_llf_down_spv, vf_llf_down_spv_size, downPipe) &&
         createPipe(remapLayout, vf_llf_remap_spv, vf_llf_remap_spv_size, remapPipe) &&
@@ -1228,12 +1242,12 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
         destroyPipe(r->fusedPipe); destroyPipe(r->fusedLinearPipe);
         destroyPipe(r->lumaPipe); destroyPipe(r->downPipe); destroyPipe(r->remapPipe); destroyPipe(r->expandPipe);
         destroyPipe(r->blitPipe); destroyPipe(r->panelsPipe); destroyPipe(r->blurPipe);
-        destroyPipe(r->backdropPipe); destroyPipe(r->halPipe);
+        destroyPipe(r->backdropPipe); destroyPipe(r->halPipe); destroyPipe(r->fusedDualPipe);
         auto destroyLayout = [&](VkPipelineLayout l) { if (l) vkDestroyPipelineLayout(r->device, l, nullptr); };
         destroyLayout(r->fusedLayout); destroyLayout(r->fusedLinearLayout);
         destroyLayout(r->lumaLayout); destroyLayout(r->downLayout); destroyLayout(r->remapLayout);
         destroyLayout(r->expandLayout); destroyLayout(r->blitLayout); destroyLayout(r->panelsLayout);
-        destroyLayout(r->blurLayout); destroyLayout(r->backdropLayout); destroyLayout(r->halLayout);
+        destroyLayout(r->blurLayout); destroyLayout(r->backdropLayout); destroyLayout(r->halLayout); destroyLayout(r->fusedDualLayout);
         vkDestroyDevice(r->device, nullptr);
     }
     if (r->surface) vkDestroySurfaceKHR(r->inst, r->surface, nullptr);
@@ -1306,6 +1320,23 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
     }
     AHardwareBuffer_release(buf);
     return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_nativeFlushImportCache(
+        JNIEnv* env, jobject thiz, jlong handle) {
+    (void)env; (void)thiz;
+    auto* r = fromHandle(handle);
+    if (!r) return;
+    // Release cached AHB imports at capture start (post needs the memory;
+    // entries retire by the usual frame-age rule). Keep lastRawImp's entry:
+    // the next fused dispatch may still sample it.
+    std::lock_guard<std::mutex> lock(r->importMutex);
+    for (auto it = r->importCache.begin(); it != r->importCache.end();) {
+        if (r->lastRawImp && it->second.get() == r->lastRawImp.get()) { ++it; continue; }
+        r->retireImports.push_back(Renderer::RetiredImport{it->second, r->frameCounter});
+        it = r->importCache.erase(it);
+    }
 }
 
 JNIEXPORT void JNICALL
@@ -1401,6 +1432,34 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
     copy4(viewSize, r->viewSizeArr);
     // UBO packing deferred to renderFrame after the slot fence wait (see
     // nativeSetFusedParams): writing both slots here raced in-flight work.
+    // Compute the dispatch union AABB (image texels) for bounded dispatch.
+    r->panelDispW = 0;
+    r->panelDispH = 0;
+    {
+        float vw = r->viewSizeArr[0], vh = r->viewSizeArr[1];
+        float minX = vw, minY = vh, maxX = 0, maxY = 0;
+        bool any = false;
+        for (int i = 0; i < r->panelsCount; i++) {
+            const float* d = &r->panelsData[i * 12];
+            if (d[10] < 0.5f) continue;
+            float bound = std::sqrt(d[2] * d[2] + d[3] * d[3]) + d[5] + d[8] + 2.f;
+            float cx = d[0], cyImg = vh - d[1];
+            minX = std::min(minX, cx - bound); maxX = std::max(maxX, cx + bound);
+            minY = std::min(minY, cyImg - bound); maxY = std::max(maxY, cyImg + bound);
+            any = true;
+        }
+        if (any) {
+            int32_t x0 = std::max(0, (int32_t)std::floor(minX)) & ~7;
+            int32_t y0 = std::max(0, (int32_t)std::floor(minY)) & ~7;
+            int32_t x1 = std::min((int32_t)vw, (int32_t)std::ceil(maxX));
+            int32_t y1 = std::min((int32_t)vh, (int32_t)std::ceil(maxY));
+            x1 = (x1 + 7) & ~7; y1 = (y1 + 7) & ~7;
+            x1 = std::min(x1, (int32_t)vw); y1 = std::min(y1, (int32_t)vh);
+            r->panelDispX = x0; r->panelDispY = y0;
+            r->panelDispW = std::max(0, x1 - x0);
+            r->panelDispH = std::max(0, y1 - y0);
+        }
+    }
 }
 
 JNIEXPORT jboolean JNICALL
@@ -1730,6 +1789,36 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
     auto dummyOf = [&](bool half) -> VkImageView {
         return half ? r->dummy16.view : r->dummy8.view;
     };
+    // Persistent descriptor sets (pyramid/blur/backdrop/panels): allocated
+    // once per (kind,slot,idx) from the never-reset persist pool; bindings
+    // rewritten only when the bound view/buffer changes. Falls back to a
+    // fresh per-frame set (unconditional writes) if the persist pool fails.
+    auto pentry = [&](int kind, int slot, int idx, VkDescriptorSetLayout layout) -> Renderer::PersistEntry* {
+        auto key = std::make_tuple(kind, slot, idx);
+        auto it = r->persistCache.find(key);
+        if (it != r->persistCache.end()) return &it->second;
+        VkDescriptorSet sset = VK_NULL_HANDLE;
+        if (r->persistPools[slot]) {
+            VkDescriptorSetAllocateInfo sai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            VkDescriptorSetLayout lay = layout;
+            sai.descriptorPool = r->persistPools[slot];
+            sai.pSetLayouts = &lay;
+            sai.descriptorSetCount = 1;
+            if (vkAllocateDescriptorSets(r->device, &sai, &sset) == VK_SUCCESS) {
+                Renderer::PersistEntry e;
+                e.set = sset;
+                e.persistent = true;
+                return &r->persistCache.emplace(key, e).first->second;
+            }
+        }
+        return nullptr;
+    };
+    auto wrE = [&](Renderer::PersistEntry* e, uint32_t b, VkImageView v, VkSampler samp, VkDescriptorType t) {
+        if (e->views[b] != v) { writeImage(e->set, b, t, v, samp); e->views[b] = v; }
+    };
+    auto wrU = [&](Renderer::PersistEntry* e, uint32_t b, VkBuffer buf, VkDeviceSize range) {
+        if (e->ubo != buf) { writeBuffer(e->set, b, buf, range); e->ubo = buf; }
+    };
 
     const bool needPyramid = (flags & 2) && r->llfLevelCount > 0;
     const bool needBlur = (flags & 4) != 0;
@@ -1737,6 +1826,7 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
 
     std::shared_ptr<Imported> rawImp;
     bool didSource = false;
+    bool dualDone = false;
     ImageRes* srcImg = nullptr;
 
     bool importedNow = false;
@@ -1753,7 +1843,34 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
                 rawImp.reset();
             }
         }
-        if ((importedNow || (flags & 64)) && r->hasRawFrame && r->lastRawImp) {
+        if ((flags & 1) && r->fusedDualPipe && (importedNow || (flags & 64)) && r->hasRawFrame && r->lastRawImp) {
+            bool dualOk = r->ensureImage(r->fusedTarget, VK_FORMAT_R8G8B8A8_UNORM, (uint32_t)fusedW, (uint32_t)fusedH,
+                                          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+                       && r->ensureImage(r->linearTarget, VK_FORMAT_R16G16B16A16_SFLOAT, 512, 384,
+                                          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+            if (dualOk) {
+                toGeneral(r->fusedTarget);
+                toGeneral(r->linearTarget);
+                VkDescriptorSet set = r->allocSet(r->pools[slot], r->fusedDualSetLayout);
+                writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->lastRawImp->view, r->nearestSampler);
+                writeImage(set, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->shadingTex.valid() ? r->shadingTex.view : dummyOf(true), r->linearSampler);
+                writeImage(set, 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->hsvTex.valid() ? r->hsvTex.view : dummyOf(false), r->linearSampler);
+                writeImage(set, 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->postLutTex.valid() ? r->postLutTex.view : dummyOf(false), r->linearSampler);
+                writeImage(set, 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->curveTex.valid() ? r->curveTex.view : dummyOf(false), r->linearSampler);
+                writeImage(set, 5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, r->fusedTarget.view, VK_NULL_HANDLE);
+                writeBuffer(set, 6, r->fusedUbo[slot].buf, 304);
+                writeImage(set, 7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, r->linearTarget.view, VK_NULL_HANDLE);
+                writeBuffer(set, 8, r->fusedLinearUbo[slot].buf, 304);
+                dispatch(r->fusedDualPipe, r->fusedDualLayout, set, nullptr, 0,
+                         (uint32_t)std::max(fusedW, 512), (uint32_t)std::max(fusedH, 384));
+                imgBarrier(r->fusedTarget.image);
+                imgBarrier(r->linearTarget.image);
+                didSource = true;
+                dualDone = true;
+                r->fusedGeneration++;
+            }
+        }
+        if (!dualDone && (importedNow || (flags & 64)) && r->hasRawFrame && r->lastRawImp) {
             if (r->ensureImage(r->fusedTarget, VK_FORMAT_R8G8B8A8_UNORM, (uint32_t)fusedW, (uint32_t)fusedH,
                                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
                 toGeneral(r->fusedTarget);
@@ -1835,9 +1952,10 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
         // L0 luma
         {
             toGeneral(r->llfLevels[0]);
-            VkDescriptorSet set = r->allocSet(r->pools[slot], r->lumaSetLayout);
-            writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, srcImg->view, r->linearSampler);
-            writeImage(set, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, r->llfLevels[0].view, VK_NULL_HANDLE);
+            auto* pe = pentry(2, slot, 0, r->lumaSetLayout);
+            VkDescriptorSet set = pe ? pe->set : r->allocSet(r->pools[slot], r->lumaSetLayout);
+            if (pe) { wrE(pe, 0, srcImg->view, r->linearSampler, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER); wrE(pe, 1, r->llfLevels[0].view, VK_NULL_HANDLE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE); }
+            else { writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, srcImg->view, r->linearSampler); writeImage(set, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, r->llfLevels[0].view, VK_NULL_HANDLE); }
             struct LumaPush { int32_t mode; int32_t pad; float ox, oy; } push{halfStart ? 2 : 0, 0,
                     (float)r->llfLevelW[0], (float)r->llfLevelH[0]};
             dispatch(r->lumaPipe, r->lumaLayout, set, &push, sizeof(push),
@@ -1848,9 +1966,10 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
             toGeneral(r->llfLevels[i]);
             // Down H: G[i-1] -> scratch (w_i x h_{i-1})
             {
-                VkDescriptorSet set = r->allocSet(r->pools[slot], r->downSetLayout);
-                writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->llfLevels[i - 1].view, r->nearestSampler);
-                writeImage(set, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, r->llfScratch.view, VK_NULL_HANDLE);
+                auto* pe = pentry(3, slot, i, r->downSetLayout);
+                VkDescriptorSet set = pe ? pe->set : r->allocSet(r->pools[slot], r->downSetLayout);
+                if (pe) { wrE(pe, 0, r->llfLevels[i - 1].view, r->nearestSampler, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER); wrE(pe, 1, r->llfScratch.view, VK_NULL_HANDLE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE); }
+                else { writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->llfLevels[i - 1].view, r->nearestSampler); writeImage(set, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, r->llfScratch.view, VK_NULL_HANDLE); }
                 struct DownPush { int32_t inW, inH, stage, pad; } push{r->llfLevelW[i - 1], r->llfLevelH[i - 1], 0, 0};
                 dispatch(r->downPipe, r->downLayout, set, &push, sizeof(push),
                          (uint32_t)r->llfLevelW[i], (uint32_t)r->llfLevelH[i - 1]);
@@ -1858,9 +1977,10 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
             }
             // Down V: scratch -> G[i]
             {
-                VkDescriptorSet set = r->allocSet(r->pools[slot], r->downSetLayout);
-                writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->llfScratch.view, r->nearestSampler);
-                writeImage(set, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, r->llfLevels[i].view, VK_NULL_HANDLE);
+                auto* pe = pentry(4, slot, i, r->downSetLayout);
+                VkDescriptorSet set = pe ? pe->set : r->allocSet(r->pools[slot], r->downSetLayout);
+                if (pe) { wrE(pe, 0, r->llfScratch.view, r->nearestSampler, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER); wrE(pe, 1, r->llfLevels[i].view, VK_NULL_HANDLE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE); }
+                else { writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->llfScratch.view, r->nearestSampler); writeImage(set, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, r->llfLevels[i].view, VK_NULL_HANDLE); }
                 struct DownPush { int32_t inW, inH, stage, pad; } push{r->llfLevelW[i], r->llfLevelH[i - 1], 1, 0};
                 dispatch(r->downPipe, r->downLayout, set, &push, sizeof(push),
                          (uint32_t)r->llfLevelW[i], (uint32_t)r->llfLevelH[i]);
@@ -1870,9 +1990,10 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
         // recon[last] = G[last].r via luma mode 1
         {
             toGeneral(r->llfRecon[n - 1]);
-            VkDescriptorSet set = r->allocSet(r->pools[slot], r->lumaSetLayout);
-            writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->llfLevels[n - 1].view, r->nearestSampler);
-            writeImage(set, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, r->llfRecon[n - 1].view, VK_NULL_HANDLE);
+            auto* pe = pentry(2, slot, 32 + (n - 1), r->lumaSetLayout);
+            VkDescriptorSet set = pe ? pe->set : r->allocSet(r->pools[slot], r->lumaSetLayout);
+            if (pe) { wrE(pe, 0, r->llfLevels[n - 1].view, r->nearestSampler, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER); wrE(pe, 1, r->llfRecon[n - 1].view, VK_NULL_HANDLE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE); }
+            else { writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->llfLevels[n - 1].view, r->nearestSampler); writeImage(set, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, r->llfRecon[n - 1].view, VK_NULL_HANDLE); }
             struct LumaPush { int32_t mode; int32_t pad; float ox, oy; } push{1, 0,
                     (float)r->llfLevelW[n - 1], (float)r->llfLevelH[n - 1]};
             dispatch(r->lumaPipe, r->lumaLayout, set, &push, sizeof(push),
@@ -1883,12 +2004,11 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
         for (int i = n - 1; i >= 1; i--) {
             // Remap: coarse=G[i], fine=G[i-1], recon=recon[i] -> S (scratch)
             {
-                VkDescriptorSet set = r->allocSet(r->pools[slot], r->remapSetLayout);
-                writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->llfLevels[i].view, r->nearestSampler);
-                writeImage(set, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->llfLevels[i - 1].view, r->nearestSampler);
-                writeImage(set, 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->llfRecon[i].view, r->nearestSampler);
-                writeImage(set, 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->llfLutTex.valid() ? r->llfLutTex.view : dummyOf(true), r->linearSampler);
-                writeImage(set, 4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, r->llfScratch.view, VK_NULL_HANDLE);
+                auto* pe = pentry(5, slot, i, r->remapSetLayout);
+                VkDescriptorSet set = pe ? pe->set : r->allocSet(r->pools[slot], r->remapSetLayout);
+                VkImageView lutView = r->llfLutTex.valid() ? r->llfLutTex.view : dummyOf(true);
+                if (pe) { wrE(pe, 0, r->llfLevels[i].view, r->nearestSampler, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER); wrE(pe, 1, r->llfLevels[i - 1].view, r->nearestSampler, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER); wrE(pe, 2, r->llfRecon[i].view, r->nearestSampler, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER); wrE(pe, 3, lutView, r->linearSampler, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER); wrE(pe, 4, r->llfScratch.view, VK_NULL_HANDLE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE); }
+                else { writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->llfLevels[i].view, r->nearestSampler); writeImage(set, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->llfLevels[i - 1].view, r->nearestSampler); writeImage(set, 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->llfRecon[i].view, r->nearestSampler); writeImage(set, 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, lutView, r->linearSampler); writeImage(set, 4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, r->llfScratch.view, VK_NULL_HANDLE); }
                 struct RemapPush { int32_t fineW, fineH; float pad[2]; } push{r->llfLevelW[i - 1], r->llfLevelH[i - 1], {0, 0}};
                 dispatch(r->remapPipe, r->remapLayout, set, &push, sizeof(push),
                          (uint32_t)r->llfLevelW[i], (uint32_t)r->llfLevelH[i]);
@@ -1897,10 +2017,10 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
             // Expand: S + G[i-1] -> recon[i-1]
             {
                 toGeneral(r->llfRecon[i - 1]);
-                VkDescriptorSet set = r->allocSet(r->pools[slot], r->expandSetLayout);
-                writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->llfScratch.view, r->nearestSampler);
-                writeImage(set, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->llfLevels[i - 1].view, r->nearestSampler);
-                writeImage(set, 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, r->llfRecon[i - 1].view, VK_NULL_HANDLE);
+                auto* pe = pentry(6, slot, i, r->expandSetLayout);
+                VkDescriptorSet set = pe ? pe->set : r->allocSet(r->pools[slot], r->expandSetLayout);
+                if (pe) { wrE(pe, 0, r->llfScratch.view, r->nearestSampler, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER); wrE(pe, 1, r->llfLevels[i - 1].view, r->nearestSampler, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER); wrE(pe, 2, r->llfRecon[i - 1].view, VK_NULL_HANDLE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE); }
+                else { writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->llfScratch.view, r->nearestSampler); writeImage(set, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->llfLevels[i - 1].view, r->nearestSampler); writeImage(set, 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, r->llfRecon[i - 1].view, VK_NULL_HANDLE); }
                 struct ExpandPush { int32_t coarseW, coarseH; float pad[2]; } push{r->llfLevelW[i], r->llfLevelH[i], {0, 0}};
                 dispatch(r->expandPipe, r->expandLayout, set, &push, sizeof(push),
                          (uint32_t)r->llfLevelW[i - 1], (uint32_t)r->llfLevelH[i - 1]);
@@ -1924,9 +2044,11 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
             struct BlurPush { float srcW, srcH, dstW, dstH, minU, minV, sizeU, sizeV, offX, offY; int32_t mode; int32_t pad; };
             auto blurPass = [&](VkImageView srcView, ImageRes& dst, int mode, float offX, float offY,
                                 float srcW, float srcH, float minU, float minV, float sizeU, float sizeV) {
-                VkDescriptorSet set = r->allocSet(r->pools[slot], r->blurSetLayout);
-                writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, srcView, r->linearSampler);
-                writeImage(set, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, dst.view, VK_NULL_HANDLE);
+                int bidx = (&dst == &r->blurA) ? 0 : 1;
+                auto* pe = pentry(7, slot, bidx, r->blurSetLayout);
+                VkDescriptorSet set = pe ? pe->set : r->allocSet(r->pools[slot], r->blurSetLayout);
+                if (pe) { wrE(pe, 0, srcView, r->linearSampler, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER); wrE(pe, 1, dst.view, VK_NULL_HANDLE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE); }
+                else { writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, srcView, r->linearSampler); writeImage(set, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, dst.view, VK_NULL_HANDLE); }
                 BlurPush push{srcW, srcH, (float)blurW, (float)blurH, minU, minV, sizeU, sizeV, offX, offY, mode, 0};
                 dispatch(r->blurPipe, r->blurLayout, set, &push, sizeof(push), blurW, blurH);
                 imgBarrier(dst.image);
@@ -1947,9 +2069,10 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
 
     if (haveSrc && srcImg && srcImg->valid()) {
         if (needBackdrop && r->blurB.valid()) {
-            VkDescriptorSet set = r->allocSet(r->pools[slot], r->backdropSetLayout);
-            writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->blurB.view, r->linearSampler);
-            writeImage(set, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, swapView, VK_NULL_HANDLE);
+            auto* pe = pentry(9, slot, 0, r->backdropSetLayout);
+            VkDescriptorSet set = pe ? pe->set : r->allocSet(r->pools[slot], r->backdropSetLayout);
+            if (pe) { wrE(pe, 0, r->blurB.view, r->linearSampler, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER); wrE(pe, 1, swapView, VK_NULL_HANDLE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE); }
+            else { writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->blurB.view, r->linearSampler); writeImage(set, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, swapView, VK_NULL_HANDLE); }
             struct BdPush { float viewW, viewH, corner, scrimA; float originX, originY, sizeW, sizeH; float scrR, scrG, scrB, pad; } push{
                     (float)viewW, (float)viewH, r->blitPush[0], ff[5],
                     (float)sharpLeft, (float)sharpBottomGL, (float)sharpW, (float)sharpH,
@@ -2098,12 +2221,13 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
             }
         }
         // Panels frosted composite.
-        if ((flags & 16) && r->panelsCount > 0 && r->blurB.valid()) {
-            VkDescriptorSet set = r->allocSet(r->pools[slot], r->panelsSetLayout);
-            writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->blurB.view, r->linearSampler);
-            writeImage(set, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, swapView, VK_NULL_HANDLE);
-            writeBuffer(set, 2, r->panelsUbo[slot].buf, 512);
-            dispatch(r->panelsPipe, r->panelsLayout, set, nullptr, 0, r->swapW, r->swapH);
+        if ((flags & 16) && r->panelsCount > 0 && r->blurB.valid() && r->panelDispW > 0) {
+            auto* pe = pentry(10, slot, 0, r->panelsSetLayout);
+            VkDescriptorSet set = pe ? pe->set : r->allocSet(r->pools[slot], r->panelsSetLayout);
+            if (pe) { wrE(pe, 0, r->blurB.view, r->linearSampler, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER); wrE(pe, 1, swapView, VK_NULL_HANDLE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE); wrU(pe, 2, r->panelsUbo[slot].buf, 512); }
+            else { writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->blurB.view, r->linearSampler); writeImage(set, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, swapView, VK_NULL_HANDLE); writeBuffer(set, 2, r->panelsUbo[slot].buf, 512); }
+            float porigin[4] = {(float)r->panelDispX, (float)r->panelDispY, 0.f, 0.f};
+            dispatch(r->panelsPipe, r->panelsLayout, set, porigin, sizeof(porigin), (uint32_t)r->panelDispW, (uint32_t)r->panelDispH);
             imgBarrier(swapImg);
         }
     }
@@ -2114,6 +2238,7 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
                            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
             toGeneral(r->linearTarget);
             auto& st = r->linearStage[slot];
+            if (!dualDone) {
             VkDescriptorSet set = r->allocSet(r->pools[slot], r->fusedLinearSetLayout);
             writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->lastRawImp->view, r->nearestSampler);
             writeImage(set, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->shadingTex.valid() ? r->shadingTex.view : dummyOf(true), r->linearSampler);
@@ -2124,6 +2249,7 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
             writeBuffer(set, 6, r->fusedLinearUbo[slot].buf, 304);
             dispatch(r->fusedLinearPipe, r->fusedLinearLayout, set, nullptr, 0, 512, 384);
             imgBarrier(r->linearTarget.image);
+            }
             VkBufferImageCopy region{};
             region.bufferRowLength = 0;
             region.bufferImageHeight = 0;
