@@ -990,7 +990,11 @@ public final class VulkanVfRenderer {
         final boolean pyramidStale = !mPyramidValid || mBuiltContentVersion != mContentVersion
                 || mBuiltHalfStart != mHalfStart || mBuiltBaseW != baseW || mBuiltBaseH != baseH;
         final boolean llfUsable = mLlfEnabled && mLlfLutValid && mLlfLevelCount > 0;
-        final boolean needPyramid = llfUsable && pyramidStale && mMode == 1 && mHasRawOnce;
+        // Always rebuild on every present: gate variants that skip rebuilds
+        // on some fused-updating presents reintroduced stale-gain flicker
+        // (measured std 1.25) vs force-rebuild (0.25). Duplicate-present
+        // rebuild cost is small next to correctness here.
+        final boolean needPyramid = llfUsable && mMode == 1 && mHasRawOnce;
 
         boolean anyPanel = false;
         float panelBlurRadius = mEdgeBlurRadiusPx;

@@ -219,6 +219,8 @@ struct Renderer {
     std::vector<PendingUpload> pendingUploads;
     std::vector<RetiredBuffer> retireBuffers;
     uint64_t frameCounter = 0;
+    uint64_t allocFailCount = 0;
+    bool pyramidDirtyNext = false;
     void processRetireQueue(bool force);
 
     bool initDevice();
@@ -990,7 +992,8 @@ VkDescriptorSet Renderer::allocSet(VkDescriptorPool pool, VkDescriptorSetLayout 
     ai.descriptorSetCount = 1;
     ai.pSetLayouts = &layout;
     VkDescriptorSet set = VK_NULL_HANDLE;
-    vkAllocateDescriptorSets(device, &ai, &set);
+    VkResult ar = vkAllocateDescriptorSets(device, &ai, &set);
+    if (ar != VK_SUCCESS) { allocFailCount++; LOGW("allocSet failed -> %d", (int)ar); }
     return set;
 }
 
@@ -1691,12 +1694,17 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
             || (r->mode == 2 && r->hasHalFrame && r->halIntermediate.valid());
 
     // LLF pyramid (RAW mode only; HAL mode passes llfOn=0 in blit push).
-    // Rebuild whenever fused was dispatched this frame (didSource): Java's
-    // consumedNew misses native importedNow frames when queueing drops,
-    // and a stale pyramid against fresh fused content alternates the LLF
-    // gain frame-to-frame (highlight flicker). Duplicate presents
-    // (didSource=false, flags&2 clear) reuse the matched pair.
-    if ((didSource || needPyramid) && r->llfLutTex.valid() && r->mode == 1 && haveSrc && srcImg && srcImg->valid()) {
+    // Rebuild iff fused was dispatched this frame (didSource is ground
+    // truth for "fused content changed"): Java's consumedNew misses
+    // native importedNow frames when queueing drops, and a stale pyramid
+    // against fresh fused content alternates the LLF gain frame-to-frame
+    // (highlight flicker). Duplicate presents reuse the matched pair.
+    // No LUT-validity condition: remap falls back to a dummy LUT view,
+    // and gating on it caused transient skips (flicker regression).
+    const bool pyrForce = r->pyramidDirtyNext;
+    r->pyramidDirtyNext = false;
+    const uint64_t allocFailBefore = r->allocFailCount;
+    if ((didSource || needPyramid || pyrForce) && r->mode == 1 && haveSrc && srcImg && srcImg->valid()) {
         const int n = r->llfLevelCount;
         toGeneral(r->llfScratch);
         bool halfStart = (flags & 32) != 0;
@@ -1776,6 +1784,8 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
             }
         }
     }
+
+    if (r->allocFailCount != allocFailBefore) r->pyramidDirtyNext = true;
 
     // Backdrop blur (separable, two H+V iterations; first H folds the copy).
     if (needBlur && haveSrc && srcImg && srcImg->valid()) {
