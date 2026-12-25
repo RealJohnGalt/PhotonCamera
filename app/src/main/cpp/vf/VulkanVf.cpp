@@ -2042,10 +2042,13 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
         if (okA && okB) {
             toGeneral(r->blurA); toGeneral(r->blurB);
             struct BlurPush { float srcW, srcH, dstW, dstH, minU, minV, sizeU, sizeV, offX, offY; int32_t mode; int32_t pad; };
+            // One persistent set per pass index: descriptor updates are
+            // host-side immediate, so sharing a set across passes with
+            // different source bindings corrupts earlier recorded binds.
+            int blurPassIdx = 0;
             auto blurPass = [&](VkImageView srcView, ImageRes& dst, int mode, float offX, float offY,
                                 float srcW, float srcH, float minU, float minV, float sizeU, float sizeV) {
-                int bidx = (&dst == &r->blurA) ? 0 : 1;
-                auto* pe = pentry(7, slot, bidx, r->blurSetLayout);
+                auto* pe = pentry(7, slot, blurPassIdx++, r->blurSetLayout);
                 VkDescriptorSet set = pe ? pe->set : r->allocSet(r->pools[slot], r->blurSetLayout);
                 if (pe) { wrE(pe, 0, srcView, r->linearSampler, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER); wrE(pe, 1, dst.view, VK_NULL_HANDLE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE); }
                 else { writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, srcView, r->linearSampler); writeImage(set, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, dst.view, VK_NULL_HANDLE); }
