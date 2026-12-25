@@ -1017,13 +1017,11 @@ public final class VulkanVfRenderer {
         final boolean pyramidStale = !mPyramidValid || mBuiltContentVersion != mContentVersion
                 || mBuiltHalfStart != mHalfStart || mBuiltBaseW != baseW || mBuiltBaseH != baseH;
         final boolean llfUsable = mLlfEnabled && mLlfLutValid && mLlfLevelCount > 0;
-        // Rebuild when stale OR when the native fused generation moved
-        // since our last build (native rebuilds iff fused dispatched;
-        // generation is packed into the render return value). Exact and
-        // duplicate-free: no rebuilds on matched duplicate presents.
-        final boolean fusedGenChanged = mLastNativeGen != mBuiltFusedGen;
-        final boolean needPyramid = llfUsable && mMode == 1 && mHasRawOnce
-                && (pyramidStale || fusedGenChanged);
+        // Force rebuild on every present: generation/stale gating missed
+        // fused-updating presents and reintroduced stale-gain flicker
+        // (measured twice). Native additionally rebuilds iff fused was
+        // dispatched (didSource) as a backstop.
+        final boolean needPyramid = llfUsable && mMode == 1 && mHasRawOnce;
 
         boolean anyPanel = false;
         float panelBlurRadius = mEdgeBlurRadiusPx;

@@ -4037,7 +4037,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         if (isZslMode())
             maxjpg = Math.min(PhotonCamera.getSettings().getActiveFrameCount() + 3, 40);
         boolean vulkanHal = mTextureView != null && mTextureView.isVulkanHalReady() && !mForceDirectHal;
-        if (vulkanHal) maxjpg = Math.max(maxjpg, 6);
+        if (vulkanHal) maxjpg = Math.max(maxjpg, 12); // saver + presenter holds
         Size target = getCameraOutputSize(allTargets.toArray(new Size[0]), preview);
         Size aspect = getAspect(PhotonCamera.getSettings().selectedMode);
         if(preview.getWidth() > preview.getHeight())
