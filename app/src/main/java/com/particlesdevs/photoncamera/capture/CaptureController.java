@@ -508,20 +508,29 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             = new ImageReader.OnImageAvailableListener() {
         @Override
         public void onImageAvailable(ImageReader reader) {
-            Image img;
+            // Metering owns one acquired image; presentation acquires its
+            // own (latest) image and owns it until GPU consumption retires
+            // (deferred close in the renderer). Sharing one Image forced
+            // the saver's close to race the GPU import/sample (torn HAL
+            // frames / wrong-frame flashes).
+            Image meterImg;
             try {
-                img = reader.acquireNextImage();
+                meterImg = reader.acquireNextImage();
             } catch (Exception ignored) {
-                return;
+                meterImg = null;
             }
-            if (img == null) return;
-            // Vulkan HAL presentation shares the frame (the presenter holds
-            // its own HardwareBuffer ref); metering ownership stays with
-            // the saver via initProcessImage below. Without this call the
-            // reader-surface session presented black whenever the HAL
-            // import probe had passed.
-            if (mTextureView != null) mTextureView.presentHalImage(img);
-            mImageSaver.initProcessImage(img);
+            if (meterImg != null) mImageSaver.initProcessImage(meterImg);
+            if (mTextureView != null && mTextureView.isVulkanHalActive()) {
+                Image presImg;
+                try {
+                    presImg = reader.acquireLatestImage();
+                } catch (Exception ignored) {
+                    presImg = null;
+                }
+                if (presImg != null && !mTextureView.presentHalImage(presImg)) {
+                    try { presImg.close(); } catch (Throwable ignored) {}
+                }
+            }
         }
     };
     private final ImageReader.OnImageAvailableListener mOnRawImageAvailableListener

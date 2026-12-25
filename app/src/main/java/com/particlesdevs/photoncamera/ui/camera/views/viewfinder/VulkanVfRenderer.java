@@ -123,6 +123,8 @@ public final class VulkanVfRenderer {
     private float mDenoiseAmt, mDenoiseSigma = 0.05f;
     private boolean mPyramidValid;
     private int mBuiltContentVersion = -1;
+    private long mLastNativeGen;
+    private long mBuiltFusedGen = -1;
     private boolean mBuiltHalfStart;
     private int mBuiltBaseW, mBuiltBaseH;
     private int mContentVersion;
@@ -147,6 +149,7 @@ public final class VulkanVfRenderer {
     private int mRawFailCount;
     private boolean mRawFailNotified;
     private HardwareBuffer mPendingHalHb;
+    private android.media.Image mPendingHalImg;
     private int mPendingHalW, mPendingHalH, mPendingHalFmt;
     private boolean mHasHalOnce;
     private boolean mHalFailNotified;
@@ -679,6 +682,26 @@ public final class VulkanVfRenderer {
         return true;
     }
 
+    void queueHalImage(android.media.Image img, int w, int h, int fmt) {
+        mHandler.post(() -> {
+            if (mSettleTracking && !mSettleCounter.onFrame()) {
+                closeImageQuietly(img);
+                return;
+            }
+            if (mSettleTracking) finishSettleLocked();
+            HardwareBuffer hb = null;
+            try { hb = img.getHardwareBuffer(); } catch (Throwable ignored) {}
+            if (hb == null) { closeImageQuietly(img); return; }
+            if (mPendingHalImg != null) closeImageQuietly(mPendingHalImg);
+            if (mPendingHalHb != null) closeQuietly(mPendingHalHb);
+            mPendingHalImg = img;
+            mPendingHalHb = hb;
+            mPendingHalW = w; mPendingHalH = h; mPendingHalFmt = fmt;
+            mDirty = true;
+            requestFrame();
+        });
+    }
+
     void queueHalFrame(HardwareBuffer hb, int w, int h, int fmt) {
         mHandler.post(() -> {
             if (mSettleTracking && !mSettleCounter.onFrame()) {
@@ -916,6 +939,10 @@ public final class VulkanVfRenderer {
             mPendingHalHb = null;
             boolean ok = nativeQueueHalFrame(mHandle, hb, mPendingHalW, mPendingHalH, mPendingHalFmt);
             closeQuietly(hb);
+            if (mPendingHalImg != null) {
+                mRetireRawImages.addLast(new Object[]{mPendingHalImg, mPresentCount});
+                mPendingHalImg = null;
+            }
             if (ok) {
                 consumedNew = true;
                 mHasHalOnce = true;
@@ -990,11 +1017,13 @@ public final class VulkanVfRenderer {
         final boolean pyramidStale = !mPyramidValid || mBuiltContentVersion != mContentVersion
                 || mBuiltHalfStart != mHalfStart || mBuiltBaseW != baseW || mBuiltBaseH != baseH;
         final boolean llfUsable = mLlfEnabled && mLlfLutValid && mLlfLevelCount > 0;
-        // Always rebuild on every present: gate variants that skip rebuilds
-        // on some fused-updating presents reintroduced stale-gain flicker
-        // (measured std 1.25) vs force-rebuild (0.25). Duplicate-present
-        // rebuild cost is small next to correctness here.
-        final boolean needPyramid = llfUsable && mMode == 1 && mHasRawOnce;
+        // Rebuild when stale OR when the native fused generation moved
+        // since our last build (native rebuilds iff fused dispatched;
+        // generation is packed into the render return value). Exact and
+        // duplicate-free: no rebuilds on matched duplicate presents.
+        final boolean fusedGenChanged = mLastNativeGen != mBuiltFusedGen;
+        final boolean needPyramid = llfUsable && mMode == 1 && mHasRawOnce
+                && (pyramidStale || fusedGenChanged);
 
         boolean anyPanel = false;
         float panelBlurRadius = mEdgeBlurRadiusPx;
@@ -1097,6 +1126,13 @@ public final class VulkanVfRenderer {
         if (mHalfStart) flags |= 32;
         if (consumedNew || configDirty) flags |= 64;
 
+        // During lens-switch settle, don't present recomputed frames from
+        // the previous lens (wrong-crop flash): hold the last good frame.
+        if (mMode == 1 && mSettleTracking && !consumedNew) {
+            scheduleWakeup();
+            return;
+        }
+
         long submitNs = nativeRenderFrame(mHandle, flags, fusedW, fusedH, sharpW, sharpH,
                 sharpLeft, sharpBottomGL, viewW, viewH, ff);
         mConfigDirty = false;
@@ -1105,12 +1141,17 @@ public final class VulkanVfRenderer {
         if (submitNs > 0) {
             mPresentCount++;
             retireRawImages();
+            long nativeGen = submitNs >>> 32;
+            boolean genChanged = nativeGen != mLastNativeGen;
+            mLastNativeGen = nativeGen;
+            submitNs = submitNs & 0xffffffffL;
             if (needPyramid) {
                 mPyramidValid = true;
                 mBuiltContentVersion = mContentVersion;
                 mBuiltHalfStart = mHalfStart;
                 mBuiltBaseW = baseW; mBuiltBaseH = baseH;
             }
+            if (needPyramid || genChanged) mBuiltFusedGen = nativeGen;
             if (needBlur) mBlurValid = true;
             if (snapshotWantedNow) mSnapshotValid = true;
             mPerfAccumNs += submitNs;

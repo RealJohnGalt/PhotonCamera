@@ -184,6 +184,19 @@ struct Renderer {
 
     // AHB import cache
     std::unordered_map<AHardwareBuffer*, std::shared_ptr<Imported>> importCache;
+    // Per-gralloc-format import decisions (VkFormat + YCbCr conversion
+    // params): querying these per imported frame is pure overhead on
+    // cache misses during pool warmup.
+    struct FormatInfo {
+        VkFormat fmt = VK_FORMAT_UNDEFINED;
+        bool isYcbcr = false;
+        VkSamplerYcbcrModelConversion model = (VkSamplerYcbcrModelConversion)0;
+        VkSamplerYcbcrRange range = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
+        VkComponentSwizzle swizzle[4] = {VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_A};
+        VkChromaLocation chromaX = VK_CHROMA_LOCATION_COSITED_EVEN;
+        VkChromaLocation chromaY = VK_CHROMA_LOCATION_COSITED_EVEN;
+    };
+    std::unordered_map<uint32_t, FormatInfo> formatCache;
     std::mutex importMutex;
 
     // Pending frames (AHardwareBuffer refs held until frame fence retires)
@@ -220,6 +233,7 @@ struct Renderer {
     std::vector<RetiredBuffer> retireBuffers;
     uint64_t frameCounter = 0;
     uint64_t allocFailCount = 0;
+    uint64_t fusedGeneration = 0; // incremented on every fused dispatch (mode 1)
     bool pyramidDirtyNext = false;
     void processRetireQueue(bool force);
 
@@ -822,7 +836,21 @@ std::shared_ptr<Imported> Renderer::importAhb(AHardwareBuffer* ahb, bool wantYcb
     VkChromaLocation chromaX = VK_CHROMA_LOCATION_COSITED_EVEN;
     VkChromaLocation chromaY = VK_CHROMA_LOCATION_COSITED_EVEN;
     bool isYcbcr = false;
-    if (pGetFmtProps2) {
+    bool fmtCached = false;
+    {
+        std::lock_guard<std::mutex> lock(importMutex);
+        auto fit = formatCache.find(desc.format);
+        if (fit != formatCache.end()) {
+            fmtCached = true;
+            isYcbcr = fit->second.isYcbcr;
+            ycbcrModel = fit->second.model;
+            ycbcrRange = fit->second.range;
+            chromaX = fit->second.chromaX;
+            chromaY = fit->second.chromaY;
+            for (int i = 0; i < 4; i++) ycbcrSwizzle[i] = fit->second.swizzle[i];
+        }
+    }
+    if (!fmtCached && pGetFmtProps2) {
         VkPhysicalDeviceImageFormatInfo2 info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2};
         info.format = fmt;
         info.type = VK_IMAGE_TYPE_2D;
@@ -841,7 +869,7 @@ std::shared_ptr<Imported> Renderer::importAhb(AHardwareBuffer* ahb, bool wantYcb
     // Preferred: driver-suggested conversion for this exact AHB format
     // (VkAndroidHardwareBufferFormatProperties2ANDROID via the *2 entry
     // point, resolved by name since these headers only declare the v1 one).
-    {
+    if (!fmtCached) {
         PFN_GetAhbProps2 pGet2 = pGetAhbProps2;
         if (!pGet2) {
             pGet2 = (PFN_GetAhbProps2)vkGetDeviceProcAddr(device, "vkGetAndroidHardwareBufferProperties2ANDROID");
@@ -867,6 +895,18 @@ std::shared_ptr<Imported> Renderer::importAhb(AHardwareBuffer* ahb, bool wantYcb
         }
     }
     (void)wantYcbcr;
+    if (!fmtCached) {
+        FormatInfo fi;
+        fi.fmt = fmt;
+        fi.isYcbcr = isYcbcr;
+        fi.model = ycbcrModel;
+        fi.range = ycbcrRange;
+        fi.chromaX = chromaX;
+        fi.chromaY = chromaY;
+        for (int i = 0; i < 4; i++) fi.swizzle[i] = ycbcrSwizzle[i];
+        std::lock_guard<std::mutex> lock(importMutex);
+        formatCache[desc.format] = fi;
+    }
     auto imp = std::make_shared<Imported>();
     imp->ahb = ahb;
     imp->format = fmt;
@@ -1659,6 +1699,7 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
                 dispatch(r->fusedPipe, r->fusedLayout, set, nullptr, 0, (uint32_t)fusedW, (uint32_t)fusedH);
                 imgBarrier(r->fusedTarget.image);
                 didSource = true;
+                r->fusedGeneration++;
             }
         }
         srcImg = &r->fusedTarget;
@@ -2019,7 +2060,9 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
         r->createSwapchain((uint32_t)ww, (uint32_t)hh);
     }
     r->frameSlot = (slot + 1) % 2;
-    return (jlong)std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+    long submitNs = (long)std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+    // Pack: high 32 bits = fused generation, low 32 = submit ns.
+    return (jlong)(((uint64_t)r->fusedGeneration << 32) | (uint32_t)submitNs);
 }
 
 JNIEXPORT jshortArray JNICALL

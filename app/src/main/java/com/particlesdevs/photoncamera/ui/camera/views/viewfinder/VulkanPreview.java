@@ -207,12 +207,12 @@ public class VulkanPreview extends SurfaceView implements SurfaceHolder.Callback
         return mRenderer != null && mRenderer.isVulkanHalActive();
     }
 
-    /** Presenter entry for HAL ImageReader frames (Vulkan HAL mode only). */
+    /** Presenter entry for HAL ImageReader frames (Vulkan HAL mode only).
+     *  Takes ownership of img (deferred close after GPU consumption);
+     *  returns false without taking ownership when not presenting. */
     public boolean presentHalImage(android.media.Image img) {
         if (!isVulkanHalActive() || img == null) return false;
-        android.hardware.HardwareBuffer hb = img.getHardwareBuffer();
-        if (hb == null) return false;
-        mRenderer.queueHalFrame(hb, img.getWidth(), img.getHeight(), img.getFormat());
+        mRenderer.queueHalImage(img, img.getWidth(), img.getHeight(), img.getFormat());
         return true;
     }
 
