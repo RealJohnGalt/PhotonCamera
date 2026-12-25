@@ -1719,16 +1719,49 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
     VkCommandBuffer cmd = r->beginCmd(slot);
     // Deferred texture uploads (see uploadTex): copy staging into place
     // before any dispatch samples these textures this frame.
-    for (auto& up : r->pendingUploads) {
-        r->barrier(cmd, up.img->image, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                   VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        VkBufferImageCopy region{};
-        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        region.imageExtent = {up.w, up.h, 1};
-        vkCmdCopyBufferToImage(cmd, up.staging, up.img->image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
-        r->barrier(cmd, up.img->image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-        r->retireBuffers.push_back(Renderer::RetiredBuffer{up.staging, up.stagingMem, r->frameCounter});
+    if (!r->pendingUploads.empty()) {
+        // Batched barriers: one flush for all upload transitions per direction.
+        std::vector<VkImageMemoryBarrier> ub;
+        ub.reserve(r->pendingUploads.size());
+        for (auto& up : r->pendingUploads) {
+            VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            b.srcAccessMask = 0;
+            b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b.image = up.img->image;
+            b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            b.subresourceRange.baseMipLevel = 0;
+            b.subresourceRange.levelCount = 1;
+            b.subresourceRange.baseArrayLayer = 0;
+            b.subresourceRange.layerCount = 1;
+            ub.push_back(b);
+        }
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, nullptr, 0, nullptr, (uint32_t)ub.size(), ub.data());
+        for (auto& up : r->pendingUploads) {
+            VkBufferImageCopy region{};
+            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.imageExtent = {up.w, up.h, 1};
+            vkCmdCopyBufferToImage(cmd, up.staging, up.img->image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+        }
+        ub.clear();
+        for (auto& up : r->pendingUploads) {
+            VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            b.image = up.img->image;
+            b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            ub.push_back(b);
+        }
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 0, nullptr, 0, nullptr, (uint32_t)ub.size(), ub.data());
+        for (auto& up : r->pendingUploads) {
+            r->retireBuffers.push_back(Renderer::RetiredBuffer{up.staging, up.stagingMem, r->frameCounter});
+        }
     }
     r->pendingUploads.clear();
     if (r->queryPool) {
@@ -1787,6 +1820,14 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
     auto imgBarrier = [&](VkImage img) {
         r->barrier(cmd, img, VK_ACCESS_SHADER_WRITE_BIT,
                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    };
+    // Post-write barrier where the next use is read-only: narrower dstAccess
+    // lets the driver skip the write flush. (WAR across frames relies on
+    // same-queue order + fence waits, as before.)
+    auto imgBarrierRead = [&](VkImage img) {
+        r->barrier(cmd, img, VK_ACCESS_SHADER_WRITE_BIT,
+                   VK_ACCESS_SHADER_READ_BIT,
                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     };
     auto dummyOf = [&](bool half) -> VkImageView {
@@ -1866,8 +1907,20 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
                 writeBuffer(set, 8, r->fusedLinearUbo[slot].buf, 304);
                 dispatch(r->fusedDualPipe, r->fusedDualLayout, set, nullptr, 0,
                          (uint32_t)std::max(fusedW, 512), (uint32_t)std::max(fusedH, 384));
-                imgBarrier(r->fusedTarget.image);
-                imgBarrier(r->linearTarget.image);
+                {
+                    VkImageMemoryBarrier b2[2]{};
+                    for (int bi = 0; bi < 2; bi++) {
+                        b2[bi].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                        b2[bi].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                        b2[bi].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                        b2[bi].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                        b2[bi].dstAccessMask = bi == 0 ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_SHADER_READ_BIT;
+                        b2[bi].image = bi == 0 ? r->fusedTarget.image : r->linearTarget.image;
+                        b2[bi].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                    }
+                    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                         0, 0, nullptr, 0, nullptr, 2, b2);
+                }
                 didSource = true;
                 dualDone = true;
                 r->fusedGeneration++;
@@ -1900,7 +1953,7 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
                     writeBuffer(set, 6, r->fusedUbo[slot].buf, 304);
                 }
                 dispatch(r->fusedPipe, r->fusedLayout, set, nullptr, 0, (uint32_t)fusedW, (uint32_t)fusedH);
-                imgBarrier(r->fusedTarget.image);
+                imgBarrierRead(r->fusedTarget.image);
                 didSource = true;
                 r->fusedGeneration++;
             }
@@ -1926,7 +1979,7 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
                     writeImage(set, 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, r->halIntermediate.view, VK_NULL_HANDLE);
                     struct HalPush { float srcW, srcH, mirror, manual; int32_t rot[4]; } push{(float)pw, (float)ph, ff[7], manualYuv ? 1.f : 0.f, {(int32_t)(ff[6] + 0.5f), 0, 0, 0}};
                     dispatch(r->halPipe, r->halLayout, set, &push, sizeof(push), (uint32_t)sharpW, (uint32_t)sharpH);
-                    imgBarrier(r->halIntermediate.image);
+                    imgBarrierRead(r->halIntermediate.image);
                     didSource = true;
                 }
             }
@@ -1965,7 +2018,7 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
                     r->fusedTarget.h > 0 ? (float)fusedH / (float)r->fusedTarget.h : 1.f};
             dispatch(r->lumaPipe, r->lumaLayout, set, &push, sizeof(push),
                      (uint32_t)r->llfLevelW[0], (uint32_t)r->llfLevelH[0]);
-            imgBarrier(r->llfLevels[0].image);
+            imgBarrierRead(r->llfLevels[0].image);
         }
         for (int i = 1; i < n; i++) {
             toGeneral(r->llfLevels[i]);
@@ -1978,7 +2031,7 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
                 struct DownPush { int32_t inW, inH, stage, pad; } push{r->llfLevelW[i - 1], r->llfLevelH[i - 1], 0, 0};
                 dispatch(r->downPipe, r->downLayout, set, &push, sizeof(push),
                          (uint32_t)r->llfLevelW[i], (uint32_t)r->llfLevelH[i - 1]);
-                imgBarrier(r->llfScratch.image);
+                imgBarrierRead(r->llfScratch.image);
             }
             // Down V: scratch -> G[i]
             {
@@ -1989,7 +2042,7 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
                 struct DownPush { int32_t inW, inH, stage, pad; } push{r->llfLevelW[i], r->llfLevelH[i - 1], 1, 0};
                 dispatch(r->downPipe, r->downLayout, set, &push, sizeof(push),
                          (uint32_t)r->llfLevelW[i], (uint32_t)r->llfLevelH[i]);
-                imgBarrier(r->llfLevels[i].image);
+                imgBarrierRead(r->llfLevels[i].image);
             }
         }
         // recon[last] = G[last].r via luma mode 1
@@ -2003,7 +2056,7 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
                     (float)r->llfLevelW[n - 1], (float)r->llfLevelH[n - 1], 1.f, 1.f};
             dispatch(r->lumaPipe, r->lumaLayout, set, &push, sizeof(push),
                      (uint32_t)r->llfLevelW[n - 1], (uint32_t)r->llfLevelH[n - 1]);
-            imgBarrier(r->llfRecon[n - 1].image);
+            imgBarrierRead(r->llfRecon[n - 1].image);
             // Scratch S is at max-level size already (ensure in setLlfLevels).
         }
         for (int i = n - 1; i >= 1; i--) {
@@ -2017,7 +2070,7 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
                 struct RemapPush { int32_t fineW, fineH; float pad[2]; } push{r->llfLevelW[i - 1], r->llfLevelH[i - 1], {0, 0}};
                 dispatch(r->remapPipe, r->remapLayout, set, &push, sizeof(push),
                          (uint32_t)r->llfLevelW[i], (uint32_t)r->llfLevelH[i]);
-                imgBarrier(r->llfScratch.image);
+                imgBarrierRead(r->llfScratch.image);
             }
             // Expand: S + G[i-1] -> recon[i-1]
             {
@@ -2029,7 +2082,7 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
                 struct ExpandPush { int32_t coarseW, coarseH; float pad[2]; } push{r->llfLevelW[i], r->llfLevelH[i], {0, 0}};
                 dispatch(r->expandPipe, r->expandLayout, set, &push, sizeof(push),
                          (uint32_t)r->llfLevelW[i - 1], (uint32_t)r->llfLevelH[i - 1]);
-                imgBarrier(r->llfRecon[i - 1].image);
+                imgBarrierRead(r->llfRecon[i - 1].image);
             }
         }
     }
@@ -2059,7 +2112,7 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
                 else { writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, srcView, r->linearSampler); writeImage(set, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, dst.view, VK_NULL_HANDLE); }
                 BlurPush push{srcW, srcH, (float)blurW, (float)blurH, minU, minV, sizeU, sizeV, offX, offY, mode, 0};
                 dispatch(r->blurPipe, r->blurLayout, set, &push, sizeof(push), blurW, blurH);
-                imgBarrier(dst.image);
+                imgBarrierRead(dst.image);
             };
             // Blur FBO is view-sized; the sharp source occupies the
             // sharp-rect subregion in sampler/GL uv space (matching the
@@ -2266,7 +2319,7 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
             writeImage(set, 5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, r->linearTarget.view, VK_NULL_HANDLE);
             writeBuffer(set, 6, r->fusedLinearUbo[slot].buf, 304);
             dispatch(r->fusedLinearPipe, r->fusedLinearLayout, set, nullptr, 0, 512, 384);
-            imgBarrier(r->linearTarget.image);
+            imgBarrierRead(r->linearTarget.image);
             }
             VkBufferImageCopy region{};
             region.bufferRowLength = 0;
