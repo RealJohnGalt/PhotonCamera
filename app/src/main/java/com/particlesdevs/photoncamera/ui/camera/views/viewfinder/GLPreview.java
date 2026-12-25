@@ -54,6 +54,10 @@ public class GLPreview extends GLSurfaceView {
         mRenderer = new MainRenderer(this);
 
         setEGLContextClientVersion(2);
+        // Opaque RGBA8, no depth/stencil: the finder is fullscreen quads
+        // only (no depth is ever tested), and a compositor-friendly
+        // format keeps the layer eligible for hardware composition.
+        setEGLConfigChooser(8, 8, 8, 8, 0, 0);
         setRenderer(mRenderer);
         setRenderMode(GLSurfaceView.RENDERMODE_WHEN_DIRTY);
     }
