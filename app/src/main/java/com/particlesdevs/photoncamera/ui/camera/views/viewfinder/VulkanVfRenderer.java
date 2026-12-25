@@ -70,7 +70,7 @@ public final class VulkanVfRenderer {
     private boolean mHalProbed;
     private boolean mPaused;
     private boolean mFrameCbPending;
-    private boolean mDirty = true;
+    private volatile boolean mDirty = true;
     private int mMode; // 0 off/direct, 1 RAW, 2 HAL
 
     // RAW state
@@ -128,10 +128,11 @@ public final class VulkanVfRenderer {
     private boolean mBuiltHalfStart;
     private int mBuiltBaseW, mBuiltBaseH;
     private int mContentVersion;
-    private boolean mConfigDirty = true;
-    private boolean mBlitDirty = true;
+    private volatile boolean mConfigDirty = true;
+    private volatile boolean mBlitDirty = true;
     private boolean mHalfStart;
     private int mSentBaseW = -1, mSentBaseH = -1;
+    private int mSentMaxW, mSentMaxH;
 
     // Governor (render scale ceiling = user slider ∩ ISO cap)
     private float mRenderScale = 1f;
@@ -144,7 +145,7 @@ public final class VulkanVfRenderer {
     // Pending frames
     private HardwareBuffer mPendingRawHb;
     private int mPendingRawW, mPendingRawH, mPendingRawFmt;
-    private int mLastRawW, mLastRawH;
+    private volatile int mLastRawW, mLastRawH;
     private boolean mHasRawOnce;
     private int mRawFailCount;
     private boolean mRawFailNotified;
@@ -607,6 +608,11 @@ public final class VulkanVfRenderer {
     // (past their slot fence wait).
     private android.media.Image mPendingRawImg;
     private final java.util.ArrayDeque<Object[]> mRetireRawImages = new java.util.ArrayDeque<>();
+    // Guards pending frame handoff (caller threads -> render thread).
+    // Assignment under lock on the caller thread; the Choreographer
+    // registration still hops via the handler (thread affinity), but the
+    // frame data itself no longer waits in the handler queue.
+    private final Object mPendingLock = new Object();
     private long mPresentCount;
 
     private static void closeImageQuietly(android.media.Image img) {
@@ -615,7 +621,7 @@ public final class VulkanVfRenderer {
     }
 
     void queueRawImage(android.media.Image img, int width, int height, int shaderFmt) {
-        mHandler.post(() -> {
+        synchronized (mPendingLock) {
             if (mSettleTracking && !mSettleCounter.onFrame()) {
                 closeImageQuietly(img);
                 return;
@@ -631,8 +637,8 @@ public final class VulkanVfRenderer {
             mPendingRawW = width; mPendingRawH = height; mPendingRawFmt = shaderFmt;
             mLastRawW = width; mLastRawH = height;
             mDirty = true;
-            requestFrame();
-        });
+        }
+        requestFrame();
     }
 
     private void retireRawImages() {
@@ -652,7 +658,7 @@ public final class VulkanVfRenderer {
     }
 
     void queueRawHardwareBuffer(HardwareBuffer hb, int width, int height, int shaderFmt) {
-        mHandler.post(() -> {
+        synchronized (mPendingLock) {
             if (mSettleTracking && !mSettleCounter.onFrame()) {
                 closeQuietly(hb);
                 return;
@@ -663,8 +669,8 @@ public final class VulkanVfRenderer {
             mPendingRawW = width; mPendingRawH = height; mPendingRawFmt = shaderFmt;
             mLastRawW = width; mLastRawH = height;
             mDirty = true;
-            requestFrame();
-        });
+        }
+        requestFrame();
     }
 
     boolean presentHalImage(android.media.Image img) {
@@ -687,7 +693,7 @@ public final class VulkanVfRenderer {
     }
 
     void queueHalImage(android.media.Image img, int w, int h, int fmt) {
-        mHandler.post(() -> {
+        synchronized (mPendingLock) {
             if (mSettleTracking && !mSettleCounter.onFrame()) {
                 closeImageQuietly(img);
                 return;
@@ -702,12 +708,12 @@ public final class VulkanVfRenderer {
             mPendingHalHb = hb;
             mPendingHalW = w; mPendingHalH = h; mPendingHalFmt = fmt;
             mDirty = true;
-            requestFrame();
-        });
+        }
+        requestFrame();
     }
 
     void queueHalFrame(HardwareBuffer hb, int w, int h, int fmt) {
-        mHandler.post(() -> {
+        synchronized (mPendingLock) {
             if (mSettleTracking && !mSettleCounter.onFrame()) {
                 closeQuietly(hb);
                 return;
@@ -717,8 +723,8 @@ public final class VulkanVfRenderer {
             mPendingHalHb = hb;
             mPendingHalW = w; mPendingHalH = h; mPendingHalFmt = fmt;
             mDirty = true;
-            requestFrame();
-        });
+        }
+        requestFrame();
     }
 
     private void finishSettleLocked() {
@@ -737,7 +743,7 @@ public final class VulkanVfRenderer {
 
     void beginSettleTracking(Runnable onSettled, int frames) {
         mHandler.post(() -> {
-            mSettleCounter.reset(frames);
+            synchronized (mPendingLock) { mSettleCounter.reset(frames); }
             mSettleListener = onSettled;
             mSettleTracking = true;
         });
@@ -920,14 +926,20 @@ public final class VulkanVfRenderer {
         uploadPendingTextures();
 
         boolean consumedNew = false;
-        if (mMode == 1 && mPendingRawHb != null) {
-            HardwareBuffer hb = mPendingRawHb;
-            mPendingRawHb = null;
-            boolean ok = nativeQueueRawFrame(mHandle, hb, mPendingRawW, mPendingRawH, mPendingRawFmt);
+        HardwareBuffer rawHbSnap = null;
+        android.media.Image rawImgSnap = null;
+        int rawWSnap = 0, rawHSnap = 0, rawFmtSnap = 0;
+        synchronized (mPendingLock) {
+            rawHbSnap = mPendingRawHb; rawImgSnap = mPendingRawImg;
+            rawWSnap = mPendingRawW; rawHSnap = mPendingRawH; rawFmtSnap = mPendingRawFmt;
+            mPendingRawHb = null; mPendingRawImg = null;
+        }
+        if (mMode == 1 && rawHbSnap != null) {
+            HardwareBuffer hb = rawHbSnap;
+            boolean ok = nativeQueueRawFrame(mHandle, hb, rawWSnap, rawHSnap, rawFmtSnap);
             closeQuietly(hb);
-            if (mPendingRawImg != null) {
-                mRetireRawImages.addLast(new Object[]{mPendingRawImg, mPresentCount});
-                mPendingRawImg = null;
+            if (rawImgSnap != null) {
+                mRetireRawImages.addLast(new Object[]{rawImgSnap, mPresentCount});
             }
             if (ok) {
                 consumedNew = true;
@@ -938,14 +950,20 @@ public final class VulkanVfRenderer {
                 notifyFailure(1);
             }
         }
-        if (mMode == 2 && mPendingHalHb != null) {
-            HardwareBuffer hb = mPendingHalHb;
-            mPendingHalHb = null;
-            boolean ok = nativeQueueHalFrame(mHandle, hb, mPendingHalW, mPendingHalH, mPendingHalFmt);
+        HardwareBuffer halHbSnap = null;
+        android.media.Image halImgSnap = null;
+        int halWSnap = 0, halHSnap = 0, halFmtSnap = 0;
+        synchronized (mPendingLock) {
+            halHbSnap = mPendingHalHb; halImgSnap = mPendingHalImg;
+            halWSnap = mPendingHalW; halHSnap = mPendingHalH; halFmtSnap = mPendingHalFmt;
+            mPendingHalHb = null; mPendingHalImg = null;
+        }
+        if (mMode == 2 && halHbSnap != null) {
+            HardwareBuffer hb = halHbSnap;
+            boolean ok = nativeQueueHalFrame(mHandle, hb, halWSnap, halHSnap, halFmtSnap);
             closeQuietly(hb);
-            if (mPendingHalImg != null) {
-                mRetireRawImages.addLast(new Object[]{mPendingHalImg, mPresentCount});
-                mPendingHalImg = null;
+            if (halImgSnap != null) {
+                mRetireRawImages.addLast(new Object[]{halImgSnap, mPresentCount});
             }
             if (ok) {
                 consumedNew = true;
@@ -1003,7 +1021,7 @@ public final class VulkanVfRenderer {
         // LLF pyramid sizing / staleness.
         final int baseW = mHalfStart ? Math.max(2, (fusedW + 1) / 2) : fusedW;
         final int baseH = mHalfStart ? Math.max(2, (fusedH + 1) / 2) : fusedH;
-        if (baseW != mSentBaseW || baseH != mSentBaseH) {
+        if (baseW != mSentBaseW || baseH != mSentBaseH || sharpW != mSentMaxW || sharpH != mSentMaxH) {
             int[] ws = new int[8], hs = new int[8];
             int n = 0;
             int cw = Math.max(1, baseW), ch = Math.max(1, baseH);
@@ -1014,8 +1032,9 @@ public final class VulkanVfRenderer {
                 if (nw == cw && nh == ch) break;
                 cw = nw; ch = nh;
             }
-            nativeSetLlfLevels(mHandle, Arrays.copyOf(ws, n), Arrays.copyOf(hs, n), n);
+            nativeSetLlfLevels(mHandle, Arrays.copyOf(ws, n), Arrays.copyOf(hs, n), n, sharpW, sharpH);
             mSentBaseW = baseW; mSentBaseH = baseH;
+            mSentMaxW = sharpW; mSentMaxH = sharpH;
             mLlfLevelCount = n;
         }
         final boolean pyramidStale = !mPyramidValid || mBuiltContentVersion != mContentVersion
@@ -1227,13 +1246,15 @@ public final class VulkanVfRenderer {
 
     private void scheduleWakeup() {
         if (mPaused || !mSurfaceAlive) return;
-        if (mPendingRawHb != null || mPendingHalHb != null || mDirty || mBlitDirty || mConfigDirty
+        boolean hasPending;
+        synchronized (mPendingLock) { hasPending = mPendingRawHb != null || mPendingHalHb != null; }
+        if (hasPending || mDirty || mBlitDirty || mConfigDirty
                 || mPendingAnalysisCb != null || mSnapshotWanted) {
             requestFrame();
             return;
         }
         if (mLinearCb != null && mRawEnabled && mHasRawOnce) {
-            long dueIn = 100 - (System.currentTimeMillis() - mLastLinearMs);
+            long dueIn = 200 - (System.currentTimeMillis() - mLastLinearMs);
             if (dueIn <= 0) {
                 requestFrame();
             } else {
@@ -1270,7 +1291,7 @@ public final class VulkanVfRenderer {
     private native boolean nativeUploadPostLut(long handle, byte[] rgba, int w, int h);
     private native boolean nativeUploadCurve(long handle, byte[] rgba1024);
     private native boolean nativeUploadLlfLut(long handle, float[] lut512x24);
-    private native void nativeSetLlfLevels(long handle, int[] widths, int[] heights, int count);
+    private native void nativeSetLlfLevels(long handle, int[] widths, int[] heights, int count, int maxBaseW, int maxBaseH);
     private native void nativeRequestSnapshot(long handle);
     private native void nativeRequestAnalysis(long handle);
     private native long nativeRenderFrame(long handle, int flags, int fusedW, int fusedH,

@@ -7,13 +7,14 @@ layout(set = 0, binding = 1, r16f) uniform writeonly image2D uOut;
 layout(push_constant) uniform Push {
     int uMode;
     vec2 uOutSize;
+    vec2 uScale;
 } P;
 void main() {
     ivec2 id = ivec2(gl_GlobalInvocationID.xy);
     if (id.x >= imageSize(uOut).x || id.y >= imageSize(uOut).y) return;
     vec3 c;
     if (P.uMode == 2) {
-        c = textureLod(uTex, (vec2(id) + 0.5) / P.uOutSize, 0.0).rgb;
+        c = textureLod(uTex, (vec2(id) + 0.5) / P.uOutSize * P.uScale, 0.0).rgb;
     } else {
         c = texelFetch(uTex, id, 0).rgb;
     }

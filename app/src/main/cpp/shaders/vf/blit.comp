@@ -50,13 +50,15 @@ void main() {
     // texel-exact at render scale 1; at other scales this stretches the
     // same way the GL blit's viewport letterboxing did).
     vec2 huv = localPos / max(resolution, vec2(1.0));
-    vec4 sampled = textureLod(uTex, huv, 0.0);
+    // Preallocated max-size intermediates: content in top-left sub-rect.
+    vec2 huvS = huv * P.quadPeak.zw;
+    vec4 sampled = textureLod(uTex, huvS, 0.0);
     float llfGain = 1.0;
     float denomLuma = 0.0;
     bool haveDenom = false;
     if (llfOn > 0.5) {
-        float recon = textureLod(uLlfRecon, huv, 0.0).r;
-        float denom = textureLod(uLlfG1, huv, 0.0).r;
+        float recon = textureLod(uLlfRecon, huvS, 0.0).r;
+        float denom = textureLod(uLlfG1, huvS, 0.0).r;
         denomLuma = denom;
         haveDenom = true;
         llfGain = clamp((recon + llfEps) / (denom + llfEps), 0.25, 4.0);
@@ -74,7 +76,7 @@ void main() {
         float shadowW = 1.0 - smoothstep(0.03, 0.35, lc);
         if (haveDenom && shadowW > 0.001) {
             float g1 = denomLuma * llfGain;
-            float g2 = textureLod(uLlfG2, huv, 0.0).r * llfGain;
+            float g2 = textureLod(uLlfG2, huvS, 0.0).r * llfGain;
             float d1 = g1 - g2;
             float s1 = sign(d1) * max(abs(d1) - denoiseSigma * 0.8, 0.0);
             float d0 = lc - g1;
@@ -92,7 +94,7 @@ void main() {
                                           ivec2(0, 1), ivec2(0, -1));
             // Neighbor taps in intermediate texels (GL sampled the FBO at
             // texel centers; texelFetch is the exact equivalent).
-            ivec2 centerTexel = ivec2(huv * vec2(texSize));
+            ivec2 centerTexel = ivec2(huvS * vec2(texSize));
             for (int i = 0; i < 4; i++) {
                 ivec2 np = clamp(centerTexel + offs[i], ivec2(0), texSize - ivec2(1));
                 vec3 n = texelFetch(uTex, np, 0).rgb * llfGain;
@@ -111,7 +113,7 @@ void main() {
         }
     }
     if (P.quadPeak.y > 0.5) {
-        ivec2 centerTexel = ivec2(huv * vec2(texSize));
+        ivec2 centerTexel = ivec2(huvS * vec2(texSize));
         vec3 avg = vec3(0.0);
         for (int i = -1; i <= 1; i++) {
             for (int j = -1; j <= 1; j++) {

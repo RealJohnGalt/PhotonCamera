@@ -595,7 +595,7 @@ bool Renderer::buildPipelines() {
     auto fusedBindings = std::vector<VkDescriptorSetLayoutBinding>{B(0, SI), B(1, SI), B(2, SI), B(3, SI), B(4, SI), B(5, ST), B(6, UB)};
     if (!createLayout(fusedBindings, none, fusedLayout, fusedSetLayout)) return false;
     if (!createLayout(fusedBindings, none, fusedLinearLayout, fusedLinearSetLayout)) return false;
-    if (!createLayout({B(0, SI), B(1, ST)}, push16, lumaLayout, lumaSetLayout)) return false;
+    if (!createLayout({B(0, SI), B(1, ST)}, push32, lumaLayout, lumaSetLayout)) return false;
     if (!createLayout({B(0, SI), B(1, ST)}, push48, downLayout, downSetLayout)) return false;
     if (!createLayout({B(0, SI), B(1, SI), B(2, SI), B(3, SI), B(4, ST)}, push16, remapLayout, remapSetLayout)) return false;
     if (!createLayout({B(0, SI), B(1, SI), B(2, ST)}, push16, expandLayout, expandSetLayout)) return false;
@@ -1581,7 +1581,7 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
 
 JNIEXPORT void JNICALL
 Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_nativeSetLlfLevels(
-        JNIEnv* env, jobject thiz, jlong handle, jintArray widths, jintArray heights, jint count) {
+        JNIEnv* env, jobject thiz, jlong handle, jintArray widths, jintArray heights, jint count, jint maxBaseW, jint maxBaseH) {
     (void)thiz;
     auto* r = fromHandle(handle);
     if (!r) return;
@@ -1593,15 +1593,18 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
     r->llfLevelCount = n;
     env->ReleaseIntArrayElements(widths, w, JNI_ABORT);
     env->ReleaseIntArrayElements(heights, h, JNI_ABORT);
-    uint32_t maxW = 0, maxH = 0;
-    for (int i = 0; i < n; i++) { maxW = std::max(maxW, (uint32_t)r->llfLevelW[i]); maxH = std::max(maxH, (uint32_t)r->llfLevelH[i]); }
-    if (maxW > 0) r->ensureImage(r->llfScratch, VK_FORMAT_R16_SFLOAT, maxW, maxH, // R16F: only .r used
-                                 VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    // Preallocate level images at max-base (scale 1.0) dims: governor
+    // scale steps then only change dispatch dims, never reallocations.
+    uint32_t mw = (uint32_t)std::max(1, (int)maxBaseW), mh = (uint32_t)std::max(1, (int)maxBaseH);
+    if (n > 0) r->ensureImage(r->llfScratch, VK_FORMAT_R16_SFLOAT, mw, mh, // R16F: only .r used
+                             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     for (int i = 0; i < n; i++) {
-        r->ensureImage(r->llfLevels[i], VK_FORMAT_R16_SFLOAT, (uint32_t)r->llfLevelW[i], (uint32_t)r->llfLevelH[i],
+        r->ensureImage(r->llfLevels[i], VK_FORMAT_R16_SFLOAT, mw, mh,
                        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-        r->ensureImage(r->llfRecon[i], VK_FORMAT_R16_SFLOAT, (uint32_t)r->llfLevelW[i], (uint32_t)r->llfLevelH[i],
+        r->ensureImage(r->llfRecon[i], VK_FORMAT_R16_SFLOAT, mw, mh,
                        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        mw = std::max(1u, (mw + 1) / 2);
+        mh = std::max(1u, (mh + 1) / 2);
     }
 }
 
@@ -1844,7 +1847,7 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
             }
         }
         if ((flags & 1) && r->fusedDualPipe && (importedNow || (flags & 64)) && r->hasRawFrame && r->lastRawImp) {
-            bool dualOk = r->ensureImage(r->fusedTarget, VK_FORMAT_R8G8B8A8_UNORM, (uint32_t)fusedW, (uint32_t)fusedH,
+            bool dualOk = r->ensureImage(r->fusedTarget, VK_FORMAT_R8G8B8A8_UNORM, (uint32_t)sharpW, (uint32_t)sharpH,
                                           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
                        && r->ensureImage(r->linearTarget, VK_FORMAT_R16G16B16A16_SFLOAT, 512, 384,
                                           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
@@ -1871,7 +1874,7 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
             }
         }
         if (!dualDone && (importedNow || (flags & 64)) && r->hasRawFrame && r->lastRawImp) {
-            if (r->ensureImage(r->fusedTarget, VK_FORMAT_R8G8B8A8_UNORM, (uint32_t)fusedW, (uint32_t)fusedH,
+            if (r->ensureImage(r->fusedTarget, VK_FORMAT_R8G8B8A8_UNORM, (uint32_t)sharpW, (uint32_t)sharpH,
                                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
                 toGeneral(r->fusedTarget);
                 VkDescriptorSet set;
@@ -1956,8 +1959,10 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
             VkDescriptorSet set = pe ? pe->set : r->allocSet(r->pools[slot], r->lumaSetLayout);
             if (pe) { wrE(pe, 0, srcImg->view, r->linearSampler, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER); wrE(pe, 1, r->llfLevels[0].view, VK_NULL_HANDLE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE); }
             else { writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, srcImg->view, r->linearSampler); writeImage(set, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, r->llfLevels[0].view, VK_NULL_HANDLE); }
-            struct LumaPush { int32_t mode; int32_t pad; float ox, oy; } push{halfStart ? 2 : 0, 0,
-                    (float)r->llfLevelW[0], (float)r->llfLevelH[0]};
+            struct LumaPush { int32_t mode; int32_t pad; float ox, oy; float fx, fy; } push{halfStart ? 2 : 0, 0,
+                    (float)r->llfLevelW[0], (float)r->llfLevelH[0],
+                    r->fusedTarget.w > 0 ? (float)fusedW / (float)r->fusedTarget.w : 1.f,
+                    r->fusedTarget.h > 0 ? (float)fusedH / (float)r->fusedTarget.h : 1.f};
             dispatch(r->lumaPipe, r->lumaLayout, set, &push, sizeof(push),
                      (uint32_t)r->llfLevelW[0], (uint32_t)r->llfLevelH[0]);
             imgBarrier(r->llfLevels[0].image);
@@ -1994,8 +1999,8 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
             VkDescriptorSet set = pe ? pe->set : r->allocSet(r->pools[slot], r->lumaSetLayout);
             if (pe) { wrE(pe, 0, r->llfLevels[n - 1].view, r->nearestSampler, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER); wrE(pe, 1, r->llfRecon[n - 1].view, VK_NULL_HANDLE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE); }
             else { writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->llfLevels[n - 1].view, r->nearestSampler); writeImage(set, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, r->llfRecon[n - 1].view, VK_NULL_HANDLE); }
-            struct LumaPush { int32_t mode; int32_t pad; float ox, oy; } push{1, 0,
-                    (float)r->llfLevelW[n - 1], (float)r->llfLevelH[n - 1]};
+            struct LumaPush { int32_t mode; int32_t pad; float ox, oy; float fx, fy; } push{1, 0,
+                    (float)r->llfLevelW[n - 1], (float)r->llfLevelH[n - 1], 1.f, 1.f};
             dispatch(r->lumaPipe, r->lumaLayout, set, &push, sizeof(push),
                      (uint32_t)r->llfLevelW[n - 1], (uint32_t)r->llfLevelH[n - 1]);
             imgBarrier(r->llfRecon[n - 1].image);
@@ -2129,6 +2134,16 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
             float push112[28];
             std::memcpy(push112, r->blitPush, sizeof(push112));
             if (!r->snapshotValid) push112[7] = 0.f; // resolution.w = snapshotAlpha
+            // Preallocated fused/pyramid images are max-sized; content lives
+            // in the top-left sub-rect at the current scale. quadPeak.zw
+            // carries the sub-rect factors for uTex/recon/G1/G2 sampling.
+            if (srcImg == &r->fusedTarget && r->fusedTarget.w > 0) {
+                push112[26] = (float)fusedW / (float)r->fusedTarget.w;
+                push112[27] = (float)fusedH / (float)r->fusedTarget.h;
+            } else {
+                push112[26] = 1.f;
+                push112[27] = 1.f;
+            }
             dispatch(r->blitPipe, r->blitLayout, set, push112, sizeof(push112), r->swapW, r->swapH);
             imgBarrier(swapImg);
         }
