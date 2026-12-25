@@ -32,6 +32,9 @@ public class ViewfinderEdgeBlurController {
         this.root = root;
         this.preview = preview;
         this.frame = frame;
+        // Direct-HAL tier toggles (CaptureController) re-run update() so the
+        // surface drops back to frame sizing.
+        preview.setGeometryInvalidator(this::update);
     }
 
     public void setEnabled(boolean enabled) {
@@ -63,7 +66,8 @@ public class ViewfinderEdgeBlurController {
         // the old and the new rect, so it stays full-bleed and the renderer
         // letterboxes the sharp image into the moving rect instead of resizing
         // the GL surface every animation frame.
-        boolean fullBleed = enabled || (frame instanceof ViewfinderFrameView
+        boolean effectiveEnabled = enabled && !preview.isDirectHalTier();
+        boolean fullBleed = effectiveEnabled || (frame instanceof ViewfinderFrameView
                 && ((ViewfinderFrameView) frame).isAspectAnimating());
 
         int targetLeft;
@@ -95,11 +99,11 @@ public class ViewfinderEdgeBlurController {
         }
         boolean targetChanged = targetLeft != lastLeft || targetTop != lastTop
                 || targetW != lastWidth || targetH != lastHeight;
-        boolean previewEnabledChanged = enabled != lastPreviewEnabled;
+        boolean previewEnabledChanged = effectiveEnabled != lastPreviewEnabled;
         if (!targetChanged && sharpLeft == lastSharpLeft
                 && sharpTop == lastSharpTop && sharpW == lastSharpWidth
                 && sharpH == lastSharpHeight && fullBleed == lastFullBleed
-                && enabled == lastPreviewEnabled) {
+                && effectiveEnabled == lastPreviewEnabled) {
             return;
         }
         lastLeft = targetLeft;
@@ -111,7 +115,7 @@ public class ViewfinderEdgeBlurController {
         lastSharpWidth = sharpW;
         lastSharpHeight = sharpH;
         lastFullBleed = fullBleed;
-        lastPreviewEnabled = enabled;
+        lastPreviewEnabled = effectiveEnabled;
 
         // Only re-apply the surface's layout params when its own target moved:
         // the sharp rect changes every frame while the viewfinder morphs, and a
@@ -131,7 +135,7 @@ public class ViewfinderEdgeBlurController {
         }
 
         if (previewEnabledChanged) {
-            preview.setEdgeBlurEnabled(enabled);
+            preview.setEdgeBlurEnabled(effectiveEnabled);
         }
         preview.setSharpRect(new Rect(sharpLeft, sharpTop, sharpLeft + sharpW, sharpTop + sharpH));
     }

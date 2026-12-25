@@ -9,9 +9,9 @@ layout(set = 0, binding = 0) uniform sampler2D uSrc;
 layout(set = 0, binding = 1, rgba8) uniform writeonly image2D uOut;
 layout(push_constant) uniform Push {
     vec2 srcSize;       // source image texels
-    vec2 dstSize;       // blur target texels (= sharp rect size)
-    vec2 sharpUvMin;    // sharp rect in source uv
-    vec2 sharpUvSize;   // sharp rect size in source uv
+    vec2 dstSize;       // blur target texels (view-sized FBO)
+    vec2 sharpUvMin;    // sharp rect in view uv (top-origin)
+    vec2 sharpUvSize;   // sharp rect size in view uv
     vec2 offsetPx;      // tap spread in destination texels (one axis nonzero)
     int mode;
     int _pad;
@@ -22,12 +22,14 @@ void main() {
     vec2 baseUv;
     vec2 tapStepUv;
     if (P.mode == 0) {
-        // texel -> sharp-rect-local uv -> source uv
-        vec2 local = (vec2(id) + 0.5) / P.dstSize;
-        baseUv = P.sharpUvMin + local * P.sharpUvSize;
-        tapStepUv = P.offsetPx * P.sharpUvSize / P.dstSize / (8.0 * P.srcSize);
-        // Note: offsetPx is in destination texels; one destination texel
-        // spans sharpUvSize/dstSize of source uv; taps span +-offsetPx.
+        // Destination texel -> view uv -> sharp-local source uv (clamped to
+        // the sharp edges outside the rect, matching the GL clamp).
+        vec2 viewUv = (vec2(id) + 0.5) / P.dstSize;
+        vec2 sz = max(P.sharpUvSize, vec2(1e-4));
+        baseUv = clamp((viewUv - P.sharpUvMin) / sz, vec2(0.0), vec2(1.0));
+        // offsetPx is in destination texels; at i=+-8 the tap reaches
+        // offsetPx destination texels = offsetPx/(dstSize*sharpUvSize) source uv.
+        tapStepUv = P.offsetPx / (8.0 * P.dstSize * sz);
     } else {
         baseUv = (vec2(id) + 0.5) / P.dstSize;
         tapStepUv = P.offsetPx / (8.0 * P.srcSize);
@@ -38,7 +40,7 @@ void main() {
         float w = exp(-0.5 * float(i * i) / 18.0);
         vec2 uv = baseUv + tapStepUv * float(i);
         if (P.mode == 0) {
-            uv = clamp(uv, P.sharpUvMin, P.sharpUvMin + P.sharpUvSize);
+            uv = clamp(uv, vec2(0.0), vec2(1.0));
         } else {
             uv = clamp(uv, vec2(0.0), vec2(1.0));
         }

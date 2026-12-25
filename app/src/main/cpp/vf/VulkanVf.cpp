@@ -26,6 +26,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <atomic>
 #include <unordered_map>
 #include <vector>
 #include <chrono>
@@ -66,6 +67,8 @@ struct Imported {
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
+    VkImageView plane0View = VK_NULL_HANDLE; // Y plane (manual YUV conversion)
+    VkImageView plane1View = VK_NULL_HANDLE; // CbCr plane (manual YUV conversion)
     VkSampler ycbcrSampler = VK_NULL_HANDLE; // non-null for YUV imports
     VkFormat format = VK_FORMAT_UNDEFINED;
     AHardwareBuffer* ahb = nullptr;
@@ -80,6 +83,8 @@ struct Renderer {
     VkQueue queue = VK_NULL_HANDLE;
     uint32_t queueFamily = 0;
     PFN_vkGetAndroidHardwareBufferPropertiesANDROID pGetAahbProps = nullptr;
+    using PFN_GetAhbProps2 = VkResult (VKAPI_PTR *)(VkDevice, const AHardwareBuffer*, VkAndroidHardwareBufferFormatProperties2ANDROID*);
+    PFN_GetAhbProps2 pGetAhbProps2 = nullptr;
     PFN_vkGetPhysicalDeviceImageFormatProperties2 pGetFmtProps2 = nullptr;
 
     // Surface/swapchain
@@ -133,6 +138,7 @@ struct Renderer {
         size_t bytes = 0;
     };
     Ubo fusedUbo[2];
+    Ubo fusedLinearUbo[2]; // same params but outSize = linear target (512x384)
     Ubo panelsUbo[2];
     float fusedParams[72] = {};
     int fusedInts[4] = {};
@@ -140,7 +146,7 @@ struct Renderer {
     float panelsData[8 * 12 + 8] = {}; // 8 specs * 12 floats + header floats
     int panelsCount = 0;
     float sampleMinMax[4] = {};
-    float viewSizeArr[2] = {};
+    float viewSizeArr[4] = {}; // Java passes 4 floats (viewW, viewH, 0, 0)
 
     // Intermediates
     ImageRes fusedTarget;      // RGBA8 render-scale
@@ -192,9 +198,21 @@ struct Renderer {
     bool snapshotWanted = false;
     bool hasRawFrame = false;
     bool hasHalFrame = false;
+    std::atomic<bool> surfaceAliveFlag{false};
 
     // Per-slot imported refs to release after fence wait
     std::vector<AHardwareBuffer*> retireRefs[2];
+
+    // Deferred destruction: images/imports freed on resize are retired here
+    // and destroyed once they are >=2 frames old (both frame slots' fences
+    // for their last use have been waited by then). Destroying immediately
+    // raced the other slot's in-flight frame and faulted the Adreno driver.
+    struct RetiredImage { ImageRes img; uint64_t queuedFrame = 0; };
+    struct RetiredImport { std::shared_ptr<Imported> imp; uint64_t queuedFrame = 0; };
+    std::vector<RetiredImage> retireImages;
+    std::vector<RetiredImport> retireImports;
+    uint64_t frameCounter = 0;
+    void processRetireQueue(bool force);
 
     bool initDevice();
     bool createSwapchain(uint32_t w, uint32_t h);
@@ -202,6 +220,7 @@ struct Renderer {
     bool buildPipelines();
     bool ensureImage(ImageRes& img, VkFormat fmt, uint32_t w, uint32_t h, VkImageUsageFlags usage);
     void freeImage(ImageRes& img);
+    void destroyImageRes(ImageRes& img);
     bool uploadTex(ImageRes& img, VkFormat fmt, uint32_t w, uint32_t h, const void* data, size_t bytes);
     std::shared_ptr<Imported> importAhb(AHardwareBuffer* ahb, bool wantYcbcr);
     void releasePendingRefs(int slot);
@@ -219,12 +238,21 @@ struct Renderer {
 bool Renderer::initDevice() {
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.apiVersion = VK_API_VERSION_1_1;
-    const char* instExt[] = {VK_KHR_SURFACE_EXTENSION_NAME, "VK_ANDROID_surface"};
+    const char* instExt[] = {VK_KHR_SURFACE_EXTENSION_NAME, "VK_KHR_android_surface"};
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
     ici.enabledExtensionCount = 2;
     ici.ppEnabledExtensionNames = instExt;
-    VKTRY(vkCreateInstance(&ici, nullptr, &inst));
+    VkResult cir = vkCreateInstance(&ici, nullptr, &inst);
+    if (cir != VK_SUCCESS) {
+        LOGW("vkCreateInstance ext -> %d; retrying without extensions", (int)cir);
+        ici.enabledExtensionCount = 0;
+        ici.ppEnabledExtensionNames = nullptr;
+        cir = vkCreateInstance(&ici, nullptr, &inst);
+        if (cir != VK_SUCCESS) { LOGW("vkCreateInstance bare -> %d", (int)cir); return false; }
+        LOGW("instance created without surface extensions (swapchain unavailable)");
+        return false;
+    }
     uint32_t physCount = 0;
     VKTRY(vkEnumeratePhysicalDevices(inst, &physCount, nullptr));
     std::vector<VkPhysicalDevice> physList(physCount);
@@ -305,9 +333,30 @@ bool Renderer::initDevice() {
     dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = (uint32_t)useExt.size();
     dci.ppEnabledExtensionNames = useExt.data();
+    // YCbCr conversion must be feature-enabled or the driver ignores the
+    // conversion struct chained into vkCreateSampler (raw plane fetch ->
+    // false-color HAL preview). Query support, enable when present.
+    VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcrFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES};
+    {
+        auto pGetF2 = (PFN_vkGetPhysicalDeviceFeatures2)vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceFeatures2");
+        if (pGetF2) {
+            VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            f2.pNext = &ycbcrFeat;
+            pGetF2(phys, &f2);
+            LOGI("samplerYcbcrConversion supported=%d", (int)ycbcrFeat.samplerYcbcrConversion);
+        }
+        if (ycbcrFeat.samplerYcbcrConversion) dci.pNext = &ycbcrFeat;
+        else ycbcrFeat.samplerYcbcrConversion = VK_TRUE; // try anyway; retry below drops it on failure
+    }
     VkResult dr = vkCreateDevice(phys, &dci, nullptr, &device);
     if (dr != VK_SUCCESS && qci.pNext) {
         qci.pNext = nullptr;
+        dr = vkCreateDevice(phys, &dci, nullptr, &device);
+    }
+    if (dr != VK_SUCCESS && dci.pNext) {
+        // Feature not actually supported: retry without it (HAL import of
+        // YUV will still work, just unconverted -- direct tier preferred).
+        dci.pNext = nullptr;
         dr = vkCreateDevice(phys, &dci, nullptr, &device);
     }
     if (dr != VK_SUCCESS) { LOGW("vkCreateDevice %d", (int)dr); return false; }
@@ -331,13 +380,13 @@ bool Renderer::initDevice() {
     // Per-slot pools/cmd/semaphores/fences
     for (int i = 0; i < 2; i++) {
         VkDescriptorPoolSize sizes[] = {
-            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 48},
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 24},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 128},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64},
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8},
         };
         VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         dp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-        dp.maxSets = 32;
+        dp.maxSets = 96;
         dp.poolSizeCount = 3;
         dp.pPoolSizes = sizes;
         vkCreateDescriptorPool(device, &dp, nullptr, &pools[i]);
@@ -382,7 +431,7 @@ bool Renderer::initDevice() {
         vkMapMemory(device, u.mem, 0, bytes, 0, (void**)&u.map);
         u.bytes = bytes;
     };
-    for (int i = 0; i < 2; i++) { makeUbo(fusedUbo[i], 512); makeUbo(panelsUbo[i], 512); }
+    for (int i = 0; i < 2; i++) { makeUbo(fusedUbo[i], 512); makeUbo(fusedLinearUbo[i], 512); makeUbo(panelsUbo[i], 512); }
     // Linear staging buffers
     for (int i = 0; i < 2; i++) {
         auto& st = linearStage[i];
@@ -468,7 +517,7 @@ bool Renderer::buildPipelines() {
     if (!createLayout({B(0, SI), B(1, ST), B(2, UB)}, none, panelsLayout, panelsSetLayout)) return false;
     if (!createLayout({B(0, SI), B(1, ST)}, push48, blurLayout, blurSetLayout)) return false;
     if (!createLayout({B(0, SI), B(1, ST)}, push48, backdropLayout, backdropSetLayout)) return false;
-    if (!createLayout({B(0, SI), B(1, ST)}, push32, halLayout, halSetLayout)) return false;
+    if (!createLayout({B(0, SI), B(1, SI), B(2, ST)}, push32, halLayout, halSetLayout)) return false;
 
     auto createPipe = [&](VkPipelineLayout layout, const unsigned char* code, int size, VkPipeline& out) {
         VkShaderModule mod = makeModule(device, code, size);
@@ -608,12 +657,50 @@ bool Renderer::ensureImage(ImageRes& img, VkFormat fmt, uint32_t w, uint32_t h, 
     return true;
 }
 
-void Renderer::freeImage(ImageRes& img) {
-    if (!img.valid()) return;
+void Renderer::destroyImageRes(ImageRes& img) {
     if (img.view) vkDestroyImageView(device, img.view, nullptr);
     if (img.image) vkDestroyImage(device, img.image, nullptr);
     if (img.mem) vkFreeMemory(device, img.mem, nullptr);
     img = ImageRes{};
+}
+
+void Renderer::freeImage(ImageRes& img) {
+    if (!img.valid()) return;
+    // Defer: the image may still be referenced by the other slot's
+    // in-flight frame. processRetireQueue destroys it once stale.
+    RetiredImage retired;
+    retired.img = img;
+    retired.queuedFrame = frameCounter;
+    retireImages.push_back(retired);
+    img = ImageRes{};
+}
+
+void Renderer::processRetireQueue(bool force) {
+    for (size_t i = 0; i < retireImages.size();) {
+        if (force || retireImages[i].queuedFrame + 2 <= frameCounter) {
+            destroyImageRes(retireImages[i].img);
+            retireImages.erase(retireImages.begin() + (long)i);
+        } else {
+            ++i;
+        }
+    }
+    for (size_t i = 0; i < retireImports.size();) {
+        if (force || retireImports[i].queuedFrame + 2 <= frameCounter) {
+            auto& imp = retireImports[i].imp;
+            if (imp) {
+                if (imp->plane0View) vkDestroyImageView(device, imp->plane0View, nullptr);
+                if (imp->plane1View) vkDestroyImageView(device, imp->plane1View, nullptr);
+                if (imp->view) vkDestroyImageView(device, imp->view, nullptr);
+                if (imp->ycbcrSampler) vkDestroySampler(device, imp->ycbcrSampler, nullptr);
+                if (imp->image) vkDestroyImage(device, imp->image, nullptr);
+                if (imp->mem) vkFreeMemory(device, imp->mem, nullptr);
+                if (imp->ahb) AHardwareBuffer_release(imp->ahb);
+            }
+            retireImports.erase(retireImports.begin() + (long)i);
+        } else {
+            ++i;
+        }
+    }
 }
 
 bool Renderer::oneShotSubmit(VkCommandBuffer cmd) {
@@ -716,14 +803,20 @@ std::shared_ptr<Imported> Renderer::importAhb(AHardwareBuffer* ahb, bool wantYcb
     VkImageFormatProperties2 fmtProps2{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
     VkPhysicalDeviceExternalImageFormatInfoKHR extInfo{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO_KHR};
     extInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
-    fmtProps2.pNext = &extInfo;
+    VkExternalImageFormatPropertiesKHR extProps{VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES_KHR};
     VkSamplerYcbcrConversionImageFormatPropertiesKHR ycbcrProps{VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES_KHR};
+    extProps.pNext = &ycbcrProps;
+    fmtProps2.pNext = &extProps;
     VkSamplerYcbcrModelConversion ycbcrModel = (VkSamplerYcbcrModelConversion)0; // YCBCR_420
     VkSamplerYcbcrRange ycbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
-    VkComponentSwizzle ycbcrSwizzle[4] = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_IDENTITY};
+    // G8_B8R8_2PLANE_420: Y lives in the G component, Cb in B, Cr in R
+    // (spec mapping for this format). Earlier false-color results were
+    // with the conversion never applied (feature not enabled, see below).
+    VkComponentSwizzle ycbcrSwizzle[4] = {VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_A};
+    VkChromaLocation chromaX = VK_CHROMA_LOCATION_COSITED_EVEN;
+    VkChromaLocation chromaY = VK_CHROMA_LOCATION_COSITED_EVEN;
     bool isYcbcr = false;
     if (pGetFmtProps2) {
-        extInfo.pNext = &ycbcrProps;
         VkPhysicalDeviceImageFormatInfo2 info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2};
         info.format = fmt;
         info.type = VK_IMAGE_TYPE_2D;
@@ -731,9 +824,40 @@ std::shared_ptr<Imported> Renderer::importAhb(AHardwareBuffer* ahb, bool wantYcb
         info.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
         info.flags = 0;
         info.pNext = &extInfo;
-        if (pGetFmtProps2(phys, &info, &fmtProps2) == VK_SUCCESS && ycbcrProps.combinedImageSamplerDescriptorCount > 0) {
+        VkResult yq = pGetFmtProps2(phys, &info, &fmtProps2);
+        if (yq == VK_SUCCESS && ycbcrProps.combinedImageSamplerDescriptorCount > 0) {
             isYcbcr = true;
-            (void)ycbcrProps; // suggested fields unavailable in these headers; hardcoded 420/full/identity below
+            // Suggested-field members unavailable in these headers; the
+            // hardcoded 420/ITU_FULL/identity mapping below matches the
+            // G8_B8R8_2PLANE_420 layout the HAL streams use.
+        }
+    }
+    // Preferred: driver-suggested conversion for this exact AHB format
+    // (VkAndroidHardwareBufferFormatProperties2ANDROID via the *2 entry
+    // point, resolved by name since these headers only declare the v1 one).
+    {
+        PFN_GetAhbProps2 pGet2 = pGetAhbProps2;
+        if (!pGet2) {
+            pGet2 = (PFN_GetAhbProps2)vkGetDeviceProcAddr(device, "vkGetAndroidHardwareBufferProperties2ANDROID");
+            if (!pGet2) pGet2 = (PFN_GetAhbProps2)vkGetInstanceProcAddr(inst, "vkGetAndroidHardwareBufferProperties2ANDROID");
+            pGetAhbProps2 = pGet2;
+        }
+        if (pGet2) {
+            VkAndroidHardwareBufferFormatProperties2ANDROID fp2{VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_2_ANDROID};
+            VkResult q2 = pGet2(device, ahb, &fp2);
+            if (q2 == VK_SUCCESS) {
+                if (fp2.format == fmt || fp2.externalFormat == desc.format || fmt == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM) {
+                    ycbcrModel = fp2.suggestedYcbcrModel;
+                    ycbcrRange = fp2.suggestedYcbcrRange;
+                    chromaX = fp2.suggestedXChromaOffset;
+                    chromaY = fp2.suggestedYChromaOffset;
+                    ycbcrSwizzle[0] = fp2.samplerYcbcrConversionComponents.r;
+                    ycbcrSwizzle[1] = fp2.samplerYcbcrConversionComponents.g;
+                    ycbcrSwizzle[2] = fp2.samplerYcbcrConversionComponents.b;
+                    ycbcrSwizzle[3] = fp2.samplerYcbcrConversionComponents.a;
+                    if (fmt == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM) isYcbcr = true;
+                }
+            }
         }
     }
     (void)wantYcbcr;
@@ -797,8 +921,8 @@ std::shared_ptr<Imported> Renderer::importAhb(AHardwareBuffer* ahb, bool wantYcb
         conv.ycbcrModel = ycbcrModel;
         conv.ycbcrRange = ycbcrRange;
         conv.components = {ycbcrSwizzle[0], ycbcrSwizzle[1], ycbcrSwizzle[2], ycbcrSwizzle[3]};
-        conv.xChromaOffset = VK_CHROMA_LOCATION_COSITED_EVEN;
-        conv.yChromaOffset = VK_CHROMA_LOCATION_COSITED_EVEN;
+        conv.xChromaOffset = chromaX;
+        conv.yChromaOffset = chromaY;
         conv.chromaFilter = VK_FILTER_LINEAR;
         VkSamplerYcbcrConversion convObj = VK_NULL_HANDLE;
         auto pCreateConv = (PFN_vkCreateSamplerYcbcrConversionKHR)vkGetDeviceProcAddr(device, "vkCreateSamplerYcbcrConversion");
@@ -807,27 +931,44 @@ std::shared_ptr<Imported> Renderer::importAhb(AHardwareBuffer* ahb, bool wantYcb
             si.magFilter = si.minFilter = VK_FILTER_LINEAR;
             si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
             si.pNext = &conv;
-            vkCreateSampler(device, &si, nullptr, &imp->ycbcrSampler);
+            VkResult sr = vkCreateSampler(device, &si, nullptr, &imp->ycbcrSampler);
+            if (sr != VK_SUCCESS) LOGW("ycbcr vkCreateSampler -> %d", (int)sr);
             auto pDestroyConv = (PFN_vkDestroySamplerYcbcrConversionKHR)vkGetDeviceProcAddr(device, "vkDestroySamplerYcbcrConversion");
             if (pDestroyConv) pDestroyConv(device, convObj, nullptr);
         }
     }
-    LOGI("importAhb fmt=%d isYcbcr=%d ycbcrSampler=%p descFmt=0x%x", (int)fmt, (int)isYcbcr, (void*)imp->ycbcrSampler, desc.format);
     vkCreateImageView(device, &vi, nullptr, &imp->view);
+    if (fmt == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM) {
+        // Manual-conversion plane views (the Adreno loader ignores the
+        // VkSamplerYcbcrConversion struct in vkCreateSampler's pNext chain,
+        // so conversion samplers silently sample raw planes).
+        VkImageViewCreateInfo pv{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        pv.image = imp->image;
+        pv.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        pv.subresourceRange = {VK_IMAGE_ASPECT_PLANE_0_BIT, 0, 1, 0, 1};
+        pv.format = VK_FORMAT_R8_UNORM;
+        if (vkCreateImageView(device, &pv, nullptr, &imp->plane0View) != VK_SUCCESS) imp->plane0View = VK_NULL_HANDLE;
+        pv.format = VK_FORMAT_R8G8_UNORM;
+        pv.subresourceRange.aspectMask = VK_IMAGE_ASPECT_PLANE_1_BIT;
+        if (vkCreateImageView(device, &pv, nullptr, &imp->plane1View) != VK_SUCCESS) imp->plane1View = VK_NULL_HANDLE;
+    }
     {
         std::lock_guard<std::mutex> lock(importMutex);
-        // Evict LRU beyond 32 entries (never the just-imported one).
-        while (importCache.size() >= 32) {
-            auto victim = importCache.begin();
-            for (auto it = importCache.begin(); it != importCache.end(); ++it)
-                if (it->second->tick < victim->second->tick) victim = it;
+        // Evict LRU beyond 80 entries (never the just-imported one, and
+        // never an entry still referenced outside the cache such as
+        // lastRawImp — destroying its image mid-flight faults the driver).
+        while (importCache.size() >= 80) {
+            auto victim = importCache.end();
+            for (auto it = importCache.begin(); it != importCache.end(); ++it) {
+                if (it->second == imp || it->second.use_count() > 1) continue;
+                if (victim == importCache.end() || it->second->tick < victim->second->tick) victim = it;
+            }
+            if (victim == importCache.end()) break;
             auto old = victim->second;
             importCache.erase(victim);
-            if (old->view) vkDestroyImageView(device, old->view, nullptr);
-            if (old->ycbcrSampler) vkDestroySampler(device, old->ycbcrSampler, nullptr);
-            if (old->image) vkDestroyImage(device, old->image, nullptr);
-            if (old->mem) vkFreeMemory(device, old->mem, nullptr);
-            AHardwareBuffer_release(old->ahb);
+            // Defer destruction like freeImage (may be referenced by the
+            // other slot's in-flight frame).
+            retireImports.push_back(RetiredImport{old, frameCounter});
         }
         importCache[ahb] = imp;
     }
@@ -929,6 +1070,7 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
     (void)env; (void)thiz;
     auto* r = fromHandle(handle);
     if (!r) return;
+    r->surfaceAliveFlag = false;
     r->destroySwapchain();
     // Device teardown is intentionally minimal here: the Renderer lives for
     // the view/process lifetime in practice; destroy calls during tests
@@ -938,6 +1080,8 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
         vkDeviceWaitIdle(r->device);
         for (auto& kv : r->importCache) {
             auto& imp = kv.second;
+            if (imp->plane0View) vkDestroyImageView(r->device, imp->plane0View, nullptr);
+            if (imp->plane1View) vkDestroyImageView(r->device, imp->plane1View, nullptr);
             if (imp->view) vkDestroyImageView(r->device, imp->view, nullptr);
             if (imp->ycbcrSampler) vkDestroySampler(r->device, imp->ycbcrSampler, nullptr);
             if (imp->image) vkDestroyImage(r->device, imp->image, nullptr);
@@ -954,8 +1098,10 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
         r->freeImage(r->halIntermediate);
         r->freeImage(r->shadingTex); r->freeImage(r->hsvTex); r->freeImage(r->postLutTex);
         r->freeImage(r->curveTex); r->freeImage(r->llfLutTex);
+        r->processRetireQueue(true);
         for (int i = 0; i < 2; i++) {
             if (r->fusedUbo[i].map) vkUnmapMemory(r->device, r->fusedUbo[i].mem);
+            if (r->fusedLinearUbo[i].map) vkUnmapMemory(r->device, r->fusedLinearUbo[i].mem);
             if (r->panelsUbo[i].map) vkUnmapMemory(r->device, r->panelsUbo[i].mem);
             if (r->fusedUbo[i].buf) vkDestroyBuffer(r->device, r->fusedUbo[i].buf, nullptr);
             if (r->fusedUbo[i].mem) vkFreeMemory(r->device, r->fusedUbo[i].mem, nullptr);
@@ -1009,6 +1155,7 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
     sci.window = win;
     if (vkCreateAndroidSurfaceKHR(r->inst, &sci, nullptr, &r->surface) != VK_SUCCESS) return JNI_FALSE;
     bool ok = r->createSwapchain((uint32_t)w, (uint32_t)h);
+    if (ok) r->surfaceAliveFlag = true;
     if (!ok) {
         vkDestroySurfaceKHR(r->inst, r->surface, nullptr);
         r->surface = VK_NULL_HANDLE;
@@ -1024,6 +1171,7 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
     (void)env; (void)thiz;
     auto* r = fromHandle(handle);
     if (!r) return;
+    r->surfaceAliveFlag = false;
     r->destroySwapchain();
     if (r->surface) { vkDestroySurfaceKHR(r->inst, r->surface, nullptr); r->surface = VK_NULL_HANDLE; }
     if (r->window) { ANativeWindow_release(r->window); r->window = nullptr; }
@@ -1042,10 +1190,12 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
     AHardwareBuffer* buf = nullptr;
     if (AHardwareBuffer_allocate(&desc, &buf) != 0 || !buf) return JNI_FALSE;
     auto imp = r->importAhb(buf, false);
-    bool ok = imp != nullptr;
+    bool ok = imp != nullptr && (ahbFormat != 0x23 || imp->ycbcrSampler != VK_NULL_HANDLE);
     if (imp) {
         std::lock_guard<std::mutex> lock(r->importMutex);
         r->importCache.erase(buf);
+        if (imp->plane0View) vkDestroyImageView(r->device, imp->plane0View, nullptr);
+        if (imp->plane1View) vkDestroyImageView(r->device, imp->plane1View, nullptr);
         if (imp->view) vkDestroyImageView(r->device, imp->view, nullptr);
         if (imp->ycbcrSampler) vkDestroySampler(r->device, imp->ycbcrSampler, nullptr);
         if (imp->image) vkDestroyImage(r->device, imp->image, nullptr);
@@ -1104,12 +1254,9 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
     if (f && i) {
         std::memcpy(r->fusedParams, f, sizeof(r->fusedParams));
         std::memcpy(r->fusedInts, i, sizeof(r->fusedInts));
-        for (int s = 0; s < 2; s++) {
-            uint8_t* m = r->fusedUbo[s].map;
-            if (!m) continue;
-            std::memcpy(m, r->fusedParams, sizeof(r->fusedParams));
-            std::memcpy(m + 288, r->fusedInts, sizeof(r->fusedInts));
-        }
+        // UBO map writes are deferred to renderFrame after the slot fence
+        // wait: writing both slots here raced the previous frame still
+        // executing on GPU (half-updated CCM/exposure -> flicker pops).
     }
     if (f) env->ReleaseFloatArrayElements(floats, f, JNI_ABORT);
     if (i) env->ReleaseIntArrayElements(ints, i, JNI_ABORT);
@@ -1149,28 +1296,8 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
     };
     copy4(sampleMinMax, r->sampleMinMax);
     copy4(viewSize, r->viewSizeArr);
-    // Pack into UBO layout: centerHalf[8] vec4, misc[8] vec4, dome[8] vec4,
-    // sampleMinMax vec4, viewSize vec4, panelCount int.
-    for (int s = 0; s < 2; s++) {
-        uint8_t* m = r->panelsUbo[s].map;
-        if (!m) continue;
-        std::memset(m, 0, 512);
-        for (int i = 0; i < r->panelsCount; i++) {
-            float* dstC = (float*)(m + i * 16);
-            float* dstM = (float*)(m + 128 + i * 16);
-            float* dstD = (float*)(m + 256 + i * 16);
-            const float* src = &r->panelsData[i * 12];
-            dstC[0] = src[0]; dstC[1] = src[1]; dstC[2] = src[2]; dstC[3] = src[3];
-            dstM[0] = src[4]; dstM[1] = src[5]; dstM[2] = src[6]; dstM[3] = src[7];
-            dstD[0] = src[8]; dstD[1] = src[9]; dstD[2] = src[10]; dstD[3] = 0.f;
-        }
-        float* sm = (float*)(m + 384);
-        std::memcpy(sm, r->sampleMinMax, 4 * sizeof(float));
-        float* vs = (float*)(m + 400);
-        std::memcpy(vs, r->viewSizeArr, 4 * sizeof(float));
-        int* pc = (int*)(m + 416);
-        *pc = r->panelsCount;
-    }
+    // UBO packing deferred to renderFrame after the slot fence wait (see
+    // nativeSetFusedParams): writing both slots here raced in-flight work.
 }
 
 JNIEXPORT jboolean JNICALL
@@ -1348,7 +1475,7 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
     if (frameFloats) {
         jfloat* f = env->GetFloatArrayElements(frameFloats, nullptr);
         if (f) {
-            size_t n = std::min<size_t>(8, (size_t)env->GetArrayLength(frameFloats));
+            size_t n = std::min<size_t>(10, (size_t)env->GetArrayLength(frameFloats));
             std::memcpy(ff, f, n * sizeof(float));
             env->ReleaseFloatArrayElements(frameFloats, f, JNI_ABORT);
         }
@@ -1357,10 +1484,53 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
     vkWaitForFences(r->device, 1, &r->frameFence[slot], VK_TRUE, UINT64_MAX);
     r->releasePendingRefs(slot);
     vkResetDescriptorPool(r->device, r->pools[slot], 0);
-    vkResetFences(r->device, 1, &r->frameFence[slot]);
+    // Governor input: whole frame-section CPU time from here to present
+    // (mirrors the GL measurement of fused+pyramid+blur submission, which
+    // stalls under GPU backpressure). Measuring only submit+present made
+    // the render-scale governor oscillate with the FIFO present queue.
+    auto frameT0 = std::chrono::steady_clock::now();
+    r->frameCounter++;
+    r->processRetireQueue(false);
+    // Pack this slot's UBOs now that its previous frame has retired.
+    if (r->fusedUbo[slot].map) {
+        std::memcpy(r->fusedUbo[slot].map, r->fusedParams, sizeof(r->fusedParams));
+        std::memcpy(r->fusedUbo[slot].map + 288, r->fusedInts, sizeof(r->fusedInts));
+    }
+    if (r->fusedLinearUbo[slot].map) {
+        // Linear analysis must see outSize = its own 512x384 target; sharing
+        // the display outSize made it sample a scale-dependent sub-rect,
+        // destabilizing the curve/ABLC estimators (tone pumping).
+        std::memcpy(r->fusedLinearUbo[slot].map, r->fusedParams, sizeof(r->fusedParams));
+        std::memcpy(r->fusedLinearUbo[slot].map + 288, r->fusedInts, sizeof(r->fusedInts));
+        float* lp = (float*)r->fusedLinearUbo[slot].map;
+        lp[36] = 512.f; lp[37] = 384.f;
+    }
+    if (r->panelsUbo[slot].map) {
+        uint8_t* m = r->panelsUbo[slot].map;
+        std::memset(m, 0, 512);
+        for (int i = 0; i < r->panelsCount; i++) {
+            float* dstC = (float*)(m + i * 16);
+            float* dstM = (float*)(m + 128 + i * 16);
+            float* dstD = (float*)(m + 256 + i * 16);
+            const float* src = &r->panelsData[i * 12];
+            dstC[0] = src[0]; dstC[1] = src[1]; dstC[2] = src[2]; dstC[3] = src[3];
+            dstM[0] = src[4]; dstM[1] = src[5]; dstM[2] = src[6]; dstM[3] = src[7];
+            dstD[0] = src[8]; dstD[1] = src[9]; dstD[2] = src[10]; dstD[3] = 0.f;
+        }
+        std::memcpy(m + 384, r->sampleMinMax, 4 * sizeof(float));
+        std::memcpy(m + 400, r->viewSizeArr, 4 * sizeof(float));
+        *(int*)(m + 416) = r->panelsCount;
+    }
 
     uint32_t swapIdx = 0;
-    VkResult acq = vkAcquireNextImageKHR(r->device, r->swapchain, UINT64_MAX, r->imgAvail[slot], VK_NULL_HANDLE, &swapIdx);
+    VkResult acq = VK_TIMEOUT;
+    for (int attempt = 0; attempt < 40; attempt++) {
+        acq = vkAcquireNextImageKHR(r->device, r->swapchain, 50'000'000ull, r->imgAvail[slot], VK_NULL_HANDLE, &swapIdx);
+        if (acq == VK_SUCCESS || acq == VK_SUBOPTIMAL_KHR) break;
+        if (acq != VK_TIMEOUT) break;
+        if (!r->surfaceAliveFlag.load()) return -1;
+    }
+    if (acq == VK_TIMEOUT) return -1; // no image this vsync; retry next frame (excluded from governor)
     if (acq == VK_ERROR_OUT_OF_DATE_KHR || acq == VK_SUBOPTIMAL_KHR) {
         int32_t ww = ANativeWindow_getWidth(r->window), hh = ANativeWindow_getHeight(r->window);
         r->destroySwapchain();
@@ -1413,6 +1583,7 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
     };
     auto dispatch = [&](VkPipeline pipe, VkPipelineLayout layout, VkDescriptorSet set,
                         const void* push, uint32_t pushBytes, uint32_t w, uint32_t h) {
+        if (set == VK_NULL_HANDLE) { writes.clear(); return; }
         flushWrites();
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
@@ -1481,10 +1652,12 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
                                    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
                     toGeneral(r->halIntermediate);
                     VkDescriptorSet set = r->allocSet(r->pools[slot], r->halSetLayout);
-                    writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, halImp->view,
-                               halImp->ycbcrSampler ? halImp->ycbcrSampler : r->linearSampler);
-                    writeImage(set, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, r->halIntermediate.view, VK_NULL_HANDLE);
-                    struct HalPush { float srcW, srcH, mirror, pad; int32_t rot[4]; } push{(float)pw, (float)ph, ff[7], 0.f, {(int32_t)(ff[6] + 0.5f), 0, 0, 0}};
+                    bool manualYuv = halImp->plane0View != VK_NULL_HANDLE && halImp->plane1View != VK_NULL_HANDLE;
+                    writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, manualYuv ? halImp->plane0View : halImp->view,
+                               (!manualYuv && halImp->ycbcrSampler) ? halImp->ycbcrSampler : r->linearSampler);
+                    writeImage(set, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, manualYuv ? halImp->plane1View : halImp->view, r->linearSampler);
+                    writeImage(set, 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, r->halIntermediate.view, VK_NULL_HANDLE);
+                    struct HalPush { float srcW, srcH, mirror, manual; int32_t rot[4]; } push{(float)pw, (float)ph, ff[7], manualYuv ? 1.f : 0.f, {(int32_t)(ff[6] + 0.5f), 0, 0, 0}};
                     dispatch(r->halPipe, r->halLayout, set, &push, sizeof(push), (uint32_t)sharpW, (uint32_t)sharpH);
                     imgBarrier(r->halIntermediate.image);
                     didSource = true;
@@ -1599,7 +1772,14 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
                 dispatch(r->blurPipe, r->blurLayout, set, &push, sizeof(push), blurW, blurH);
                 imgBarrier(dst.image);
             };
-            blurPass(srcImg->view, r->blurA, 0, ff[0], 0.f, (float)srcImg->w, (float)srcImg->h, 0.f, 0.f, 1.f, 1.f);
+            // Blur FBO is view-sized; the sharp source only occupies the
+            // sharp-rect subregion (GL-faithful placement). Top-origin uv
+            // (Vulkan sampling) from the GL-bottom sharp rect.
+            float bMinU = viewW > 0 ? sharpLeft / (float)viewW : 0.f;
+            float bMinV = viewH > 0 ? (viewH - (sharpBottomGL + sharpH)) / (float)viewH : 0.f;
+            float bSizeU = viewW > 0 ? sharpW / (float)viewW : 1.f;
+            float bSizeV = viewH > 0 ? sharpH / (float)viewH : 1.f;
+            blurPass(srcImg->view, r->blurA, 0, ff[0], 0.f, (float)srcImg->w, (float)srcImg->h, bMinU, bMinV, bSizeU, bSizeV);
             blurPass(r->blurA.view, r->blurB, 1, 0.f, ff[1], (float)blurW, (float)blurH, 0.f, 0.f, 1.f, 1.f);
             blurPass(r->blurB.view, r->blurA, 1, ff[0], 0.f, (float)blurW, (float)blurH, 0.f, 0.f, 1.f, 1.f);
             blurPass(r->blurA.view, r->blurB, 1, 0.f, ff[1], (float)blurW, (float)blurH, 0.f, 0.f, 1.f, 1.f);
@@ -1750,7 +1930,7 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
             writeImage(set, 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->postLutTex.valid() ? r->postLutTex.view : dummyOf(false), r->linearSampler);
             writeImage(set, 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->curveTex.valid() ? r->curveTex.view : dummyOf(false), r->linearSampler);
             writeImage(set, 5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, r->linearTarget.view, VK_NULL_HANDLE);
-            writeBuffer(set, 6, r->fusedUbo[slot].buf, 304);
+            writeBuffer(set, 6, r->fusedLinearUbo[slot].buf, 304);
             dispatch(r->fusedLinearPipe, r->fusedLinearLayout, set, nullptr, 0, 512, 384);
             imgBarrier(r->linearTarget.image);
             VkBufferImageCopy region{};
@@ -1787,7 +1967,8 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
     si.pCommandBuffers = &cmd;
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &r->renderDone[slot];
-    auto t0 = std::chrono::steady_clock::now();
+    auto t0 = frameT0;
+    vkResetFences(r->device, 1, &r->frameFence[slot]);
     vkQueueSubmit(r->queue, 1, &si, r->frameFence[slot]);
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;

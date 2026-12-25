@@ -3,6 +3,7 @@ package com.particlesdevs.photoncamera.ui.camera.views.viewfinder;
 import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Matrix;
+import android.util.Log;
 import android.graphics.Point;
 import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
@@ -173,8 +174,33 @@ public class VulkanPreview extends SurfaceView implements SurfaceHolder.Callback
         return surfaceAlive;
     }
 
+    /** True when the holder surface is HAL-presented directly (no Vulkan
+     *  presentation), so the surface must be frame-sized, not full-bleed. */
+    private boolean mDirectHalTier;
+    private boolean mLoggedHalDataspace;
+    private Runnable mGeometryInvalidator;
+
+    public void setGeometryInvalidator(Runnable r) {
+        mGeometryInvalidator = r;
+    }
+
+    public boolean isDirectHalTier() {
+        return mDirectHalTier;
+    }
+
+    public void setDirectHalTier(boolean direct) {
+        if (mDirectHalTier == direct) return;
+        mDirectHalTier = direct;
+        Runnable r = mGeometryInvalidator;
+        if (r != null) post(r);
+    }
+
     public boolean isVulkanHalReady() {
         return mRenderer != null && mRenderer.isVulkanHalReady();
+    }
+
+    public boolean isVulkanNativeReady() {
+        return mRenderer != null && mRenderer.isNativeReady();
     }
 
     public boolean isVulkanHalActive() {
@@ -302,6 +328,14 @@ public class VulkanPreview extends SurfaceView implements SurfaceHolder.Callback
 
     public void queueShadingMap(float[] rgbaGains, int cols, int rows) {
         if (mRenderer != null) mRenderer.queueShadingMap(rgbaGains, cols, rows);
+    }
+
+    public void queueRawImage(android.media.Image img, int width, int height, int shaderFmt) {
+        if (mRenderer != null) {
+            mRenderer.queueRawImage(img, width, height, shaderFmt);
+        } else {
+            try { img.close(); } catch (Throwable ignored) {}
+        }
     }
 
     public void queueRawHardwareBuffer(android.hardware.HardwareBuffer hb, int width, int height, int shaderFmt) {

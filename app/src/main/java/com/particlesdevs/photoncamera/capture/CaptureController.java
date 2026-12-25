@@ -442,6 +442,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     public Handler mBackgroundHandler;
     /*An {@link ImageReader} that handles still image capture.*/
     public ImageReader mImageReaderPreview;
+    /** True when mImageReaderPreview was created as YUV_420_888 for the
+     *  Vulkan HAL presenter (vs a legacy metering format). Gates using the
+     *  reader surface as the HAL session surface. */
+    private boolean mPreviewReaderForVulkanHal;
     public ImageReader mImageReaderRaw;
 
     /**
@@ -504,13 +508,20 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             = new ImageReader.OnImageAvailableListener() {
         @Override
         public void onImageAvailable(ImageReader reader) {
-            //mImageSaver.mImage = reader.acquireNextImage();
-            //mImageSaver.initProcess(reader);
-//            Message msg = new Message();
-//            msg.obj = reader;
-//            mImageSaver.processingHandler.sendMessage(msg);
-            //processExecutor.execute(() -> mImageSaver.initProcess(reader));
-            mImageSaver.initProcess(reader);
+            Image img;
+            try {
+                img = reader.acquireNextImage();
+            } catch (Exception ignored) {
+                return;
+            }
+            if (img == null) return;
+            // Vulkan HAL presentation shares the frame (the presenter holds
+            // its own HardwareBuffer ref); metering ownership stays with
+            // the saver via initProcessImage below. Without this call the
+            // reader-surface session presented black whenever the HAL
+            // import probe had passed.
+            if (mTextureView != null) mTextureView.presentHalImage(img);
+            mImageSaver.initProcessImage(img);
         }
     };
     private final ImageReader.OnImageAvailableListener mOnRawImageAvailableListener
@@ -546,7 +557,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                     img = reader.acquireNextImage();
                 }
                 if (img == null) return;
-                feedRawViewfinder(img);
+                feedRawViewfinder(img, false);
                 if (isZslOnDemand()) {
                     // Continuous buffering is off (the preview runs above this
                     // sensor's cap): collect the frames of the on-press burst.
@@ -583,8 +594,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                     && mPendingRawMeteringCallback == null) {
                 Image vfImg = reader.acquireLatestImage();
                 if (vfImg != null) {
-                    feedRawViewfinder(vfImg);
-                    vfImg.close();
+                    // Ownership transfers to the renderer (deferred close
+                    // after GPU consumption) only when feed queues it;
+                    // otherwise we close here.
+                    if (!feedRawViewfinder(vfImg, true)) vfImg.close();
                 }
                 return;
             }
@@ -929,7 +942,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         boolean quad = com.particlesdevs.photoncamera.processing.render.Parameters.isQuadSensorMode(eff);
         boolean rawActive = isRawViewfinderActive();
         if (mTextureView != null) {
-            mTextureView.setHalPresentationEnabled(!rawActive && mTextureView.isVulkanHalReady() && !mForceDirectHal);
+            mTextureView.setHalPresentationEnabled(!rawActive && mTextureView.isVulkanHalReady()
+                    && mPreviewReaderForVulkanHal && !mForceDirectHal);
         }
         // HAL quad correction only matters when the HAL surface is presented.
         mTextureView.setQuadColorFix(quad && !rawActive, quad ? quadColorFixMatrix(eff) : null);
@@ -1031,19 +1045,20 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     private float[] mRawVfCurveWp;
     private float[] mRawVfCurveSmooth;
     private float mRawVfAwpSmooth = 1f;
+    private float[] mRawVfBlackAdjSmooth;
     private boolean mRawVfCurveInit;
 
     /** Zero-copy RAW viewfinder feed: hands the frame HardwareBuffer to GL. */
-    private void feedRawViewfinder(Image img) {
-        if (mTextureView == null || android.os.Build.VERSION.SDK_INT < 31) return;
+    private boolean feedRawViewfinder(Image img, boolean transferOwnership) {
+        if (mTextureView == null || android.os.Build.VERSION.SDK_INT < 31) return false;
         mRawVfLastFrameNs = SystemClock.elapsedRealtimeNanos();
-        if (!isRawViewfinderActive()) return;
+        if (!isRawViewfinderActive()) return false;
         // ISZ settle mask: count raw arrivals instead of feeding the finder.
-        if (mRawVfSettleFrames > 0) { mRawVfSettleFrames--; return; }
+        if (mRawVfSettleFrames > 0) { mRawVfSettleFrames--; return false; }
         int eff = effectiveCfaModeForPreview();
         boolean quad = com.particlesdevs.photoncamera.processing.render.Parameters.isQuadSensorMode(eff);
         int[] phaseBin = resolveRawVfPhaseBin(eff);
-        if (phaseBin == null) return;
+        if (phaseBin == null) return false;
         int phase = phaseBin[0];
         int bin = phaseBin[1];
         CaptureResult vfResult = resultForImage(img);
@@ -1051,14 +1066,16 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         int shaderFmt;
         if (fmt == ImageFormat.RAW_SENSOR) shaderFmt = 2;
         else if (fmt == ImageFormat.RAW10) shaderFmt = 0;
-        else return;
-        android.hardware.HardwareBuffer hb;
-        try {
-            hb = img.getHardwareBuffer();
-        } catch (Exception e) {
-            return;
+        else return false;
+        android.hardware.HardwareBuffer hb = null;
+        if (!transferOwnership) {
+            try {
+                hb = img.getHardwareBuffer();
+            } catch (Exception e) {
+                return false;
+            }
+            if (hb == null) return false;
         }
-        if (hb == null) return;
         refreshRawVfParams(vfResult, img.getWidth(), img.getHeight());
         // Lens shading gains from the preview result (skip fake all-ones maps).
         try {
@@ -1145,7 +1162,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         }
         int rotationDeg = rawVfRotationDeg();
         String cfgKey = phase + "|" + bin + "|" + shaderFmt + "|" + rotationDeg + "|"
-                + Math.round(wb[0] * 100) + "|" + Math.round(wb[2] * 100);
+                + Math.round(wb[0] * 20) + "|" + Math.round(wb[2] * 20);
         if (!cfgKey.equals(mQuadVfCfgKey)) {
             mQuadVfCfgKey = cfgKey;
             float wht = shaderFmt == 2 ? rawVfWhiteLevel() : 1023f;
@@ -1163,7 +1180,12 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             mTextureView.setRawHwWhitePoint(neutral != null ? neutral : new float[]{1f, 1f, 1f});
             pushRawVfTone();
         }
-        mTextureView.queueRawHardwareBuffer(hb, img.getWidth(), img.getHeight(), shaderFmt);
+        if (transferOwnership) {
+            mTextureView.queueRawImage(img, img.getWidth(), img.getHeight(), shaderFmt);
+        } else {
+            mTextureView.queueRawHardwareBuffer(hb, img.getWidth(), img.getHeight(), shaderFmt);
+        }
+        return true;
     }
 
     private float rawVfWhiteLevel() {
@@ -1247,7 +1269,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             String key = rawVfKey(mTargetFormat, w, h);
             long now = SystemClock.elapsedRealtime();
             boolean newLens = mRawVfParams == null || !key.equals(mRawVfParamsKey);
-            if (!newLens && now - mRawVfParamsRefreshMs < 150) return;
+            if (!newLens && now - mRawVfParamsRefreshMs < 300) return;
             // Steady state: skip the (solver-heavy) refresh entirely when the
             // color inputs are unchanged since the last snapshot.
             long sig = rawVfParamsSignature(res);
@@ -1282,7 +1304,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             android.util.Rational[] nn = res.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
             if (nn != null) {
                 for (android.util.Rational r : nn) {
-                    h = mix64(h, r == null ? 0 : r.getNumerator());
+                    // Quantized: per-frame HAL neutral micro-jitter must not
+                    // refresh the CCM snapshot (visible tone pumping).
+                    h = mix64(h, r == null ? 0 : (r.getNumerator() >> 4));
                     h = mix64(h, r == null ? 0 : r.getDenominator());
                 }
             }
@@ -1432,13 +1456,23 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                     mRawVfCurveInit = true;
                 } else {
                     for (int i = 0; i < 1024; i++) {
-                        mRawVfCurveSmooth[i] += (r.curve[i] - mRawVfCurveSmooth[i]) * 0.35f;
+                        mRawVfCurveSmooth[i] += (r.curve[i] - mRawVfCurveSmooth[i]) * 0.2f;
                     }
-                    mRawVfAwpSmooth += (awpTarget - mRawVfAwpSmooth) * 0.35f;
+                    mRawVfAwpSmooth += (awpTarget - mRawVfAwpSmooth) * 0.2f;
+                }
+                // EMA the black offsets too: raw per-eval values alternate
+                // with estimator noise (visible as shadow pumping).
+                if (mRawVfBlackAdjSmooth == null || r.blackAdjRaw == null
+                        || r.blackAdjRaw.length != mRawVfBlackAdjSmooth.length) {
+                    mRawVfBlackAdjSmooth = r.blackAdjRaw != null ? r.blackAdjRaw.clone() : null;
+                } else {
+                    for (int i = 0; i < r.blackAdjRaw.length; i++) {
+                        mRawVfBlackAdjSmooth[i] += (r.blackAdjRaw[i] - mRawVfBlackAdjSmooth[i]) * 0.3f;
+                    }
                 }
                 if (mTextureView != null) {
                     mTextureView.setRawHwExposureCurve(mRawVfCurveSmooth.clone(), mRawVfAwpSmooth,
-                            r.blackAdjRaw);
+                            mRawVfBlackAdjSmooth);
                 }
             } catch (Exception e) {
                 Log.w(TAG, "RawVf exposure curve failed", e);
@@ -3041,7 +3075,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             matrix.postRotate(180, centerX, centerY);
         }*/
         //mTextureView.setTransform(matrix);
-        mTextureView.setOrientation(mSensorOrientation+90);
+        // GL-era callers passed sensor+90 for the old renderer's convention;
+        // the Vulkan HAL presenter interprets this as the sensor orientation
+        // in degrees, so pass it unmodified.
+        mTextureView.setOrientation(mSensorOrientation);
         updatePreviewMirror();
     }
 
@@ -4003,6 +4040,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             mImageReaderPreview.close();
 
         int previewReaderFmt = vulkanHal ? ImageFormat.YUV_420_888 : mPreviewTargetFormat;
+        mPreviewReaderForVulkanHal = vulkanHal;
         mImageReaderPreview = ImageReader.newInstance(preview.getWidth(), preview.getHeight(), previewReaderFmt, maxjpg);
         mImageReaderPreview.setOnImageAvailableListener(mOnYuvImageAvailableListener, mBackgroundHandler);
             mBufferSize = getPreviewOutputSize(getSafeDisplay(),characteristics,PhotonCamera.getSettings().selectedMode);
@@ -4050,6 +4088,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         // coordinate.
         int displayRotation = PhotonCamera.getGravity().getRotation();
         mSensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
+        if (mTextureView != null) mTextureView.setOrientation(mSensorOrientation);
         populateFpsRanges(characteristics);
 
         /*boolean swappedDimensions = false;
@@ -4201,7 +4240,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
      *  holder (direct) surface. */
     private Surface halSessionSurface() {
         if (!mForceDirectHal && mTextureView != null && mTextureView.isVulkanHalReady()
-                && mImageReaderPreview != null) {
+                && mPreviewReaderForVulkanHal && mImageReaderPreview != null) {
             return mImageReaderPreview.getSurface();
         }
         return mTextureView != null ? mTextureView.getHolder().getSurface() : null;
@@ -4232,13 +4271,26 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             Log.d(TAG, "previewSize:" + mPreviewSize);
             Log.d(TAG, "ID:" + PhotonCamera.getSettings().mCameraID + " deviceID:" + mCameraDevice.getId() + " logicalID:" + logicalID + " physicalID:" + physicalID);
 
-            // HAL surface geometry mirrors the legacy SurfaceTexture default
-            // buffer size (swapped) so HAL sensor-mode selection is unchanged.
-            try {
-                mTextureView.getHolder().setFixedSize(mBufferSize.getHeight(), mBufferSize.getWidth());
-            } catch (Exception ignored) {}
             // This is the output Surface we need to start preview.
             surface = halSessionSurface();
+            // Direct-HAL tier: the holder surface is HAL-presented (Vulkan
+            // not presenting RAW or HAL frames into it), so the surface
+            // must be frame-sized (no full-bleed stretch) and keeps the
+            // legacy swapped fixed buffer size for HAL sensor-mode
+            // selection. When Vulkan owns presentation, setFixedSize would
+            // poison the swapchain extent (caps.currentExtent follows the
+            // fixed size), stretching the presented frame, so it is skipped.
+            boolean holderIsHalTarget = surface != null && mTextureView != null
+                    && surface == mTextureView.getHolder().getSurface();
+            boolean vulkanPresenting = mTextureView != null && mTextureView.isVulkanNativeReady()
+                    && (isRawViewfinderActive() || mTextureView.isVulkanHalActive());
+            boolean directHal = holderIsHalTarget && !vulkanPresenting;
+            if (mTextureView != null) mTextureView.setDirectHalTier(directHal);
+            if (directHal) {
+                try {
+                    mTextureView.getHolder().setFixedSize(mBufferSize.getHeight(), mBufferSize.getWidth());
+                } catch (Exception ignored) {}
+            }
             // We set up a CaptureRequest.Builder with the output Surface.
             setCaptureRequestBuilder();
 

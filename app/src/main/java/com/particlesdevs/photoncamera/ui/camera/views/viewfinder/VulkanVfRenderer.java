@@ -114,6 +114,7 @@ public final class VulkanVfRenderer {
     private boolean mCurveValid;
     private float[] mPendingLlfLut;
     private float[] mUploadedLlfLut;
+    private float[] mUploadedCurve;
     private boolean mLlfLutValid;
 
     // LLF / denoise (blit + pyramid)
@@ -234,6 +235,7 @@ public final class VulkanVfRenderer {
 
     void onSurfaceChanged(int w, int h) {
         mHandler.post(() -> {
+            if (w != mSurfW || h != mSurfH) mBlurValid = false;
             mSurfW = w; mSurfH = h;
             if (mSwapchainReady && mHandle != 0 && mSurface != null) {
                 mSwapchainReady = nativeSetWindow(mHandle, mSurface, w, h);
@@ -273,7 +275,7 @@ public final class VulkanVfRenderer {
         });
     }
 
-    private long mHandle;
+    private volatile long mHandle;
 
     private void ensureNative() {
         if (mNativeTried) return;
@@ -309,6 +311,10 @@ public final class VulkanVfRenderer {
 
     boolean isVulkanHalReady() {
         return mHalReady;
+    }
+
+    boolean isNativeReady() {
+        return mHandle != 0;
     }
 
     boolean isVulkanHalActive() {
@@ -549,6 +555,11 @@ public final class VulkanVfRenderer {
 
     void setSharpRect(android.graphics.Rect rect) {
         postSetter(() -> {
+            boolean changed = (rect == null) == mSharpRectSet;
+            if (!changed && rect != null) {
+                changed = rect.left != mSharpX || rect.top != mSharpY
+                        || rect.width() != mSharpW || rect.height() != mSharpH;
+            }
             if (rect == null) {
                 mSharpRectSet = false;
             } else {
@@ -558,6 +569,7 @@ public final class VulkanVfRenderer {
                 mSharpH = Math.max(1, rect.height());
                 mSharpRectSet = true;
             }
+            if (changed) mBlurValid = false;
             mDirty = true;
         });
     }
@@ -583,6 +595,53 @@ public final class VulkanVfRenderer {
             mDirty = true;
             requestFrame();
         });
+    }
+
+    // Deferred-close ownership for RAW Images: the caller must not close
+    // the Image until the GPU has finished sampling it (closing releases
+    // the BufferQueue slot and the HAL may overwrite the buffer mid-read,
+    // tearing frames). Images retire 3 presented frames after consumption
+    // (past their slot fence wait).
+    private android.media.Image mPendingRawImg;
+    private final java.util.ArrayDeque<Object[]> mRetireRawImages = new java.util.ArrayDeque<>();
+    private long mPresentCount;
+
+    private static void closeImageQuietly(android.media.Image img) {
+        if (img == null) return;
+        try { img.close(); } catch (Throwable ignored) {}
+    }
+
+    void queueRawImage(android.media.Image img, int width, int height, int shaderFmt) {
+        mHandler.post(() -> {
+            if (mSettleTracking && !mSettleCounter.onFrame()) {
+                closeImageQuietly(img);
+                return;
+            }
+            if (mSettleTracking) finishSettleLocked();
+            HardwareBuffer hb = null;
+            try { hb = img.getHardwareBuffer(); } catch (Throwable ignored) {}
+            if (hb == null) { closeImageQuietly(img); return; }
+            if (mPendingRawImg != null) closeImageQuietly(mPendingRawImg);
+            if (mPendingRawHb != null) closeQuietly(mPendingRawHb);
+            mPendingRawImg = img;
+            mPendingRawHb = hb;
+            mPendingRawW = width; mPendingRawH = height; mPendingRawFmt = shaderFmt;
+            mLastRawW = width; mLastRawH = height;
+            mDirty = true;
+            requestFrame();
+        });
+    }
+
+    private void retireRawImages() {
+        while (!mRetireRawImages.isEmpty()) {
+            Object[] e = mRetireRawImages.peekFirst();
+            if ((Long) e[1] + 3 <= mPresentCount) {
+                mRetireRawImages.pollFirst();
+                closeImageQuietly((android.media.Image) e[0]);
+            } else {
+                break;
+            }
+        }
     }
 
     void queueRawHardwareBuffer(HardwareBuffer hb, int width, int height, int shaderFmt) {
@@ -736,12 +795,28 @@ public final class VulkanVfRenderer {
         if (mPendingCurve != null) {
             float[] curve = mPendingCurve;
             mPendingCurve = null;
-            byte[] rgba = new byte[1024 * 4];
-            for (int i = 0; i < 1024; i++) {
-                byte v = (byte) Math.round(Math.max(0f, Math.min(1f, curve[i])) * 255f);
-                rgba[i * 4] = v; rgba[i * 4 + 1] = v; rgba[i * 4 + 2] = v; rgba[i * 4 + 3] = (byte) 255;
+            boolean curveUnchanged = false;
+            if (mUploadedCurve != null && mUploadedCurve.length == curve.length) {
+                double maxDiff = 0;
+                for (int i = 0; i < curve.length; i++) {
+                    double d = Math.abs(curve[i] - mUploadedCurve[i]);
+                    if (d > maxDiff) maxDiff = d;
+                }
+                // Sub-LSB curve changes are invisible; skipping the upload
+                // avoids a synchronous fence wait on the render thread.
+                curveUnchanged = maxDiff < 0.004;
             }
-            mCurveValid = nativeUploadCurve(mHandle, rgba);
+            if (curveUnchanged) {
+                mCurveValid = true;
+            } else {
+                mUploadedCurve = curve;
+                byte[] rgba = new byte[1024 * 4];
+                for (int i = 0; i < 1024; i++) {
+                    byte v = (byte) Math.round(Math.max(0f, Math.min(1f, curve[i])) * 255f);
+                    rgba[i * 4] = v; rgba[i * 4 + 1] = v; rgba[i * 4 + 2] = v; rgba[i * 4 + 3] = (byte) 255;
+                }
+                mCurveValid = nativeUploadCurve(mHandle, rgba);
+            }
         }
         if (mPendingLlfLut != null) {
             float[] lut = mPendingLlfLut;
@@ -753,24 +828,30 @@ public final class VulkanVfRenderer {
 
     private void adaptRenderScale(double avgMs) {
         float ceil = rawHwScaleCeiling();
+        float prevScale = mRenderScale;
+        boolean prevHalf = mHalfStart;
         if (avgMs > 22.0) {
             mFastWindows = 0;
             float floor = Math.min(0.5f, ceil);
-            if (++mSlowWindows >= 2 && mRenderScale > floor) {
-                mRenderScale = Math.max(floor, mRenderScale * 0.75f);
+            if (++mSlowWindows >= 3 && mRenderScale > floor) {
+                mRenderScale = Math.max(floor, mRenderScale * 0.85f);
                 mSlowWindows = 0;
                 if (mRenderScale <= 0.75f) mHalfStart = true;
             }
         } else if (avgMs < 11.0) {
             mSlowWindows = 0;
-            if (++mFastWindows >= 10 && mRenderScale < ceil) {
-                mRenderScale = Math.min(ceil, mRenderScale * 1.25f);
+            if (++mFastWindows >= 16 && mRenderScale < ceil) {
+                mRenderScale = Math.min(ceil, mRenderScale * 1.15f);
                 mFastWindows = 0;
                 if (mRenderScale >= ceil) mHalfStart = false;
             }
         } else {
             mSlowWindows = 0;
             mFastWindows = 0;
+        }
+        if (mRenderScale != prevScale || mHalfStart != prevHalf) {
+            Log.i(TAG, "renderScale " + prevScale + " -> " + mRenderScale + " half=" + mHalfStart
+                    + " avgMs=" + avgMs + " ceil=" + ceil);
         }
     }
 
@@ -817,6 +898,10 @@ public final class VulkanVfRenderer {
             mPendingRawHb = null;
             boolean ok = nativeQueueRawFrame(mHandle, hb, mPendingRawW, mPendingRawH, mPendingRawFmt);
             closeQuietly(hb);
+            if (mPendingRawImg != null) {
+                mRetireRawImages.addLast(new Object[]{mPendingRawImg, mPresentCount});
+                mPendingRawImg = null;
+            }
             if (ok) {
                 consumedNew = true;
                 mRawFailCount = 0;
@@ -905,7 +990,10 @@ public final class VulkanVfRenderer {
         final boolean pyramidStale = !mPyramidValid || mBuiltContentVersion != mContentVersion
                 || mBuiltHalfStart != mHalfStart || mBuiltBaseW != baseW || mBuiltBaseH != baseH;
         final boolean llfUsable = mLlfEnabled && mLlfLutValid && mLlfLevelCount > 0;
-        final boolean needPyramid = llfUsable && pyramidStale && mMode == 1 && mHasRawOnce;
+        // Always rebuild when presenting: reusing a stale pyramid against
+        // recomputed fused content (config-dirty presents) made the LLF
+        // gain alternate frame-to-frame (visible highlight flicker).
+        final boolean needPyramid = llfUsable && mMode == 1 && mHasRawOnce;
 
         boolean anyPanel = false;
         float panelBlurRadius = mEdgeBlurRadiusPx;
@@ -930,8 +1018,8 @@ public final class VulkanVfRenderer {
             float[] f = mFusedFloats;
             Arrays.fill(f, 0f);
             f[0] = mLastRawW; f[1] = mLastRawH;
-            f[2] = mPendingRawFmt == 2 ? mLastRawW : mLastRawW * 1.25f; f[3] = mLastRawH;
-            f[4] = mBlack4[0]; f[5] = mBlack4[1]; f[6] = mBlack4[2]; f[7] = mBlack4[3];
+            f[4] = mPendingRawFmt == 2 ? mLastRawW : mLastRawW * 1.25f; f[5] = mLastRawH;
+            f[8] = mBlack4[0]; f[9] = mBlack4[1]; f[10] = mBlack4[2]; f[11] = mBlack4[3];
             // CCM columns (column-major input).
             f[12] = mCcm[0]; f[13] = mCcm[1]; f[14] = mCcm[2];
             f[16] = mCcm[3]; f[17] = mCcm[4]; f[18] = mCcm[5];
@@ -1013,7 +1101,9 @@ public final class VulkanVfRenderer {
         mConfigDirty = false;
         mBlitDirty = false;
         mDirty = false;
-        if (submitNs >= 0) {
+        if (submitNs > 0) {
+            mPresentCount++;
+            retireRawImages();
             if (needPyramid) {
                 mPyramidValid = true;
                 mBuiltContentVersion = mContentVersion;

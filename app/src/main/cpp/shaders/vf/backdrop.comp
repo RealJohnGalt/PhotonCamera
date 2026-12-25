@@ -36,6 +36,8 @@ void main() {
     } else if (p.x > rectMax.x) {
         samplePos.x = p.x + rectMax.x - size.x;
     }
+    // Blur FBO is view-sized with the sharp image placed at the sharp rect
+    // (GL-faithful): sample in view uv clamped to the rect.
     vec2 uv = clamp(samplePos / size, rectMin / size, rectMax / size);
     vec3 blurred = textureLod(uBlur, uv, 0.0).rgb;
     imageStore(uOut, id, vec4(mix(blurred, P.scrimColor.rgb, P.viewSize.w), 1.0));

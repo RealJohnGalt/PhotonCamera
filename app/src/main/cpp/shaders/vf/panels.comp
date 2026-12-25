@@ -80,6 +80,7 @@ void main() {
         float dist = panelDist(i, fragCoord);
         float mask = 1.0 - smoothstep(-1.0, 1.0, dist);
         if (mask <= 0.001) continue;
+        // View-normalized uv clamped to the sharp rect (GL-faithful).
         vec2 uv = clamp(fragCoord / Pn.viewSize.xy, Pn.sampleMinMax.xy, Pn.sampleMinMax.zw);
         vec3 blurred = textureLod(uBlur, uv, 0.0).rgb;
         acc = mix(acc, blurred, mask * Pn.misc[i].z);
