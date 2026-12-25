@@ -953,7 +953,7 @@ public final class VulkanVfRenderer {
 
         final boolean configDirty = mConfigDirty;
         final boolean linearDue = mMode == 1 && mLinearCb != null && mToneModel != 0 && mHasRawOnce
-                && (System.currentTimeMillis() - mLastLinearMs > 100);
+                && (System.currentTimeMillis() - mLastLinearMs > 200);
         final boolean snapshotWantedNow = mSnapshotWanted;
         final boolean analysisWanted = mPendingAnalysisCb != null;
         if (!consumedNew && !configDirty && !linearDue && !snapshotWantedNow && !analysisWanted

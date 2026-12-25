@@ -21,6 +21,17 @@ void main() {
     vec2 rectMin = P.sharpOrigin.xy;
     vec2 rectMax = P.sharpOrigin.xy + P.sharpOrigin.zw;
     vec2 p = fragCoord;
+    // Early-out inside the sharp rect (blit overwrites it): skip the write
+    // except in corner-radius cutouts, which must show the backdrop.
+    if (p.x >= rectMin.x && p.x <= rectMax.x && p.y >= rectMin.y && p.y <= rectMax.y) {
+        float r = P.viewSize.z;
+        if (r <= 0.0) return;
+        bool inCorner = (abs(p.x - rectMin.x) < r && abs(p.y - rectMin.y) < r)
+            || (abs(p.x - rectMax.x) < r && abs(p.y - rectMin.y) < r)
+            || (abs(p.x - rectMin.x) < r && abs(p.y - rectMax.y) < r)
+            || (abs(p.x - rectMax.x) < r && abs(p.y - rectMax.y) < r);
+        if (!inCorner) return;
+    }
     vec2 samplePos = p;
     float r = P.viewSize.z;
     bool nearTop = p.y > rectMax.y - r;

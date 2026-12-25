@@ -77,6 +77,13 @@ void main() {
     for (int i = 0; i < 8; i++) {
         if (i >= Pn.panelCount) break;
         if (Pn.dome[i].z < 0.5) continue;
+        // Conservative AABB reject (rotation-invariant bound): most pixels
+        // are outside every panel and skip the SDF entirely.
+        {
+            vec2 cHalf = Pn.centerHalf[i].zw;
+            float bound = length(cHalf) + Pn.misc[i].y + Pn.dome[i].x + 2.0;
+            if (length(fragCoord - Pn.centerHalf[i].xy) > bound) continue;
+        }
         float dist = panelDist(i, fragCoord);
         float mask = 1.0 - smoothstep(-1.0, 1.0, dist);
         if (mask <= 0.001) continue;
