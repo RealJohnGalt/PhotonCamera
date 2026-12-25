@@ -136,6 +136,8 @@ public final class VulkanVfRenderer {
 
     // Governor (render scale ceiling = user slider ∩ ISO cap)
     private float mRenderScale = 1f;
+    private float mScaleCeilTarget = 1f;
+    private long mLastSlewMs;
     private float mUserScaleMax = 1f;
     private float mIsoScaleCap = 1f;
     private int mSlowWindows, mFastWindows;
@@ -462,9 +464,7 @@ public final class VulkanVfRenderer {
         postSetter(() -> {
             float v = Math.max(0.4f, Math.min(1f, frac));
             mUserScaleMax = v;
-            float ceil = rawHwScaleCeiling();
-            if (mRenderScale > ceil) mRenderScale = ceil;
-            if (ceil >= 1f) mHalfStart = false;
+            mScaleCeilTarget = rawHwScaleCeiling();
         });
     }
 
@@ -472,9 +472,7 @@ public final class VulkanVfRenderer {
         postSetter(() -> {
             float v = Math.max(0.4f, Math.min(1f, frac));
             mIsoScaleCap = v;
-            float ceil = rawHwScaleCeiling();
-            if (mRenderScale > ceil) mRenderScale = ceil;
-            if (ceil >= 1f) mHalfStart = false;
+            mScaleCeilTarget = rawHwScaleCeiling();
         });
     }
 
@@ -990,6 +988,16 @@ public final class VulkanVfRenderer {
         final int sharpW = mSharpRectSet ? Math.max(1, mSharpW) : viewW;
         final int sharpH = mSharpRectSet ? Math.max(1, mSharpH) : viewH;
         final int sharpBottomGL = viewH - (sharpTop + sharpH);
+        // Slew toward the ceiling instead of instant-clamping: ISO-cap
+        // band crossings mid-pan then ease over ~1s instead of stepping.
+        {
+            long nowMsSlew = System.currentTimeMillis();
+            if (mRenderScale > mScaleCeilTarget) {
+                float maxDrop = 0.4f * Math.max(0, nowMsSlew - mLastSlewMs) / 1000f;
+                mRenderScale = Math.max(mScaleCeilTarget, mRenderScale - Math.max(maxDrop, 0.002f));
+            }
+            mLastSlewMs = nowMsSlew;
+        }
         final float scale = Math.max(0.25f, Math.min(1f, mRenderScale));
         final int fusedW = Math.max(2, Math.round(sharpW * scale));
         final int fusedH = Math.max(2, Math.round(sharpH * scale));

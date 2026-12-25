@@ -134,6 +134,8 @@ struct Renderer {
     VkDescriptorPool persistPools[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkDescriptorSet fusedSets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkDescriptorSet blitSets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkDescriptorSet halSets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkImageView lastHalViews[2][3] = {};
     VkImageView lastFusedViews[2][6] = {};
     VkImageView lastBlitViews[2][6] = {};
     // Persistent descriptor-set cache (pyramid/blur/backdrop/panels):
@@ -530,6 +532,8 @@ bool Renderer::initDevice() {
         vkAllocateDescriptorSets(device, &sai, &fusedSets[i]);
         layouts[0] = blitSetLayout;
         vkAllocateDescriptorSets(device, &sai, &blitSets[i]);
+        layouts[0] = halSetLayout;
+        vkAllocateDescriptorSets(device, &sai, &halSets[i]);
         if (fusedSets[i] && fusedUbo[i].buf) {
             VkDescriptorBufferInfo uboInfo{fusedUbo[i].buf, 0, 512};
             VkWriteDescriptorSet wu{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -590,6 +594,7 @@ bool Renderer::buildPipelines() {
     VkPushConstantRange push48{VK_SHADER_STAGE_COMPUTE_BIT, 0, 48};
     VkPushConstantRange push32{VK_SHADER_STAGE_COMPUTE_BIT, 0, 32};
     VkPushConstantRange push112{VK_SHADER_STAGE_COMPUTE_BIT, 0, 112};
+    VkPushConstantRange push64{VK_SHADER_STAGE_COMPUTE_BIT, 0, 64};
     VkPushConstantRange none{0, 0, 0};
 
     auto fusedBindings = std::vector<VkDescriptorSetLayoutBinding>{B(0, SI), B(1, SI), B(2, SI), B(3, SI), B(4, SI), B(5, ST), B(6, UB)};
@@ -603,7 +608,7 @@ bool Renderer::buildPipelines() {
     if (!createLayout({B(0, SI), B(1, ST), B(2, UB)}, push16, panelsLayout, panelsSetLayout)) return false;
     if (!createLayout({B(0, SI), B(1, SI), B(2, SI), B(3, SI), B(4, SI), B(5, ST), B(6, UB), B(7, ST), B(8, UB)}, none, fusedDualLayout, fusedDualSetLayout)) return false;
     if (!createLayout({B(0, SI), B(1, ST)}, push48, blurLayout, blurSetLayout)) return false;
-    if (!createLayout({B(0, SI), B(1, ST)}, push48, backdropLayout, backdropSetLayout)) return false;
+    if (!createLayout({B(0, SI), B(1, ST)}, push64, backdropLayout, backdropSetLayout)) return false;
     if (!createLayout({B(0, SI), B(1, SI), B(2, ST)}, push32, halLayout, halSetLayout)) return false;
 
     auto createPipe = [&](VkPipelineLayout layout, const unsigned char* code, int size, VkPipeline& out) {
@@ -1971,12 +1976,24 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
                 if (r->ensureImage(r->halIntermediate, VK_FORMAT_R8G8B8A8_UNORM, (uint32_t)sharpW, (uint32_t)sharpH,
                                    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
                     toGeneral(r->halIntermediate);
-                    VkDescriptorSet set = r->allocSet(r->pools[slot], r->halSetLayout);
                     bool manualYuv = halImp->plane0View != VK_NULL_HANDLE && halImp->plane1View != VK_NULL_HANDLE;
-                    writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, manualYuv ? halImp->plane0View : halImp->view,
-                               (!manualYuv && halImp->ycbcrSampler) ? halImp->ycbcrSampler : r->linearSampler);
-                    writeImage(set, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, manualYuv ? halImp->plane1View : halImp->view, r->linearSampler);
-                    writeImage(set, 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, r->halIntermediate.view, VK_NULL_HANDLE);
+                    VkDescriptorSet set;
+                    if (r->halSets[slot]) {
+                        set = r->halSets[slot];
+                        auto wr = [&](uint32_t b, VkImageView v, VkSampler samp, VkDescriptorType t) {
+                            if (r->lastHalViews[slot][b] != v) { writeImage(set, b, t, v, samp); r->lastHalViews[slot][b] = v; }
+                        };
+                        wr(0, manualYuv ? halImp->plane0View : halImp->view,
+                           (!manualYuv && halImp->ycbcrSampler) ? halImp->ycbcrSampler : r->linearSampler, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+                        wr(1, manualYuv ? halImp->plane1View : halImp->view, r->linearSampler, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+                        wr(2, r->halIntermediate.view, VK_NULL_HANDLE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+                    } else {
+                        set = r->allocSet(r->pools[slot], r->halSetLayout);
+                        writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, manualYuv ? halImp->plane0View : halImp->view,
+                                   (!manualYuv && halImp->ycbcrSampler) ? halImp->ycbcrSampler : r->linearSampler);
+                        writeImage(set, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, manualYuv ? halImp->plane1View : halImp->view, r->linearSampler);
+                        writeImage(set, 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, r->halIntermediate.view, VK_NULL_HANDLE);
+                    }
                     struct HalPush { float srcW, srcH, mirror, manual; int32_t rot[4]; } push{(float)pw, (float)ph, ff[7], manualYuv ? 1.f : 0.f, {(int32_t)(ff[6] + 0.5f), 0, 0, 0}};
                     dispatch(r->halPipe, r->halLayout, set, &push, sizeof(push), (uint32_t)sharpW, (uint32_t)sharpH);
                     imgBarrierRead(r->halIntermediate.image);
@@ -2134,11 +2151,42 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_VulkanVfRenderer_
             VkDescriptorSet set = pe ? pe->set : r->allocSet(r->pools[slot], r->backdropSetLayout);
             if (pe) { wrE(pe, 0, r->blurB.view, r->linearSampler, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER); wrE(pe, 1, swapView, VK_NULL_HANDLE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE); }
             else { writeImage(set, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, r->blurB.view, r->linearSampler); writeImage(set, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, swapView, VK_NULL_HANDLE); }
-            struct BdPush { float viewW, viewH, corner, scrimA; float originX, originY, sizeW, sizeH; float scrR, scrG, scrB, pad; } push{
+            struct BdPush { float viewW, viewH, corner, scrimA; float originX, originY, sizeW, sizeH; float scrR, scrG, scrB, pad; float dispX, dispY, d1, d2; } basePush{
                     (float)viewW, (float)viewH, r->blitPush[0], ff[5],
                     (float)sharpLeft, (float)sharpBottomGL, (float)sharpW, (float)sharpH,
-                    ff[2], ff[3], ff[4], 0.f};
-            dispatch(r->backdropPipe, r->backdropLayout, set, &push, sizeof(push), r->swapW, r->swapH);
+                    ff[2], ff[3], ff[4], 0.f, 0.f, 0.f, 0.f, 0.f};
+            // Strip dispatches: only the bands + corner squares, instead of
+            // a full-screen launch with per-pixel early-outs.
+            {
+                int32_t rX = sharpLeft;
+                int32_t rTop = viewH - (sharpBottomGL + sharpH);
+                int32_t rBot = rTop + sharpH;
+                int32_t rRight = rX + sharpW;
+                int32_t cr = (int32_t)std::lround(r->blitPush[0]); // corner radius px (GL coords, same in image space)
+                struct Rect { int32_t x, y, w, h; };
+                Rect strips[8];
+                int ns = 0;
+                strips[ns++] = {0, 0, viewW, std::max(0, rTop)};
+                strips[ns++] = {0, rBot, viewW, std::max(0, viewH - rBot)};
+                strips[ns++] = {0, rTop, std::max(0, rX), sharpH};
+                strips[ns++] = {rRight, rTop, std::max(0, viewW - rRight), sharpH};
+                if (cr > 0) {
+                    strips[ns++] = {rX, rTop, cr, cr};
+                    strips[ns++] = {std::max(0, rRight - cr), rTop, cr, cr};
+                    strips[ns++] = {rX, std::max(0, rBot - cr), cr, cr};
+                    strips[ns++] = {std::max(0, rRight - cr), std::max(0, rBot - cr), cr, cr};
+                }
+                for (int si = 0; si < ns; si++) {
+                    auto& sr = strips[si];
+                    int32_t cx = std::max(0, sr.x), cy = std::max(0, sr.y);
+                    int32_t cw = std::min(sr.w, viewW - cx), ch = std::min(sr.h, viewH - cy);
+                    if (cw <= 0 || ch <= 0) continue;
+                    BdPush push = basePush;
+                    push.dispX = (float)cx;
+                    push.dispY = (float)cy;
+                    dispatch(r->backdropPipe, r->backdropLayout, set, &push, sizeof(push), (uint32_t)cw, (uint32_t)ch);
+                }
+            }
             imgBarrier(swapImg);
         } else {
             // No backdrop: clear the letterbox area black before compositing.

@@ -11,9 +11,10 @@ layout(push_constant) uniform Push {
     vec4 viewSize;      // xy: surface size, z: cornerRadius, w: scrimAlpha
     vec4 sharpOrigin;   // xy: sharp origin (GL bottom-origin), zw: size
     vec4 scrimColor;    // rgb
+    vec4 dispOrigin;    // xy: dispatch origin (image texels)
 } P;
 void main() {
-    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy) + ivec2(P.dispOrigin.xy);
     ivec2 outSize = imageSize(uOut);
     if (id.x >= outSize.x || id.y >= outSize.y) return;
     vec2 size = P.viewSize.xy;
