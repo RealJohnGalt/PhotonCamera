@@ -29,6 +29,31 @@ public class RAW16Saver extends DefaultSaver{
                 }
                 break;
             default:
+                // Parallel arrival copy: the ImageReader listener thread
+                // must not serialize copy+pack against HAL delivery and
+                // capture callbacks (one slow thread stalls the whole
+                // pipeline at large frame counts / full-res quad). Copy
+                // and pack on the bounded ZSL copy pool; the saver owns
+                // the Image until the task closes it. Frames may land in
+                // IMAGE_BUFFER out of order — downstream sorts by
+                // timestamp and pairs gyro/exposures by timestamp.
+                if (PhotonCamera.getSettings().getActiveFrameCount() > 1) {
+                    CaptureController.ZSL_COPY_POOL.execute(() -> {
+                        try {
+                            ImageFrame arrived = getFrame(image);
+                            packBurstAtArrival(arrived);
+                            if (arrived != null) {
+                                synchronized (IMAGE_BUFFER) {
+                                    IMAGE_BUFFER.add(arrived);
+                                }
+                            }
+                        } finally {
+                            image.close();
+                            bufferLock = false;
+                        }
+                    });
+                    break;
+                }
                 Log.d(TAG, "start buffer size:" + IMAGE_BUFFER.size());
                 try {
                     int white = PhotonCamera.getSettings().getActiveFrameCount() > 1
