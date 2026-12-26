@@ -3017,8 +3017,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             // otherwise VF and saved selfie disagree on the front camera.
             // Tunable checkboxes are stored as ints (0/1), so a typed
             // getBoolean throws ClassCast and silently reads false here.
+            Object v = null;
             try {
-                Object v = PhotonCamera.getSettingsManagerStatic().getDefaultPreferences()
+                v = PhotonCamera.getSettingsManagerStatic().getDefaultPreferences()
                         .getAll().get("pref_tunable_parameters_disablemirror");
                 boolean disableMirror = false;
                 if (v instanceof Boolean) disableMirror = (Boolean) v;
@@ -4374,6 +4375,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                     // selfie VF after reopening on the front camera).
                     if (mTextureView != null) {
                         try { mTextureView.setOrientation(mSensorOrientation + 90); } catch (Throwable ignored) {}
+                        // Re-read mirror pref on every configure (settings
+                        // toggles apply without a lens switch).
+                        try { updatePreviewMirror(); } catch (Throwable ignored) {}
                     }
                     // When the session is ready, we start displaying the preview.
                     mCaptureSession = cameraCaptureSession;
@@ -8502,6 +8506,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     }
     public void resumeCamera() {
         isCameraResumed = true;
+        // Settings toggles (e.g. disable-front-mirror) must take effect on
+        // return even when the camera session survived backgrounding.
+        try { updatePreviewMirror(); } catch (Throwable ignored) {}
         // Fresh start after backgrounding: drop any switch queued before pause.
         lensSwitchScheduler.cancel();
         cycleStartScheduled = false;
