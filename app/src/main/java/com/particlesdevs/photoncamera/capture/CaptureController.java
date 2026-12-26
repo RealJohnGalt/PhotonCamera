@@ -489,6 +489,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
      * raw frames are captured on press at the capped rate instead.
      */
     private volatile boolean mZslOnDemandBurst = false;
+    private int mConfigureRetryCount;
     private volatile int mZslOnDemandTarget = 0;
     private volatile int mZslOnDemandResultCount = 0;
     private volatile int mZslOnDemandBurstId = 0;
@@ -3064,12 +3065,44 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         updatePreviewMirror();
     }
 
+    private String mFrontPhysicalId;
+    private boolean mFrontPhysicalIdProbed;
+
+    /** Cached scan for the front physical camera ID (characteristics timing
+     *  at flip can leave stale previous-lens values in mCameraCharacteristics). */
+    private String frontPhysicalId() {
+        if (!mFrontPhysicalIdProbed) {
+            mFrontPhysicalIdProbed = true;
+            try {
+                if (mCameraManager != null) {
+                    for (String id : mCameraManager.getCameraIdList()) {
+                        if (id.contains("-")) continue;
+                        CameraCharacteristics c = mCameraManager.getCameraCharacteristics(id);
+                        Integer lf = c.get(CameraCharacteristics.LENS_FACING);
+                        if (lf != null && lf == CameraCharacteristics.LENS_FACING_FRONT) {
+                            mFrontPhysicalId = id;
+                            break;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return mFrontPhysicalId;
+    }
+
     private void updatePreviewMirror() {
         if (mTextureView == null || mCameraCharacteristics == null) {
             return;
         }
-        Integer facing = mCameraCharacteristics.get(CameraCharacteristics.LENS_FACING);
-        boolean mirror = facing != null && facing == CameraCharacteristics.LENS_FACING_FRONT;
+        boolean mirror = false;
+        try {
+            String pid = getTunablePhysicalId();
+            mirror = pid != null && pid.equals(frontPhysicalId());
+        } catch (Throwable ignored) {}
+        if (!mirror) {
+            Integer facing = mCameraCharacteristics.get(CameraCharacteristics.LENS_FACING);
+            mirror = facing != null && facing == CameraCharacteristics.LENS_FACING_FRONT;
+        }
         if (mirror) {
             // Honor the Parameters "Disable front mirror" tunable in the
             // viewfinder too (stills already honor it via Parameters.mirror);
@@ -4353,6 +4386,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                         cameraCaptureSession.close();
                         return;
                     }
+                    mConfigureRetryCount = 0;
                     // When the session is ready, we start displaying the preview.
                     mCaptureSession = cameraCaptureSession;
                     armRawVfWatchdog();
@@ -4445,7 +4479,20 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                         @NonNull CameraCaptureSession cameraCaptureSession) {
                     Log.d(TAG, "CameraCaptureSession onConfigureFailed()");
                     runOnMain(() -> {
-                        if (recorderSurface == mVideoRecorderSurface) onPreviewConfigureFailed(sessionToken);
+                        if (recorderSurface == mVideoRecorderSurface) {
+                            onPreviewConfigureFailed(sessionToken);
+                        } else if (mConfigureRetryCount < 4 && mCameraDevice != null
+                                && sessionToken == openToken.get()) {
+                            // Transient HAL rejections (e.g. previous session still
+                            // closing during flip) recover on delayed retries.
+                            long[] retryDelaysMs = {300L, 800L, 1500L, 2500L};
+                            long delay = retryDelaysMs[Math.min(mConfigureRetryCount, retryDelaysMs.length - 1)];
+                            mConfigureRetryCount++;
+                            Log.d(TAG, "onConfigureFailed: retrying session creation (" + mConfigureRetryCount + " in " + delay + "ms)");
+                            if (mTextureView != null) {
+                                mTextureView.postDelayed(() -> createCameraPreviewSession(false), delay);
+                            }
+                        }
                     });
                 }
             };
@@ -6346,6 +6393,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
      */
     private boolean isActiveCameraFrontFacing() {
         try {
+            String pid = getTunablePhysicalId();
+            if (pid != null && pid.equals(frontPhysicalId())) return true;
             CameraCharacteristics chars = mCameraCharacteristics;
             if (chars == null && mCameraCharacteristicsMap != null) {
                 chars = mCameraCharacteristicsMap.get(physicalID);
