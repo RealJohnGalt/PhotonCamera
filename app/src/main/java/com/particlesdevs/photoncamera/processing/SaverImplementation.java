@@ -39,7 +39,9 @@ public class SaverImplementation {
         int offset = 0;
         int capacity = image.getPlanes()[0].getBuffer().capacity();
         int rowStride = image.getPlanes()[0].getRowStride();
-        int pixelStride = image.getPlanes()[0].getPixelStride();
+        // Some HAL/JPEG planes report pixelStride 0: never divide by it.
+        int pixelStride = Math.max(1, image.getPlanes()[0].getPixelStride());
+        if (rowStride <= 0) return null;
         if (image.getFormat() == ImageFormat.RAW10 || image.getFormat() == ImageFormat.RAW_SENSOR) {
             width = image.getWidth();
             height = image.getHeight();

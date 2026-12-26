@@ -510,6 +510,17 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
 //            msg.obj = reader;
 //            mImageSaver.processingHandler.sendMessage(msg);
             //processExecutor.execute(() -> mImageSaver.initProcess(reader));
+            // Metering must not touch the saver while a still is in flight:
+            // initProcess overwrites the saver's imageFormat from the
+            // metering frame, which then makes HdrxProcessor skip the
+            // still entirely. Drain one frame to keep the reader moving.
+            if (mStillCapturePending || isProcessing || isZslCapturing()) {
+                try {
+                    Image img = reader.acquireNextImage();
+                    if (img != null) img.close();
+                } catch (Exception ignored) {}
+                return;
+            }
             mImageSaver.initProcess(reader);
         }
     };

@@ -92,7 +92,14 @@ public class ImageSaver {
             Log.d(TAG,"Implementation:" + implementation);
             implementation.frameCount = desiredFrameCount;
             implementation.newBurst = newBurst;
-            implementation.addImage(mImage);
+            try {
+                implementation.addImage(mImage);
+            } catch (Throwable e) {
+                // A saver failure on the ImageReader listener thread must
+                // never kill the process (handler thread death = crash).
+                Log.e(TAG, "addImage failed: " + Log.getStackTraceString(e));
+                try { mImage.close(); } catch (Throwable ignored) {}
+            }
         } else {
             Image mImage;
             try {
