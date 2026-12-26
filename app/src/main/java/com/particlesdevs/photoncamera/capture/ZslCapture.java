@@ -73,15 +73,16 @@ final class ZslCapture {
         Image image;
         try {
             image = reader.acquireNextImage();
-        } catch (IllegalStateException unavailable) {
+        } catch (Throwable unavailable) {
             // Reader exhausted (ring + in-flight burst frames hit maxImages):
-            // evict the oldest buffered frame and retry once.
+            // evict the oldest buffered frame and retry once. Guarded with
+            // Throwable so the listener thread can never die on exhaustion.
             synchronized (images) {
                 if (!images.isEmpty()) images.removeFirst().close();
             }
             try {
                 image = reader.acquireNextImage();
-            } catch (IllegalStateException e) {
+            } catch (Throwable e) {
                 return;
             }
         }

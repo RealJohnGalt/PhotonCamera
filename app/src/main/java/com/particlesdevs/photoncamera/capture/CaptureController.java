@@ -525,7 +525,12 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             RawFrameCallback cb = mPendingRawMeteringCallback;
             if (cb != null) {
                 mPendingRawMeteringCallback = null;
-                Image img = reader.acquireNextImage();
+                Image img;
+                try {
+                    img = reader.acquireNextImage();
+                } catch (Throwable ignored) {
+                    return;
+                }
                 if (img != null) {
                     cb.onRawFrameAvailable(img, mPreviewCaptureResult);
                 }
@@ -540,7 +545,12 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             // for the HW viewfinder only when no still capture is in flight.
             if (isRawViewfinderActive() && !mStillCapturePending && !isProcessing
                     && mPendingRawMeteringCallback == null) {
-                Image vfImg = reader.acquireLatestImage();
+                Image vfImg;
+                try {
+                    vfImg = reader.acquireLatestImage();
+                } catch (Throwable ignored) {
+                    vfImg = null; // pool momentarily exhausted: skip this tick
+                }
                 if (vfImg != null) {
                     feedRawViewfinder(vfImg);
                     vfImg.close();
@@ -3995,10 +4005,14 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         int poolFrameCount = PhotonCamera.getSettings().getActiveFrameCount();
         int maxjpg = PhotonCamera.getSettings().selectedMode == CameraMode.RAWVIDEO
                 ? RAW_VIDEO_MAX_IMAGES : poolFrameCount + 10;
+        // ZSL ring holds Images open by design (plus up to 4 copy tasks
+        // during a shot): its GL-era depth (min(fc+3, 40)) is a floor here.
+        if (isZslMode()) maxjpg = Math.max(maxjpg,
+                Math.min(poolFrameCount + 3, 40));
         if (maxjpg < 8) maxjpg = 8;
         {
             long frameBytes = Math.max(1L, (long) target.getWidth() * target.getHeight() * 2L);
-            long budgetFrames = Math.max(8L, 900_000_000L / frameBytes);
+            long budgetFrames = Math.max(16L, 2_400_000_000L / frameBytes);
             if (maxjpg > budgetFrames) maxjpg = (int) Math.min(Integer.MAX_VALUE, budgetFrames);
         }
         Size aspect = getAspect(PhotonCamera.getSettings().selectedMode);
