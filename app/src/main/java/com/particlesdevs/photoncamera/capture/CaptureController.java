@@ -171,7 +171,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     private final ExecutorService processExecutor;
     // Bounded pool for the shutter-thread ZSL copy/pack loop: frames copy
     // concurrently into indexed slots, preserving burst order.
-    private static final ExecutorService ZSL_COPY_POOL = Executors.newFixedThreadPool(4, r -> {
+    public static final ExecutorService ZSL_COPY_POOL = Executors.newFixedThreadPool(4, r -> {
         Thread t = new Thread(r, "ZslCopy");
         t.setDaemon(true);
         return t;
@@ -3962,6 +3962,24 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             }
     });
     }
+    /** Creates an ImageReader, halving pool depth on allocation failure
+     *  (large RAW pools can exhaust gralloc on some sensors, e.g. front
+     *  full-res: 12 buffers x 64MB failed allocation -> dead session). */
+    private ImageReader createReaderWithRetry(int w, int h, int format, int depth, int usage) {
+        int d = depth;
+        while (true) {
+            try {
+                return usage != 0
+                        ? ImageReader.newInstance(w, h, format, d, usage)
+                        : ImageReader.newInstance(w, h, format, d);
+            } catch (Throwable e) {
+                Log.w(TAG, "ImageReader alloc failed " + w + "x" + h + " fmt=" + format + " depth=" + d + ", halving", e);
+                if (d <= 2) throw e instanceof RuntimeException ? (RuntimeException) e : new RuntimeException(e);
+                d = Math.max(2, d / 2);
+            }
+        }
+    }
+
     public void UpdateCameraCharacteristics(String cameraId) {
         if (isVideoLogicalActive() && mLogicalMemberPhysical != null
                 && !mLogicalMemberPhysical.isEmpty()) {
@@ -3999,17 +4017,25 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
 
         Size preview = getCameraOutputSize(map.getOutputSizes(mPreviewTargetFormat));
 
-        int maxjpg = 3;
-        // RAW video benefits from a deep buffer pool: the encoder holds a
-        // few Images between admission and encode completion, and a shallow
-        // reader starves the capture pipeline during encoder or file I/O stalls.
-        if (PhotonCamera.getSettings().selectedMode == CameraMode.RAWVIDEO)
-            maxjpg = RAW_VIDEO_MAX_IMAGES;
-        if (mTargetFormat == mPreviewTargetFormat && isDualSession)
-            maxjpg = PhotonCamera.getSettings().getActiveFrameCount() + 3;
-        if (isZslMode())
-            maxjpg = Math.min(PhotonCamera.getSettings().getActiveFrameCount() + 3, 40);
+        // Reader pool depth follows the active burst frame count for every
+        // stills mode: frames sit in the reader while the saver copies/packs
+        // them, so a pool shallower than the burst stalls the HAL
+        // mid-sequence and large frame counts never complete. Depth is
+        // byte-capped by the RAW target size so full-res quad pools stay
+        // within a sane gralloc budget; createReaderWithRetry halves
+        // further on allocation failure. RAW video keeps its
+        // encoder-oriented depth (the encoder holds Images between
+        // admission and encode completion).
         Size target = getCameraOutputSize(allTargets.toArray(new Size[0]), preview);
+        int poolFrameCount = PhotonCamera.getSettings().getActiveFrameCount();
+        int maxjpg = PhotonCamera.getSettings().selectedMode == CameraMode.RAWVIDEO
+                ? RAW_VIDEO_MAX_IMAGES : poolFrameCount + 10;
+        if (maxjpg < 8) maxjpg = 8;
+        {
+            long frameBytes = Math.max(1L, (long) target.getWidth() * target.getHeight() * 2L);
+            long budgetFrames = Math.max(8L, 900_000_000L / frameBytes);
+            if (maxjpg > budgetFrames) maxjpg = (int) Math.min(Integer.MAX_VALUE, budgetFrames);
+        }
         Size aspect = getAspect(PhotonCamera.getSettings().selectedMode);
         if(preview.getWidth() > preview.getHeight())
             preview = new Size(preview.getWidth(),preview.getWidth()*aspect.getWidth()/aspect.getHeight());
@@ -4019,7 +4045,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         if(mImageReaderPreview != null)
             mImageReaderPreview.close();
 
-        mImageReaderPreview = ImageReader.newInstance(preview.getWidth(), preview.getHeight(), mPreviewTargetFormat, maxjpg);
+        mImageReaderPreview = createReaderWithRetry(preview.getWidth(), preview.getHeight(), mPreviewTargetFormat, maxjpg, 0);
         mImageReaderPreview.setOnImageAvailableListener(mOnYuvImageAvailableListener, mBackgroundHandler);
             mBufferSize = getPreviewOutputSize(getSafeDisplay(),characteristics,PhotonCamera.getSettings().selectedMode);
 
@@ -4050,7 +4076,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         // at allocation time (lapis) — never configure a doomed GPU reader.
         int rawUsage = rawReaderUsage(mTargetFormat, target.getWidth(), target.getHeight(),
                 preferredRawUsage);
-        mImageReaderRaw = ImageReader.newInstance(target.getWidth(), target.getHeight(), mTargetFormat, maxjpg, rawUsage);
+        mImageReaderRaw = createReaderWithRetry(target.getWidth(), target.getHeight(), mTargetFormat, maxjpg, rawUsage);
         mImageReaderRaw.setOnImageAvailableListener(mOnRawImageAvailableListener, mBackgroundHandler);
         CameraMode mode = PhotonCamera.getSettings().selectedMode;
         if (mTargetFormat == RAW_FORMAT && PhotonCamera.getSettings().frameCount != 1
@@ -6015,10 +6041,17 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                         //Future<?> result = processExecutor.submit(() -> mImageSaver.runRaw(mCameraCharacteristics, mCaptureResult, new ArrayList<>(BurstShakiness), cameraRotation));
                         taskResults.add(result);*/
                         processExecutor.execute(() -> {
-                            int cnt = 0;
-                            //int captureNumber = PhotonCamera.getGyro().capturingNumber;
+                            // Arrival copies run on a bounded pool (see
+                            // RAW16Saver): at large frame counts the last
+                            // copies legitimately finish seconds after the
+                            // sequence completes, so the wait scales with
+                            // frame count instead of a fixed 1s budget that
+                            // truncated bursts mid-copy. Still bounded: a
+                            // genuinely lost frame cannot hang the shot.
+                            long waitDeadlineMs = System.currentTimeMillis()
+                                    + 1500L + (long) finalFrameCount * 200L;
                             while (PhotonCamera.getGyro().capturingNumber < finalFrameCount || mImageSaver.bufferSize() < finalFrameCount){
-                                if(cnt > 1000) {
+                                if (System.currentTimeMillis() > waitDeadlineMs) {
                                     Log.d(TAG, "GyroBurstTimeout");
                                     break;
                                 }
@@ -6026,10 +6059,6 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                                     Thread.sleep(1);
                                 } catch (InterruptedException ignored) {
                                 }
-                                //if(captureNumber - PhotonCamera.getGyro().capturingNumber != 0)
-                                //    cnt = 0;
-                                //else
-                                    cnt++;
                             }
                             PhotonCamera.getGyro().CompleteSequence();
                             mBackgroundHandler.post(() -> {

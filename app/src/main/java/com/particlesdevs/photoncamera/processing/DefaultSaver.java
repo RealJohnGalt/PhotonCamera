@@ -35,8 +35,17 @@ public class DefaultSaver extends SaverImplementation {
         //camera threads that don't all notify, so wait/notify would risk a
         //missed wakeup; parking yields the core with identical semantics.
         Log.d(TAG, "Acquiring:" + IMAGE_BUFFER.size());
+        // Bounded: an empty buffer here (all frames lost) must surface as a
+        // processing error, never park the post pipeline forever.
+        long acquireDeadlineMs = System.currentTimeMillis() + 15000L;
         while (bufferLock || IMAGE_BUFFER.isEmpty()) {
-            LockSupport.parkNanos(100_000);
+            if (System.currentTimeMillis() > acquireDeadlineMs) {
+                Log.e(TAG, "Timed out waiting for burst frames (buffered=" + IMAGE_BUFFER.size() + ")");
+                bufferLock = false;
+                processingEventsListener.onProcessingError("No burst frames captured");
+                return;
+            }
+            LockSupport.parkNanos(1_000_000);
         }
         Log.d(TAG, "Acquired:" + IMAGE_BUFFER.size());
         bufferLock = true;
