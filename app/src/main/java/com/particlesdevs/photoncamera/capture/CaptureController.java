@@ -3616,7 +3616,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         LensSwitchScheduler.Request retry = lensSwitchScheduler.onFailure();
         if (retry == null) {
             Log.e(TAG, "handleOpenFailure(): open retries exhausted");
-            showToast(activity.getString(R.string.camera_error));
+            // Fast lens switching can exhaust the bounded open retries while
+            // the HAL is still restarting (camera id temporarily unknown);
+            // fall through to the bounded recovery path instead of leaving
+            // a dead finder until manual intervention.
+            scheduleCameraRecovery();
             return;
         }
         long delay = OPEN_RETRY_BASE_MS << Math.min(retry.attempt - 1, 3);
