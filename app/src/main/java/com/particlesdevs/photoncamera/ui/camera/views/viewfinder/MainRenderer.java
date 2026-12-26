@@ -1920,10 +1920,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
 
     private void applyRawHwScaleCeiling() {
         float ceil = rawHwScaleCeiling();
-        if (mRawHwRenderScale > ceil) {
-            mRawHwRenderScale = ceil;
-            mHwFboValid = false;
-        }
+        // No instant clamp (pan judder when the ISO/user ceiling steps):
+        // adaptRenderScale slews the render scale down toward the ceiling.
         if (ceil >= 1f) mLlfHalfStart = false;
         mHwConfigVersion++;
     }
@@ -2366,8 +2364,22 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     }
 
     /** Steps the fused render scale down/up on sustained slow/fast windows. */
+    private long mLastSlewMs = System.currentTimeMillis();
+
     private void adaptRenderScale(double avgMs) {
         float ceil = rawHwScaleCeiling();
+        // Slew down toward the ceiling instead of instant-clamping: ISO-cap
+        // band crossings mid-pan then ease over ~1s instead of stepping.
+        {
+            long nowMsSlew = System.currentTimeMillis();
+            if (mRawHwRenderScale > ceil) {
+                float maxDrop = 0.4f * Math.max(0, nowMsSlew - mLastSlewMs) / 1000f;
+                float prevScale = mRawHwRenderScale;
+                mRawHwRenderScale = Math.max(ceil, mRawHwRenderScale - Math.max(maxDrop, 0.002f));
+                if (mRawHwRenderScale != prevScale) mHwFboValid = false;
+            }
+            mLastSlewMs = nowMsSlew;
+        }
         if (avgMs > 22.0) {
             mRawHwFastWindows = 0;
             float floor = Math.min(0.5f, ceil);
