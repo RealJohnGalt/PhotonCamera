@@ -41,7 +41,8 @@ public class PreferenceKeys {
     private static final String FPS_LENS_QUAD_SUFFIX = "_quad";
     /** Per-lens video/RAW-video frame rate: prefix + camera id. */
     private static final String VIDEO_FPS_LENS_KEY_PREFIX = "pref_video_fps_key_lens_";
-    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+    private static final Gson GSON = new GsonBuilder().setPrettyPrinting()
+            .serializeSpecialFloatingPointValues().create();
     private static PreferenceKeys preferenceKeys;
 
     static {
@@ -226,6 +227,24 @@ public class PreferenceKeys {
                 || key.startsWith("pref_video_sdr_session_type_"));
     }
 
+    /** Replace non-finite numeric pref values (e.g. poisoned vf_tone_*
+     *  floats) with 0 before JSON serialization: Gson throws on NaN,
+     *  which previously crashed every CaptureController construction. */
+    private static void sanitizeFiniteValues(Map<String, ?> map) {
+        for (Map.Entry<String, ?> e : map.entrySet()) {
+            Object v = e.getValue();
+            if (v instanceof Float && !Float.isFinite((Float) v)) {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> mutable = (Map<String, Object>) map;
+                mutable.put(e.getKey(), 0f);
+            } else if (v instanceof Double && !Double.isFinite((Double) v)) {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> mutable = (Map<String, Object>) map;
+                mutable.put(e.getKey(), 0.0);
+            }
+        }
+    }
+
     public static void addIds(String[] ids){
         if(ids != null) {
             SettingsManager settingsManager = preferenceKeys.settingsManager;
@@ -235,6 +254,7 @@ public class PreferenceKeys {
             map.keySet().removeAll(COMMON_KEYS);
             // Exclude keys that are already lens/sensor scoped
             map.keySet().removeIf(PreferenceKeys::isLensScopedKey);
+            sanitizeFiniteValues(map);
             String json = GSON.toJson(map);
             for (String cameraId : ids) { //Makes a copy of default settings for each camera
                 settingsManager.setInitial(Key.PER_LENS_FILE_NAME.mValue, PER_LENS_KEY_PREFIX + cameraId, json);
@@ -248,6 +268,7 @@ public class PreferenceKeys {
         map.keySet().removeAll(COMMON_KEYS);
         // Exclude keys that are already lens/sensor scoped
         map.keySet().removeIf(PreferenceKeys::isLensScopedKey);
+        sanitizeFiniteValues(map);
         String hashmapAsJson = GSON.toJson(map);
         String alreadySavedJSON = settingsManager.getString(Key.PER_LENS_FILE_NAME.mValue, PER_LENS_KEY_PREFIX + cameraID, "");
         if (!alreadySavedJSON.equals(hashmapAsJson)) {
@@ -282,6 +303,11 @@ public class PreferenceKeys {
                 value = resolveRawVideoContainer(value, null);
             } else if (value instanceof Boolean) {
                 value = ((Boolean) value) ? "1" : "0";
+            } else if (value instanceof Number
+                    && !Double.isFinite(((Number) value).doubleValue())) {
+                // Poisoned persisted value: skip rather than re-storing
+                // "NaN" into preferences.
+                continue;
             }
             settingsManager.set(SCOPE_GLOBAL, key, value.toString());
         }
