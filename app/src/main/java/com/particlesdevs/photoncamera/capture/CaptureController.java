@@ -5441,6 +5441,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 return;
             }
             SensorConfigInjector.applyToSensor(getTunablePhysicalId(), this); updateRawViewfinderMode();
+            // A held snapshot layer must never survive into a capture.
+            if (mTextureView != null) {
+                try { mTextureView.clearSnapshotLayer(); } catch (Throwable ignored) {}
+            }
             if (isZslMode()) {
                 triggerZslCapture();
                 return;
