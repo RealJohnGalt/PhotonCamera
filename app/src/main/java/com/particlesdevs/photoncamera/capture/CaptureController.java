@@ -3015,11 +3015,17 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             // Honor the Parameters "Disable front mirror" tunable in the
             // viewfinder too (stills already honor it via Parameters.mirror);
             // otherwise VF and saved selfie disagree on the front camera.
+            // Tunable checkboxes are stored as ints (0/1), so a typed
+            // getBoolean throws ClassCast and silently reads false here.
             try {
-                boolean disableMirror = com.particlesdevs.photoncamera.settings.SettingsManagerExtensions.getBoolean(
-                        PhotonCamera.getSettingsManagerStatic(),
-                        com.particlesdevs.photoncamera.settings.SettingsManager.SCOPE_GLOBAL,
-                        "pref_tunable_parameters_disablemirror", false);
+                Object v = PhotonCamera.getSettingsManagerStatic().getDefaultPreferences()
+                        .getAll().get("pref_tunable_parameters_disablemirror");
+                boolean disableMirror = false;
+                if (v instanceof Boolean) disableMirror = (Boolean) v;
+                else if (v instanceof Number) disableMirror = ((Number) v).intValue() != 0;
+                else if (v instanceof String) {
+                    disableMirror = "1".equals(v) || "true".equalsIgnoreCase((String) v);
+                }
                 if (disableMirror) mirror = false;
             } catch (Exception ignored) {}
         }
@@ -4357,6 +4363,14 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                         return;
                     }
                     mConfigureRetryCount = 0;
+                    // Re-assert orientation for the just-configured camera:
+                    // cold-open/resume races can queue a stale-lens pending
+                    // rotation from an early size-change callback, which the
+                    // first latched frame would otherwise consume (180-flipped
+                    // selfie VF after reopening on the front camera).
+                    if (mTextureView != null) {
+                        try { mTextureView.setOrientation(mSensorOrientation + 90); } catch (Throwable ignored) {}
+                    }
                     // When the session is ready, we start displaying the preview.
                     mCaptureSession = cameraCaptureSession;
                     armRawVfWatchdog();

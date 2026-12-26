@@ -175,7 +175,9 @@ public class GLPreview extends GLSurfaceView {
     }
 
     public void setOrientation(int or) {
-        mRenderer.setOrientation(or);
+        if (mRenderer != null) {
+            mRenderer.setOrientation(or);
+        }
     }
 
     /**
