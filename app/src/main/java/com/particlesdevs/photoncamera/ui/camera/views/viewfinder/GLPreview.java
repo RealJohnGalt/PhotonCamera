@@ -396,6 +396,11 @@ public class GLPreview extends GLSurfaceView {
         if (mRenderer != null) mRenderer.setSnapshotAlpha(alpha);
     }
 
+    /** Hard-clear any held snapshot layer (capture start hedge). */
+    public void clearSnapshotLayer() {
+        if (mRenderer != null) mRenderer.clearSnapshotLayer();
+    }
+
     public boolean isAvailable() {
         return surfaceAlive && mRenderer != null && mRenderer.getmSTexture() != null;
     }

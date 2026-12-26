@@ -243,10 +243,22 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private volatile boolean mSnapshotRequested;
     private volatile boolean mSnapshotValid;
     private volatile float mSnapshotAlpha;
+    private volatile long mSnapshotSetMs;
+    private volatile long mSnapshotLastUpdateMs;
+    private volatile boolean mSnapshotExpired;
 
     /** Queues a snapshot of the next rendered frame (GPU-side, no bitmap). */
     public void requestSnapshot() {
         mSnapshotRequested = true;
+        mSnapshotExpired = false;
+        mView.requestRender();
+    }
+
+    /** Hard-clear any held snapshot layer (capture start / lens switch hedge). */
+    public void clearSnapshotLayer() {
+        mSnapshotAlpha = 0f;
+        mSnapshotValid = false;
+        mSnapshotExpired = true;
         mView.requestRender();
     }
 
@@ -259,7 +271,12 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         if (Math.abs(clamped - mSnapshotAlpha) < 0.003f) {
             return;
         }
+        // Expiry latch: once decayed, a lingering animator must not
+        // resurrect the layer by writing stale animated values.
+        if (mSnapshotExpired && clamped > mSnapshotAlpha) return;
+        if (clamped > 0.5f && mSnapshotAlpha <= 0.5f) mSnapshotSetMs = System.currentTimeMillis();
         mSnapshotAlpha = clamped;
+        mSnapshotLastUpdateMs = System.currentTimeMillis();
         if (clamped <= 0.003f) {
             mSnapshotValid = false;
         }
@@ -364,6 +381,14 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     public void onDrawFrame(GL10 unused) {
         if (!mGLInit)
             return;
+        // Hard bound on snapshot hold: a stuck animator must never pin the
+        // frozen layer over the live finder (embossed ghost layer).
+        if ((mSnapshotAlpha > 0.5f && System.currentTimeMillis() - mSnapshotSetMs > 900)
+                || (mSnapshotAlpha > 0.02f && System.currentTimeMillis() - mSnapshotLastUpdateMs > 1200)) {
+            mSnapshotAlpha = 0f;
+            mSnapshotValid = false;
+            mSnapshotExpired = true;
+        }
         // Always start from the window framebuffer: a skipped pass must never
         // leave the blur FBO bound across frames.
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
