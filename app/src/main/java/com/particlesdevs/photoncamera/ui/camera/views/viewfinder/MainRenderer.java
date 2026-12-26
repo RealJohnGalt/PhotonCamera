@@ -2646,6 +2646,12 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private boolean renderRawHw(int targetFbo, int vw, int vh) {
         long t0 = System.nanoTime();
         mLastHwPassNs = 0;
+        // RAW frames never latch the preview SurfaceTexture, so the
+        // mUpdateST-gated applyPendingTransform in onDrawFrame never runs
+        // in RAW mode: pending mirror/orientation must be applied here
+        // (GL thread, fresh RAW frame about to be consumed) or the
+        // selfie-mirror toggle and cold-open orientation silently no-op.
+        applyPendingTransform();
         boolean consumedNew = false;
         android.hardware.HardwareBuffer hb = mPendingHwBuffer;
         if (hb != null) {
