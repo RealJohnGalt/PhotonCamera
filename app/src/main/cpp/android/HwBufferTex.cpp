@@ -287,15 +287,56 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
         }
     }
     const int gw = mw / 2, gh = mh / 2;
+    // Separable axis tables: the per-axis index/weight pairs used by
+    // upsampleSub/interpResid depend only on x (offset ox) or y (oy), never
+    // on the other axis, so the per-pixel floor/divide collapses to two
+    // table lookups. Built with the identical expressions and clamps as
+    // the inline math they replace.
+    struct AxisW { int i; float f; };
+    std::vector<AxisW> upX[2], upY[2], resX[2], resY[2];
+    for (int o = 0; o < 2; o++) {
+        upX[o].resize(w); upY[o].resize(h);
+        resX[o].resize(w); resY[o].resize(h);
+        for (int t = 0; t < w; t++) {
+            float u = (float(t) - (2.f * float(o) + 0.5f)) * 0.25f;
+            int iu = int(std::floor(u));
+            iu = iu < 0 ? 0 : (iu > gw - 2 ? gw - 2 : iu);
+            float fu = u - iu;
+            if (fu < 0.f) fu = 0.f; else if (fu > 1.f) fu = 1.f;
+            upX[o][t] = {iu, fu};
+            float tt = float(t);
+            int si = int(std::floor((tt - 2.f * float(o)) / 4.f));
+            float d = tt - (4.f * float(si) + 2.f * float(o));
+            float sc = 2.f * float(si) + (d <= 0.f ? 0.f : d <= 1.f ? d : 1.f + (d - 1.f) / 3.f);
+            int ri = int(std::floor(sc));
+            ri = ri < 0 ? 0 : (ri > mw - 2 ? mw - 2 : ri);
+            float rf = sc - ri;
+            if (rf < 0.f) rf = 0.f; else if (rf > 1.f) rf = 1.f;
+            resX[o][t] = {ri, rf};
+        }
+        for (int t = 0; t < h; t++) {
+            float v = (float(t) - (2.f * float(o) + 0.5f)) * 0.25f;
+            int iv = int(std::floor(v));
+            iv = iv < 0 ? 0 : (iv > gh - 2 ? gh - 2 : iv);
+            float fv = v - iv;
+            if (fv < 0.f) fv = 0.f; else if (fv > 1.f) fv = 1.f;
+            upY[o][t] = {iv, fv};
+            float tt = float(t);
+            int si = int(std::floor((tt - 2.f * float(o)) / 4.f));
+            float d = tt - (4.f * float(si) + 2.f * float(o));
+            float sc = 2.f * float(si) + (d <= 0.f ? 0.f : d <= 1.f ? d : 1.f + (d - 1.f) / 3.f);
+            int ri = int(std::floor(sc));
+            ri = ri < 0 ? 0 : (ri > mh - 2 ? mh - 2 : ri);
+            float rf = sc - ri;
+            if (rf < 0.f) rf = 0.f; else if (rf > 1.f) rf = 1.f;
+            resY[o][t] = {ri, rf};
+        }
+    }
     auto upsampleSub = [&](const std::vector<float>& sub, int ox, int oy, float x, float y) -> float {
-        float u = (x - (2.f * ox + 0.5f)) * 0.25f;
-        float v = (y - (2.f * oy + 0.5f)) * 0.25f;
-        int iu = int(std::floor(u)), iv = int(std::floor(v));
-        iu = iu < 0 ? 0 : (iu > gw - 2 ? gw - 2 : iu);
-        iv = iv < 0 ? 0 : (iv > gh - 2 ? gh - 2 : iv);
-        float fu = u - iu, fv = v - iv;
-        if (fu < 0.f) fu = 0.f; else if (fu > 1.f) fu = 1.f;
-        if (fv < 0.f) fv = 0.f; else if (fv > 1.f) fv = 1.f;
+        const AxisW& ax = upX[ox][int(x)];
+        const AxisW& ay = upY[oy][int(y)];
+        int iu = ax.i, iv = ay.i;
+        float fu = ax.f, fv = ay.f;
         auto at = [&](int i, int j) -> float {
             i = i < 0 ? 0 : (i >= gh ? gh - 1 : i);
             j = j < 0 ? 0 : (j >= gw ? gw - 1 : j);
@@ -338,19 +379,11 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
             resid[p] = float(unpacked[p]) - c0;
         }
     }
-    auto sampleCoord = [&](float t, int o) -> float {
-        int i = int(std::floor((t - 2.f * o) / 4.f));
-        float d = t - (4.f * i + 2.f * o);
-        return 2.f * i + (d <= 0.f ? 0.f : d <= 1.f ? d : 1.f + (d - 1.f) / 3.f);
-    };
     auto interpResid = [&](int ox, int oy, float x, float y) -> float {
-        float u = sampleCoord(x, ox), v = sampleCoord(y, oy);
-        int iu = int(std::floor(u)), iv = int(std::floor(v));
-        iu = iu < 0 ? 0 : (iu > mw - 2 ? mw - 2 : iu);
-        iv = iv < 0 ? 0 : (iv > mh - 2 ? mh - 2 : iv);
-        float fu = u - iu, fv = v - iv;
-        if (fu < 0.f) fu = 0.f; else if (fu > 1.f) fu = 1.f;
-        if (fv < 0.f) fv = 0.f; else if (fv > 1.f) fv = 1.f;
+        const AxisW& ax = resX[ox][int(x)];
+        const AxisW& ay = resY[oy][int(y)];
+        int iu = ax.i, iv = ay.i;
+        float fu = ax.f, fv = ay.f;
         auto at = [&](int si, int sj) -> float {
             int bx = 4 * (si >> 1) + 2 * ox + (si & 1);
             int by = 4 * (sj >> 1) + 2 * oy + (sj & 1);
