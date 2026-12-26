@@ -496,6 +496,17 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
 //            msg.obj = reader;
 //            mImageSaver.processingHandler.sendMessage(msg);
             //processExecutor.execute(() -> mImageSaver.initProcess(reader));
+            // Metering must not touch the saver while a still is in flight:
+            // initProcess overwrites the saver's imageFormat from the
+            // metering frame, which then makes HdrxProcessor skip the
+            // still entirely. Drain one frame to keep the reader moving.
+            if (mStillCapturePending || isProcessing || isZslCapturing()) {
+                try {
+                    Image img = reader.acquireNextImage();
+                    if (img != null) img.close();
+                } catch (Exception ignored) {}
+                return;
+            }
             mImageSaver.initProcess(reader);
         }
     };
@@ -3842,24 +3853,28 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         return newTargetReader(size, targetFormat, maxImages);
     }
 
-    private static ImageReader newTargetReader(Size size, int format, int maxImages) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && (PhotonCamera.getSettings().QuadBayer
+    private ImageReader newTargetReader(Size size, int format, int maxImages) {
+        boolean flagged = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && (PhotonCamera.getSettings().QuadBayer
                 || !(Build.BRAND.equalsIgnoreCase("oppo")
                 || Build.BRAND.equalsIgnoreCase("vivo")
                 || Build.BRAND.equalsIgnoreCase("oneplus")
                 || Build.BRAND.equalsIgnoreCase("realme")
                 || Build.BRAND.equalsIgnoreCase("iqoo")
                 || Build.BRAND.equalsIgnoreCase("nothing")
-                || Build.BRAND.equalsIgnoreCase("google")))) {
-            // 0x100 = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE: required for
-            // EGLImage import on Mali/MediaTek gralloc (R16 buffers without
-            // it fail eglCreateImageKHR with BAD_ALLOC). Keep the legacy
-            // 0x100000 private bit Adreno allocations expect alongside it,
-            // and always request sampled-image usage (the unflagged branch
-            // previously got none, demoting the finder to HAL on such devices).
-            return ImageReader.newInstance(size.getWidth(), size.getHeight(), format, maxImages, 0x00100000 | 0x100);
-        }
-        return ImageReader.newInstance(size.getWidth(), size.getHeight(), format, maxImages, 0x100);
+                || Build.BRAND.equalsIgnoreCase("google")));
+        // 0x100 = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE: required for
+        // EGLImage import on Mali/MediaTek gralloc (R16 buffers without
+        // it fail eglCreateImageKHR with BAD_ALLOC). Keep the legacy
+        // 0x100000 private bit Adreno allocations expect alongside it,
+        // and always request sampled-image usage (the unflagged branch
+        // previously got none, demoting the finder to HAL on such devices).
+        int preferred = flagged ? (0x00100000 | 0x100) : 0x100;
+        // GPU-reader alloc preflight (RAW readers only): never configure a
+        // reader whose gralloc combo the GPU import would reject anyway.
+        int usage = format == RAW_FORMAT
+                ? rawReaderUsage(format, size.getWidth(), size.getHeight(), preferred)
+                : preferred;
+        return ImageReader.newInstance(size.getWidth(), size.getHeight(), format, maxImages, usage);
     }
 
     public void UpdateCameraCharacteristics(String cameraId) {
@@ -3926,37 +3941,6 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
 
         if(mImageReaderRaw != null)
             mImageReaderRaw.close();
-<<<<<<< HEAD
-
-=======
-        int preferredRawUsage;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && (PhotonCamera.getSettings().QuadBayer
-                || !(Build.BRAND.equalsIgnoreCase("oppo")
-                || Build.BRAND.equalsIgnoreCase("vivo")
-                || Build.BRAND.equalsIgnoreCase("oneplus")
-                || Build.BRAND.equalsIgnoreCase("realme")
-                || Build.BRAND.equalsIgnoreCase("iqoo")
-                || Build.BRAND.equalsIgnoreCase("nothing")
-                || Build.BRAND.equalsIgnoreCase("google")
-        ))
-        ) {
-            // 0x100 = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE: required for
-            // EGLImage import on Mali/MediaTek gralloc (R16 buffers without
-            // it fail eglCreateImageKHR with BAD_ALLOC). Keep the legacy
-            // 0x100000 private bit Adreno allocations expect alongside it,
-            // and always request sampled-image usage (the unflagged branch
-            // previously got none, demoting the finder to HAL on such devices).
-            preferredRawUsage = 0x00100000 | 0x100;
-        } else {
-            preferredRawUsage = 0x100;
-        }
-        // Pre-flight: some MTK/Mali gralloc builds reject RAW10+HW_TEXTURE
-        // at allocation time (lapis) — never configure a doomed GPU reader.
-        int rawUsage = rawReaderUsage(mTargetFormat, target.getWidth(), target.getHeight(),
-                preferredRawUsage);
-        mImageReaderRaw = ImageReader.newInstance(target.getWidth(), target.getHeight(), mTargetFormat, maxjpg, rawUsage);
-        mImageReaderRaw.setOnImageAvailableListener(mOnRawImageAvailableListener, mBackgroundHandler);
->>>>>>> bca165ac (rawvf: GPU-reader alloc preflight + frame-starvation watchdog)
         CameraMode mode = PhotonCamera.getSettings().selectedMode;
         mImageReaderRaw = createTargetReader(characteristics, map, vendor, target, maxjpg, mTargetFormat, mode);
         mImageReaderRaw.setOnImageAvailableListener(mOnRawImageAvailableListener, mBackgroundHandler);

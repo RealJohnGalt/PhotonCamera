@@ -60,7 +60,10 @@ public class SaverImplementation {
         Image.Plane plane = image.getPlanes()[0];
         int capacity = plane.getBuffer().capacity();
         int rowStride = plane.getRowStride();
-        int width = rowStride / plane.getPixelStride();
+        // Some HAL/JPEG planes report pixelStride 0: never divide by it.
+        int pixelStride = Math.max(1, plane.getPixelStride());
+        if (rowStride <= 0) return null;
+        int width = rowStride / pixelStride;
         int height = image.getHeight();
         int offset = 0;
         if (PhotonCamera.getSettings().aspect169 && width > height) {
