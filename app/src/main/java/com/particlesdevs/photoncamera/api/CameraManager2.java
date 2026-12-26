@@ -35,7 +35,10 @@ import static com.particlesdevs.photoncamera.settings.PreferenceKeys.Key.CAMERA_
 public final class CameraManager2 {
     private static final String _CAMERAS = CAMERAS_PREFERENCE_FILE_NAME.mValue;
     private static final String TAG = "CameraManager2";
-    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+    // serializeSpecialFloatingPointValues: a residual NaN/Infinity field
+    // must never crash lens-map save during CaptureController construction.
+    private static final Gson GSON = new GsonBuilder().setPrettyPrinting()
+            .serializeSpecialFloatingPointValues().create();
     private final Map<String, CameraLensData> mCameraLensDataMap = new LinkedHashMap<>();
     private final SettingsManager mSettingsManager;
     /**
@@ -212,7 +215,19 @@ public final class CameraManager2 {
         cameraLensData.setFacing(characteristics.get(CameraCharacteristics.LENS_FACING));
         cameraLensData.setCameraFocalLength(characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)[0]);
         cameraLensData.setCameraAperture(characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)[0]);
-        cameraLensData.setCamera35mmFocalLength((36.0f / characteristics.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE).getWidth() * cameraLensData.getCameraFocalLength()));
+        // Virtual/logical cameras can report a zero physical size: 36/0
+        // yields Infinity (and Inf/Inf = NaN downstream), which made Gson
+        // throw in save() and crashed every CaptureController creation.
+        // Fall back to the raw focal length; zoom-factor derivation
+        // re-guards finiteness.
+        android.util.SizeF physicalSize = characteristics.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+        float focal = cameraLensData.getCameraFocalLength();
+        float fl35 = focal;
+        if (physicalSize != null && physicalSize.getWidth() > 0 && Float.isFinite(focal)) {
+            fl35 = 36.0f / physicalSize.getWidth() * focal;
+        }
+        if (!Float.isFinite(fl35)) fl35 = 0f;
+        cameraLensData.setCamera35mmFocalLength(fl35);
         cameraLensData.setFlashSupported(characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE));
         return cameraLensData;
     }
@@ -233,14 +248,24 @@ public final class CameraManager2 {
                 if (mainFront == null) {
                     mainFront = cameraLensData;
                 }
-                cameraLensData.setZoomFactor(cameraLensData.getCamera35mmFocalLength() / mainFront.getCamera35mmFocalLength());
+                cameraLensData.setZoomFactor(safeZoomFactor(cameraLensData, mainFront));
             } else if (cameraLensData.getFacing() == CameraCharacteristics.LENS_FACING_BACK) {
                 if (mainBack == null) {
                     mainBack = cameraLensData;
                 }
-                cameraLensData.setZoomFactor(cameraLensData.getCamera35mmFocalLength() / mainBack.getCamera35mmFocalLength());
+                cameraLensData.setZoomFactor(safeZoomFactor(cameraLensData, mainBack));
             }
         }
+    }
+
+    /** Zoom factor with finite fallback: a zero/non-finite 35mm focal on
+     *  either side must not poison the lens map with NaN/Infinity. */
+    private static float safeZoomFactor(CameraLensData lens, CameraLensData main) {
+        float num = lens.getCamera35mmFocalLength();
+        float den = main.getCamera35mmFocalLength();
+        if (!Float.isFinite(num) || !Float.isFinite(den) || den <= 0) return 1.0f;
+        float zf = num / den;
+        return Float.isFinite(zf) && zf > 0 ? zf : 1.0f;
     }
 
     private void log(String msg) {
@@ -252,7 +277,13 @@ public final class CameraManager2 {
         mSettingsManager.set(_CAMERAS, ALL_CAMERA_IDS_KEY, mAllCameraIDsSet);
 
         //Serialise CameraLensData objects to JSON and store them to mCameraLensDataJSONSet
-        mCameraLensDataMap.forEach((id, lensData) -> mCameraLensDataJSONSet.add(GSON.toJson(lensData)));
+        mCameraLensDataMap.forEach((id, lensData) -> {
+            try {
+                mCameraLensDataJSONSet.add(GSON.toJson(lensData));
+            } catch (Throwable ignored) {
+                // One bad lens entry must not abort the whole save.
+            }
+        });
         //Save mCameraLensDataJSONSet to SharedPreferences
         mSettingsManager.set(_CAMERAS, ALL_CAMERA_LENS_KEY, mCameraLensDataJSONSet);
     }

@@ -47,7 +47,8 @@ public class DynamicNoiseStore {
     private static final int NEIGHBORS = 7;
     private static final double LOCAL_RATIO = Math.pow(2, .75);
     private static final float MIN_CONFIDENCE = .80f;
-    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+    private static final Gson GSON = new GsonBuilder().setPrettyPrinting()
+            .serializeSpecialFloatingPointValues().create();
     // Single low-priority daemon thread for async disk persistence.
     private static final ExecutorService ioExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "DynamicNoiseStore-IO");
