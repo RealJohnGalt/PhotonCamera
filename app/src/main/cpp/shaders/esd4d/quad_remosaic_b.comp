@@ -3,10 +3,9 @@
 #include "workgroup.glsl"
 // GPU port of the CPU remosaic middle stage: coarse planes (bilinear
 // upsample of the macro block-mean lattice) + per-sample residuals,
-// stored as fp16 planes. planeMode selects the written plane
-// (0=R, 1=G, 2=B, 3=residual) so each TensorPass dispatch writes one
-// output; other planes are recomputed from the shared Means/Unpacked
-// inputs (L2-resident). One thread per macro cell.
+// stored as fp16 planes. One dispatch computes the three coarse
+// values in-register and writes all four planes (resid included).
+// One thread per macro cell.
 layout(std430,binding=0) readonly buffer Means {uint means[];};
 layout(std430,binding=1) readonly buffer Unpacked {uint unpackedWords[];};
 layout(std430,binding=2) buffer CoarseR {uint coarseR[];};
@@ -16,7 +15,6 @@ layout(std430,binding=5) buffer Resid {uint resid[];};
 layout(push_constant) uniform Params {
     ivec2 rawSize;
     ivec2 phaseXY;
-    uint planeMode;
 };
 
 float meanAt(int x, int y) {
@@ -24,19 +22,6 @@ float meanAt(int x, int y) {
     int mx = clamp(x, 0, m.x - 1);
     int my = clamp(y, 0, m.y - 1);
     return unpackHalf2x16(means[my * m.x + mx]).x;
-}
-
-float halfR(int idx) {
-    uint hw = (coarseR[idx >> 1] >> (16u * uint(idx & 1))) & 0xFFFFu;
-    return unpackHalf2x16(hw).x;
-}
-float halfG(int idx) {
-    uint hw = (coarseG[idx >> 1] >> (16u * uint(idx & 1))) & 0xFFFFu;
-    return unpackHalf2x16(hw).x;
-}
-float halfB(int idx) {
-    uint hw = (coarseB[idx >> 1] >> (16u * uint(idx & 1))) & 0xFFFFu;
-    return unpackHalf2x16(hw).x;
 }
 
 uint unpackedAt(int idx) {
@@ -93,20 +78,15 @@ void main() {
         for (int dx = 0; dx < 2; dx++) {
             vec2 pos = vec2(2 * p + ivec2(dx, dy));
             int idx = int(pos.y) * rawSize.x + int(pos.x);
-            if (planeMode == 0u) {
-                storeR(idx, upsampleSub(px, py, pos));
-            } else if (planeMode == 2u) {
-                storeB(idx, upsampleSub(px ^ 1, py ^ 1, pos));
-            } else if (planeMode == 1u) {
-                storeG(idx, 0.5 * (upsampleSub(px ^ 1, py, pos) + upsampleSub(px, py ^ 1, pos)));
-            } else {
-                // Resid reads the coarse planes from modes 0-2 (barrier in
-                // host seq) instead of recomputing 3 more upsamples; also
-                // matches CPU, which reads the rounded fp16 coarse values.
-                int ch = macroColor(p.x, p.y);
-                float c0 = ch == 0 ? halfR(idx) : (ch == 1 ? halfG(idx) : halfB(idx));
-                storeResid(idx, float(unpackedAt(idx)) - c0);
-            }
+            float cR = upsampleSub(px, py, pos);
+            float cB = upsampleSub(px ^ 1, py ^ 1, pos);
+            float cG = 0.5 * (upsampleSub(px ^ 1, py, pos) + upsampleSub(px, py ^ 1, pos));
+            storeR(idx, cR);
+            storeG(idx, cG);
+            storeB(idx, cB);
+            int ch = macroColor(p.x, p.y);
+            float c0 = ch == 0 ? cR : (ch == 1 ? cG : cB);
+            storeResid(idx, float(unpackedAt(idx)) - c0);
         }
     }
 }
