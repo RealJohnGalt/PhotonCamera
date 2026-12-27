@@ -587,7 +587,6 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             GLES20.glUniform1f(uBlitLlfOn, llfOn ? 1f : 0f);
             GLES20.glUniform1f(uBlitDenoiseAmt, llfOn || hwRendered ? mDenoiseAmt : 0f);
             GLES20.glUniform1f(uBlitDenoiseSigma, mDenoiseSigma);
-            GLES20.glUniform1f(uBlitGainmapSim, mGainmapSim);
             if (llfOn) {
                 GLES20.glUniform1i(uBlitLlfRecon, 1);
                 GLES20.glActiveTexture(GLES30.GL_TEXTURE1);
@@ -1008,10 +1007,9 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private int mHwFbo, mHwFboTex, mHwFboW, mHwFboH;
     private int mBlitProgram, uBlitTex, uBlitCornerRadius, uBlitSharpOrigin, uBlitResolution,
             uBlitSnapshot, uBlitSnapshotAlpha, uBlitLlfRecon, uBlitLlfG1, uBlitLlfG2, uBlitLlfEps, uBlitLlfOn,
-            uBlitDenoiseAmt, uBlitDenoiseSigma, uBlitGainmapSim;
+            uBlitDenoiseAmt, uBlitDenoiseSigma;
     private volatile float mLlfEps = 1f / 4096f;
     private volatile float mDenoiseAmt;
-    private volatile float mGainmapSim;
     private volatile float mDenoiseSigma = 0.05f;
     private volatile boolean mLlfEnabled;
     private int mLlfTex; // remap LUT texture (RGBA16F)
@@ -1588,12 +1586,6 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
 
     /** LLF remap LUT (512x24 floats) + enable flag for the Tier-B pyramid. */
     /** Shadow denoise-lite strength/sigma (0 = off). */
-    /** Gainmap-simulation strength (0 = off, clamped 0..2). */
-    public void setGainmapSim(float strength) {
-        mGainmapSim = Math.max(0f, Math.min(2f, strength));
-        mView.requestRender();
-    }
-
     public void setRawHwDenoise(float amt, float sigma) {
         mDenoiseAmt = Math.max(0f, Math.min(1f, amt));
         mDenoiseSigma = Math.max(0.005f, Math.min(0.3f, sigma));
@@ -2027,7 +2019,6 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             uBlitLlfOn = GLES20.glGetUniformLocation(mBlitProgram, "uLlfOn");
             uBlitDenoiseAmt = GLES20.glGetUniformLocation(mBlitProgram, "uDenoiseAmt");
             uBlitDenoiseSigma = GLES20.glGetUniformLocation(mBlitProgram, "uDenoiseSigma");
-            uBlitGainmapSim = GLES20.glGetUniformLocation(mBlitProgram, "uGainmapSim");
         }
         return mBlitProgram != 0;
     }

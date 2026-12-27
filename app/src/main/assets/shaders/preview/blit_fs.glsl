@@ -16,7 +16,6 @@ uniform sampler2D uLlfG1;
 uniform sampler2D uLlfG2;
 uniform float uLlfEps;
 uniform float uLlfOn;
-uniform float uGainmapSim;
 // Shadow denoise-lite: 4-tap luma-similarity bilateral, masked to deep
 // shadows, strength/sigma from the noise model (0 = off, uniform branch).
 uniform float uDenoiseAmt;
@@ -44,9 +43,6 @@ void main() {
         denomLuma = denom;
         haveDenom = true;
         llfGain = clamp((recon + uLlfEps) / (denom + uLlfEps), 0.25, 4.0);
-        // Gainmap simulation (opt-in, Ultra HDR): exaggerate the local
-        // Laplacian gain toward the stills gainmap's local exposure lift.
-        if (uGainmapSim > 0.001) llfGain = pow(llfGain, 1.0 + uGainmapSim);
         sampled.rgb *= llfGain;
     }
     if (uDenoiseAmt > 0.001) {
