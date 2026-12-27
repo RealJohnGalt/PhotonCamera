@@ -1565,6 +1565,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                     t.baseContrast, t.highlightRange, t.tonemapX1, t.tonemapX2, t.tonemapX3,
                     t.saturationRed, t.toneMix);
             mTextureView.setRawHwHighlightInpaint(t.hlInpaintOpposed ? 0.987f * t.hlClip : 0f);
+            // Gainmap simulation (no tunable): active only when Ultra HDR
+            // capture is enabled; exaggerates the LLF local gain in blit.
+            try {
+                mTextureView.setGainmapSim(PhotonCamera.getSettings().ultraHdr ? 1f : 0f);
+            } catch (Throwable ignored) {}
             // LLF Tier-B: identity tunables skip the pyramid entirely.
             // Cache the generated LUT (12k exp evaluations) across the 1Hz
             // tone pushes; regenerate only when the tunables change.
