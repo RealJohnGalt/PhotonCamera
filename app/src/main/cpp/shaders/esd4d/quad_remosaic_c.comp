@@ -84,11 +84,14 @@ void main() {
     int px = phaseXY.x;
     int py = phaseXY.y;
     for (int dy = 0; dy < 2; dy++) {
+        uint packedOut = 0;
         for (int dx = 0; dx < 2; dx++) {
             ivec2 pos2 = 2 * p + ivec2(dx, dy);
             vec2 pos = vec2(pos2);
             int idx = pos2.y * rawSize.x + pos2.x;
-            int ch = macroColor(p.x, p.y);
+            // Output Bayer channel is per-pixel (CPU parity), not per quad
+            // macro: macroColor would stamp one channel on all 4 sub-pixels.
+            int ch = macroColor(pos2.x, pos2.y);
             float v;
             if (ch == 0) {
                 v = halfR(idx) + clipDetail(gains.x * interpResid(px, py, pos), pos2);
@@ -99,10 +102,10 @@ void main() {
             }
             int ivv = int(v + 0.5);
             uint uv = uint(clamp(ivv, 0, 65535));
-            if ((idx & 1) == 0)
-                outWords[idx >> 1] = (outWords[idx >> 1] & 0xFFFF0000u) | uv;
-            else
-                outWords[idx >> 1] = (outWords[idx >> 1] & 0x0000FFFFu) | (uv << 16);
+            packedOut |= (dx == 0) ? uv : (uv << 16);
         }
+        // Both sub-pixels of this row share one word; single whole-word
+        // write instead of two read-modify-writes.
+        outWords[((2 * p.y + dy) * rawSize.x + 2 * p.x) >> 1] = packedOut;
     }
 }

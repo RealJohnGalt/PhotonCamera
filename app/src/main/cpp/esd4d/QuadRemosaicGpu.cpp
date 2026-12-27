@@ -53,13 +53,21 @@ uint32_t sampleHost(const uint8_t* src, size_t idx, uint32_t packedMode) {
 
 // Prefilter threshold from strided intra-block diffs (CPU kernel parity).
 float prefilterThresh(const uint8_t* src, int w, int h, uint32_t packedMode) {
-    std::vector<float> diffs;
-    for (int y = 0; y < h; y += 4) {
+    // Parallel fill (row segments keep the serial order, so the median is
+    // bit-identical); ~16ms serial at 50MP otherwise.
+    int perRow = 0;
+    for (int x = 0; x + 1 < w; x += 8) if ((x & 1) == 0) perRow++;
+    const int rows = (h + 3) / 4;
+    std::vector<float> diffs(size_t(rows) * size_t(perRow));
+    #pragma omp parallel for schedule(static)
+    for (int r = 0; r < rows; r++) {
+        float* dst = diffs.data() + size_t(r) * size_t(perRow);
+        int n = 0;
         for (int x = 0; x + 1 < w; x += 8) {
             if ((x & 1) != 0) continue;
-            const size_t i0 = size_t(y) * size_t(w) + size_t(x);
-            diffs.push_back(std::abs(float(sampleHost(src, i0 + 1, packedMode)) -
-                                     float(sampleHost(src, i0, packedMode))));
+            const size_t i0 = size_t(r * 4) * size_t(w) + size_t(x);
+            dst[n++] = std::abs(float(sampleHost(src, i0 + 1, packedMode)) -
+                                float(sampleHost(src, i0, packedMode)));
         }
     }
     if (diffs.empty()) return 4.f;
@@ -106,15 +114,40 @@ bool remosaicQuadGpu(gpu::ComputeContext& context, const uint8_t* src, size_t sr
         const unsigned mw = unsigned(w / 2), mh = unsigned(h / 2);
         const float thresh = prefilterThresh(src, w, h, packedMode);
         const size_t inWords = (srcBytes + 3) / 4;
-        auto input = gpu.tensorT<uint32_t>(inWords, Memory::eHost);
+        // Tensor cache: fresh Vulkan host allocations cost ~230ms/frame at
+        // 50MP (45% of remosaic). Reuse one set across frames (this fn is
+        // mutex-serialized); reallocated only when a size changes.
+        struct TensorCache {
+            size_t inWords = 0, planeWords = 0, meanWords = 0;
+            std::shared_ptr<kp::TensorT<uint32_t>> input, unpacked, means, coarseR, coarseG, coarseB, resid, outT;
+        };
+        static TensorCache tcache;
+        if (tcache.inWords != inWords) {
+            tcache.input = gpu.tensorT<uint32_t>(inWords, Memory::eHost);
+            tcache.inWords = inWords;
+        }
+        auto input = tcache.input;
         std::memcpy(input->data(), src, srcBytes);
-        auto unpacked = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
-        auto means = gpu.tensorT<uint32_t>(size_t(mw) * mh, Memory::eHost);
-        auto coarseR = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
-        auto coarseG = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
-        auto coarseB = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
-        auto resid = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
-        auto outT = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
+        if (tcache.planeWords != pixels / 2) {
+            tcache.unpacked = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
+            tcache.coarseR = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
+            tcache.coarseG = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
+            tcache.coarseB = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
+            tcache.resid = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
+            tcache.outT = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
+            tcache.planeWords = pixels / 2;
+        }
+        if (tcache.meanWords != size_t(mw) * mh) {
+            tcache.means = gpu.tensorT<uint32_t>(size_t(mw) * mh, Memory::eHost);
+            tcache.meanWords = size_t(mw) * mh;
+        }
+        auto unpacked = tcache.unpacked;
+        auto means = tcache.means;
+        auto coarseR = tcache.coarseR;
+        auto coarseG = tcache.coarseG;
+        auto coarseB = tcache.coarseB;
+        auto resid = tcache.resid;
+        auto outT = tcache.outT;
         static TensorPass passA, passB, passC;
         auto seq = gpu.sequence();
         {
@@ -126,23 +159,14 @@ bool remosaicQuadGpu(gpu::ComputeContext& context, const uint8_t* src, size_t sr
             prog.setVar(ShaderA::thresh, thresh);
             prog.bindInputs(ShaderA::Input(input), ShaderA::Means(means)).writeTo(ShaderA::Unpacked(unpacked));
         }
-        seq->record<kp::OpMemoryBarrier>(Buffers{unpacked}, Access::eShaderWrite, Access::eShaderRead,
-                                         Stage::eComputeShader, Stage::eComputeShader);
-        {
-            using ShaderA = shaders::quad_remosaic_a;
-            auto prog = passA.useProgram(gpu, *seq, assets::quad_remosaic_a, mw, mh);
-            prog.setVar(ShaderA::rawSize, {w, h});
-            prog.setVar(ShaderA::packedMode, packedMode);
-            prog.setVar(ShaderA::planeMode, 1u);
-            prog.setVar(ShaderA::thresh, thresh);
-            prog.bindInputs(ShaderA::Input(input), ShaderA::Unpacked(unpacked)).writeTo(ShaderA::Means(means));
-        }
+        // Means are fused into the unpack dispatch (same thread holds the
+        // filtered 2x2 block), so one barrier covers both planes before B.
         seq->record<kp::OpMemoryBarrier>(Buffers{unpacked, means}, Access::eShaderWrite, Access::eShaderRead,
                                          Stage::eComputeShader, Stage::eComputeShader);
         {
             using ShaderB = shaders::quad_remosaic_b;
             const std::array<int, 2> phaseXY{phase & 1, (phase >> 1) & 1};
-            for (uint32_t mode = 0; mode < 4; mode++) {
+            for (uint32_t mode = 0; mode < 3; mode++) {
                 auto prog = passB.useProgram(gpu, *seq, assets::quad_remosaic_b, mw, mh);
                 prog.setVar(ShaderB::rawSize, {w, h});
                 prog.setVar(ShaderB::phaseXY, phaseXY);
@@ -164,12 +188,21 @@ bool remosaicQuadGpu(gpu::ComputeContext& context, const uint8_t* src, size_t sr
                                     ShaderB::CoarseR(coarseR), ShaderB::CoarseG(coarseG),
                                     ShaderB::Resid(resid))
                         .writeTo(ShaderB::CoarseB(coarseB));
-                } else {
-                    prog.bindInputs(ShaderB::Means(means), ShaderB::Unpacked(unpacked),
-                                    ShaderB::CoarseR(coarseR), ShaderB::CoarseG(coarseG),
-                                    ShaderB::CoarseB(coarseB))
-                        .writeTo(ShaderB::Resid(resid));
                 }
+            }
+            // Resid mode reads the coarse planes written above.
+            seq->record<kp::OpMemoryBarrier>(Buffers{coarseR, coarseG, coarseB},
+                                             Access::eShaderWrite, Access::eShaderRead,
+                                             Stage::eComputeShader, Stage::eComputeShader);
+            {
+                auto prog = passB.useProgram(gpu, *seq, assets::quad_remosaic_b, mw, mh);
+                prog.setVar(ShaderB::rawSize, {w, h});
+                prog.setVar(ShaderB::phaseXY, phaseXY);
+                prog.setVar(ShaderB::planeMode, 3u);
+                prog.bindInputs(ShaderB::Means(means), ShaderB::Unpacked(unpacked),
+                                ShaderB::CoarseR(coarseR), ShaderB::CoarseG(coarseG),
+                                ShaderB::CoarseB(coarseB))
+                    .writeTo(ShaderB::Resid(resid));
             }
         }
         seq->record<kp::OpMemoryBarrier>(Buffers{coarseR, coarseG, coarseB, resid},

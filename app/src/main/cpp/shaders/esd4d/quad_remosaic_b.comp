@@ -26,6 +26,19 @@ float meanAt(int x, int y) {
     return unpackHalf2x16(means[my * m.x + mx]).x;
 }
 
+float halfR(int idx) {
+    uint hw = (coarseR[idx >> 1] >> (16u * uint(idx & 1))) & 0xFFFFu;
+    return unpackHalf2x16(hw).x;
+}
+float halfG(int idx) {
+    uint hw = (coarseG[idx >> 1] >> (16u * uint(idx & 1))) & 0xFFFFu;
+    return unpackHalf2x16(hw).x;
+}
+float halfB(int idx) {
+    uint hw = (coarseB[idx >> 1] >> (16u * uint(idx & 1))) & 0xFFFFu;
+    return unpackHalf2x16(hw).x;
+}
+
 uint unpackedAt(int idx) {
     return (unpackedWords[idx >> 1] >> (16u * uint(idx & 1))) & 0xFFFFu;
 }
@@ -87,11 +100,11 @@ void main() {
             } else if (planeMode == 1u) {
                 storeG(idx, 0.5 * (upsampleSub(px ^ 1, py, pos) + upsampleSub(px, py ^ 1, pos)));
             } else {
-                float cR = upsampleSub(px, py, pos);
-                float cB = upsampleSub(px ^ 1, py ^ 1, pos);
-                float cG = 0.5 * (upsampleSub(px ^ 1, py, pos) + upsampleSub(px, py ^ 1, pos));
+                // Resid reads the coarse planes from modes 0-2 (barrier in
+                // host seq) instead of recomputing 3 more upsamples; also
+                // matches CPU, which reads the rounded fp16 coarse values.
                 int ch = macroColor(p.x, p.y);
-                float c0 = ch == 0 ? cR : (ch == 1 ? cG : cB);
+                float c0 = ch == 0 ? halfR(idx) : (ch == 1 ? halfG(idx) : halfB(idx));
                 storeResid(idx, float(unpackedAt(idx)) - c0);
             }
         }
