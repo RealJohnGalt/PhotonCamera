@@ -57,18 +57,22 @@ class TensorPass {
         std::array<unsigned, 3> extent;
         bool exactGroups;
 
-        template <class Shader, class Output, class... Inputs>
-        void record(const typename Shader::Parameters& vars, const std::tuple<const Output&>& outputs,
+        template <class Shader, class... Outputs, class... Inputs>
+        void record(const typename Shader::Parameters& vars, const std::tuple<const Outputs&...>& outputs,
                     const Inputs&... inputs) const {
-            const auto& output = std::get<0>(outputs);
-            static_assert(std::is_same_v<typename Output::Port::Owner, Shader> && Output::Port::writable,
-                          "writeTo requires a writable port from this shader");
-            constexpr unsigned slots = (1u << Output::Port::slot) | (0u | ... | (1u << Inputs::Port::slot));
-            static_assert(sizeof...(Inputs) + 1 == Shader::count && slots == (1u << Shader::count) - 1,
+            static_assert(((std::is_same_v<typename Outputs::Port::Owner, Shader> && Outputs::Port::writable) && ...),
+                          "writeTo requires writable ports from this shader");
+            constexpr unsigned outSlots = (0u | ... | (1u << Outputs::Port::slot));
+            constexpr unsigned inSlots = (0u | ... | (1u << Inputs::Port::slot));
+            static_assert((outSlots & inSlots) == 0, "A port cannot be both input and output");
+            static_assert(sizeof...(Outputs) + sizeof...(Inputs) == Shader::count &&
+                              (outSlots | inSlots) == (1u << Shader::count) - 1,
                           "Bind every tensor port exactly once");
             std::array<std::shared_ptr<kp::Memory>, Shader::count> bindings;
             ((bindings[Inputs::Port::slot] = inputs.memory), ...);
-            bindings[Output::Port::slot] = output.memory;
+            std::apply([&](const auto&... outs) {
+                ((bindings[std::decay_t<decltype(outs)>::Port::slot] = outs.memory), ...);
+            }, outputs);
 
             auto& algorithm = pass.algorithm_;
             if (!algorithm || pass.asset_ != asset || pass.extent_ != extent || pass.exactGroups_ != exactGroups ||
