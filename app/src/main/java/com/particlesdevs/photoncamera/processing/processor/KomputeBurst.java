@@ -30,6 +30,15 @@ public final class KomputeBurst {
     ByteBuffer bayer;
     private ByteBuffer kernels;
     private final java.util.ArrayList<ByteBuffer> remosaicBuffers = new java.util.ArrayList<>();
+    // Bounded pool for parallel per-frame remosaic in collect(): the native
+    // kernel's scratch is thread-local, so frames remosaic concurrently
+    // with identical output. Daemon threads, app-lifetime.
+    private static final java.util.concurrent.ExecutorService REMOSAIC_POOL =
+            java.util.concurrent.Executors.newFixedThreadPool(2, r -> {
+                Thread t = new Thread(r, "Remosaic");
+                t.setDaemon(true);
+                return t;
+            });
     private Point kernelSize;
     private float kernelSigma;
 
@@ -144,6 +153,10 @@ public final class KomputeBurst {
         // their buffers must stay alive until the burst finishes, so collect
         // never closes frames -- merge()'s finally block does.
         boolean quad = Parameters.isQuadSensorMode(params.effectiveSensorMode);
+        // Parallel remosaic pre-pass for multi-frame quad bursts (see
+        // remosaicFramesParallel): null when not applicable.
+        java.nio.ByteBuffer[] preRem = quad ? remosaicFramesParallel(ref) : null;
+        int frameIndex = 0;
         for (ImageFrame frame : frames) {
             float[] h = useGyro && frame != ref ? GyroAlignment.between(ref, frame, params) : null;
             java.nio.ByteBuffer srcBuf = frame.buffer;
@@ -156,10 +169,15 @@ public final class KomputeBurst {
             if (quad) {
                 // Per-frame software remosaic (quad -> Bayer mosaic), then the
                 // pre-existing ESD4D merge + Bayer processing apply unchanged.
-                java.nio.ByteBuffer rem = Allocator.allocate(Math.multiplyExact(frame.width, frame.height) * 2);
-                nativeRemosaicQuad(srcBuf, srcBits, srcFp16, rem, frame.width, frame.height,
-                        Parameters.quadPhaseForCrop(params.effectiveSensorMode, frameCropX, frameCropY),
-                        params.quadDetailGainR, params.quadDetailGainG, params.quadDetailGainB);
+                java.nio.ByteBuffer rem;
+                if (preRem != null) {
+                    rem = preRem[frameIndex];
+                } else {
+                    rem = Allocator.allocate(Math.multiplyExact(frame.width, frame.height) * 2);
+                    nativeRemosaicQuad(srcBuf, srcBits, srcFp16, rem, frame.width, frame.height,
+                            Parameters.quadPhaseForCrop(params.effectiveSensorMode, frameCropX, frameCropY),
+                            params.quadDetailGainR, params.quadDetailGainG, params.quadDetailGainB);
+                }
                 remosaicBuffers.add(rem);
                 srcBuf = rem;
                 srcBits = 0;
@@ -169,7 +187,41 @@ public final class KomputeBurst {
             add(burst, srcBuf, srcBits, srcFp16, frame.pair.layerMpy,
                     frame.pair.iso, frame.pair.exposure, frameCropX, frameCropY, srcBinned,
                     frameHomography);
+            frameIndex++;
         }
+    }
+
+    /**
+     * Parallel per-frame quad remosaic for multi-frame bursts: per-frame
+     * remosaic dominates collect time and frames are independent; the
+     * native kernel's scratch is thread-local so 2 frames remosaic at
+     * once with identical output. Gated by frame count and a scratch-RAM
+     * budget (~23 B/px/thread across the kernel's planes). Returns null
+     * when not applicable (caller falls back to sequential remosaic).
+     * Results land in indexed slots so sequential add() order is unchanged.
+     */
+    private java.nio.ByteBuffer[] remosaicFramesParallel(ImageFrame ref) {
+        if (frames.size() < 4) return null;
+        long pxCount = (long) ref.width * ref.height;
+        if (pxCount <= 0 || pxCount >= 60_000_000L) return null;
+        final java.nio.ByteBuffer[] preRem = new java.nio.ByteBuffer[frames.size()];
+        java.util.List<java.util.concurrent.Future<?>> futs = new java.util.ArrayList<>(frames.size());
+        for (int pi = 0; pi < frames.size(); pi++) {
+            final int fi = pi;
+            final ImageFrame pf = frames.get(fi);
+            futs.add(REMOSAIC_POOL.submit(() -> {
+                java.nio.ByteBuffer rem = Allocator.allocate(Math.multiplyExact(pf.width, pf.height) * 2);
+                nativeRemosaicQuad(pf.buffer, pf.packedBits, pf.fp16, rem, pf.width, pf.height,
+                        Parameters.quadPhaseForCrop(params.effectiveSensorMode, pf.cropOriginX, pf.cropOriginY),
+                        params.quadDetailGainR, params.quadDetailGainG, params.quadDetailGainB);
+                preRem[fi] = rem;
+                return null;
+            }));
+        }
+        for (java.util.concurrent.Future<?> f : futs) {
+            try { f.get(); } catch (Exception e) { throw new IllegalStateException("remosaic failed", e); }
+        }
+        return preRem;
     }
 
     private double[] calibration(boolean commit, double s, double o, float confidence) {
