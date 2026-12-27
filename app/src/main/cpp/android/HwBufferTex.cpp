@@ -398,7 +398,7 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
         auto at = [&](int i, int j) -> float {
             i = i < 0 ? 0 : (i >= gh ? gh - 1 : i);
             j = j < 0 ? 0 : (j >= gw ? gw - 1 : j);
-            return Mblk[(2 * j + oy) * mw + (2 * i + ox)];
+            return Mblk[(2 * i + oy) * mw + (2 * j + ox)];
         };
         float top = at(iv, iu) * (1 - fu) + at(iv, iu + 1) * fu;
         float bot = at(iv + 1, iu) * (1 - fu) + at(iv + 1, iu + 1) * fu;
