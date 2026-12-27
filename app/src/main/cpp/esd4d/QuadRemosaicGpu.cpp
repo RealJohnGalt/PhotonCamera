@@ -98,6 +98,22 @@ float residSigmaOf(const uint32_t* words, int w, int h) {
     std::nth_element(samples.begin(), samples.begin() + mid, samples.end());
     return std::min(samples[mid] / 0.6745f, 32.f);
 }
+
+// Burst-scoped tensor cache: allocated on a burst's first frame, released
+// between bursts by releaseRemosaicQuadTensorCache() so ~700MB of host
+// tensors is not retained at app level. All access under remosaicMutex().
+struct TensorCache {
+    size_t inWords = 0, planeWords = 0, meanWords = 0;
+    std::shared_ptr<kp::TensorT<uint32_t>> input, unpacked, means, coarseR, coarseG, coarseB, resid, outT;
+};
+TensorCache& tensorCache() {
+    static TensorCache cache;
+    return cache;
+}
+std::mutex& remosaicMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
 } // namespace
 
 bool remosaicQuadGpu(gpu::ComputeContext& context, const uint8_t* src, size_t srcBytes,
@@ -105,8 +121,7 @@ bool remosaicQuadGpu(gpu::ComputeContext& context, const uint8_t* src, size_t sr
                      float gainR, float gainG, float gainB) {
     try {
         if (w < 4 || h < 4 || (w & 1) || (h & 1) || !src || !dst) return false;
-        static std::mutex gpuMutex;
-        std::lock_guard<std::mutex> lock(gpuMutex);
+        std::lock_guard<std::mutex> lock(remosaicMutex());
         auto& gpu = context.device();
         if (gpu.getDeviceProperties().deviceType == vk::PhysicalDeviceType::eDiscreteGpu)
             return false;
@@ -114,14 +129,9 @@ bool remosaicQuadGpu(gpu::ComputeContext& context, const uint8_t* src, size_t sr
         const unsigned mw = unsigned(w / 2), mh = unsigned(h / 2);
         const float thresh = prefilterThresh(src, w, h, packedMode);
         const size_t inWords = (srcBytes + 3) / 4;
-        // Tensor cache: fresh Vulkan host allocations cost ~230ms/frame at
-        // 50MP (45% of remosaic). Reuse one set across frames (this fn is
-        // mutex-serialized); reallocated only when a size changes.
-        struct TensorCache {
-            size_t inWords = 0, planeWords = 0, meanWords = 0;
-            std::shared_ptr<kp::TensorT<uint32_t>> input, unpacked, means, coarseR, coarseG, coarseB, resid, outT;
-        };
-        static TensorCache tcache;
+        // Burst-scoped tensor cache (see TensorCache above): reuse one set
+        // across the burst's frames; fresh allocations cost ~230ms at 50MP.
+        TensorCache& tcache = tensorCache();
         if (tcache.inWords != inWords) {
             tcache.input = gpu.tensorT<uint32_t>(inWords, Memory::eHost);
             tcache.inWords = inWords;
@@ -228,5 +238,13 @@ bool remosaicQuadGpu(gpu::ComputeContext& context, const uint8_t* src, size_t sr
     } catch (const std::exception&) {
         return false;
     }
+}
+
+// Free the burst-scoped tensor cache. In-flight remosaic calls hold their
+// own shared_ptr copies, so this is safe under concurrent bursts; the next
+// call reallocates. No-op when the cache is empty.
+void releaseRemosaicQuadTensorCache() {
+    std::lock_guard<std::mutex> lock(remosaicMutex());
+    tensorCache() = TensorCache{};
 }
 } // namespace photon::esd4d

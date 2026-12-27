@@ -356,3 +356,10 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
         return JNI_FALSE;
     }
 }
+
+// Burst end: free the GPU remosaic tensor cache (no cross-shot retention).
+extern "C" JNIEXPORT void JNICALL
+Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeReleaseRemosaicQuadTensors(
+        JNIEnv*, jclass) {
+    photon::esd4d::releaseRemosaicQuadTensorCache();
+}
