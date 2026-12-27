@@ -110,6 +110,14 @@ public final class KomputeBurst {
     private static native void nativeRemosaicQuad(java.nio.ByteBuffer in, int bits, boolean fp16,
             java.nio.ByteBuffer out, int w, int h, int phase, float gainR, float gainG, float gainB);
 
+    /** GPU compute remosaic (zero-copy on unified memory); false = CPU fallback. */
+    private static native boolean nativeRemosaicQuadGpu(java.nio.ByteBuffer in, int bits, boolean fp16,
+            java.nio.ByteBuffer out, int w, int h, int phase, float gainR, float gainG, float gainB,
+            String cacheDir);
+
+    // 0 = untried, 1 = GPU ok, -1 = GPU failed (CPU kernel permanently).
+    private static int sGpuRemosaicState = 0;
+
     private static native boolean nativeProbeRawGpuAlloc(int w, int h, int ahbFormat, int usage);
 
     /**
@@ -155,7 +163,7 @@ public final class KomputeBurst {
         boolean quad = Parameters.isQuadSensorMode(params.effectiveSensorMode);
         // Parallel remosaic pre-pass for multi-frame quad bursts (see
         // remosaicFramesParallel): null when not applicable.
-        java.nio.ByteBuffer[] preRem = quad ? remosaicFramesParallel(ref) : null;
+        java.nio.ByteBuffer[] preRem = (quad && sGpuRemosaicState < 0) ? remosaicFramesParallel(ref) : null;
         int frameIndex = 0;
         for (ImageFrame frame : frames) {
             float[] h = useGyro && frame != ref ? GyroAlignment.between(ref, frame, params) : null;
@@ -167,10 +175,31 @@ public final class KomputeBurst {
             int frameCropY = frame.cropOriginY;
             float[] frameHomography = h == null ? null : GyroAlignment.columnMajor(h);
             if (quad) {
-                // Per-frame software remosaic (quad -> Bayer mosaic), then the
+                // Per-frame remosaic (quad -> Bayer mosaic), then the
                 // pre-existing ESD4D merge + Bayer processing apply unchanged.
+                // GPU compute first (serialized on the GPU queue); CPU kernel
+                // (parallel pre-pass or inline) is the fallback.
                 java.nio.ByteBuffer rem;
-                if (preRem != null) {
+                boolean gpuOk = false;
+                if (sGpuRemosaicState >= 0) {
+                    rem = Allocator.allocate(Math.multiplyExact(frame.width, frame.height) * 2);
+                    try {
+                        gpuOk = nativeRemosaicQuadGpu(srcBuf, srcBits, srcFp16, rem, frame.width, frame.height,
+                                Parameters.quadPhaseForCrop(params.effectiveSensorMode, frameCropX, frameCropY),
+                                params.quadDetailGainR, params.quadDetailGainG, params.quadDetailGainB,
+                                PhotonCamera.getAppContext().getCacheDir().getAbsolutePath());
+                    } catch (Throwable t) {
+                        gpuOk = false;
+                    }
+                    if (gpuOk) {
+                        sGpuRemosaicState = 1;
+                    } else {
+                        sGpuRemosaicState = -1;
+                        nativeRemosaicQuad(srcBuf, srcBits, srcFp16, rem, frame.width, frame.height,
+                                Parameters.quadPhaseForCrop(params.effectiveSensorMode, frameCropX, frameCropY),
+                                params.quadDetailGainR, params.quadDetailGainG, params.quadDetailGainB);
+                    }
+                } else if (preRem != null) {
                     rem = preRem[frameIndex];
                 } else {
                     rem = Allocator.allocate(Math.multiplyExact(frame.width, frame.height) * 2);

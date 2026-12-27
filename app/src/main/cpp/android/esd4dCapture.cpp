@@ -8,6 +8,8 @@
 #include "KernelSupportOwner.hpp"
 #include "esd4d/Tunables.hpp"
 #include "framework/kompute/ComputeContext.hpp"
+#include "QuadRemosaicGpu.hpp"
+#include <algorithm>
 #include <cstring>
 #include <jni.h>
 #include <thread>
@@ -15,6 +17,7 @@
 #include "halide/refineNet/refine_net.h"
 #endif
 #include <android/asset_manager_jni.h>
+#include <android/log.h>
 #include <stdexcept>
 
 using namespace photon::esd4d;
@@ -309,5 +312,33 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_particlesdevs_photoncamera_process
     } catch (const std::exception& e) {
         report(env, e);
         return nullptr;
+    }
+}
+
+// GPU compute quad remosaic (zero-copy on unified memory): unpack +
+// prefilter + block means (dispatch A), coarse/residual planes (B),
+// soft-clip composite (C). Mirrors nativeRemosaicQuad stage-for-stage;
+// output is the same sensor-domain u16 Bayer mosaic. Returns false on any
+// failure so the caller falls back to the CPU kernel. Serialized by a
+// mutex (Kompute sequences are not safe for concurrent submission).
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemosaicQuadGpu(
+        JNIEnv* env, jclass, jobject in, jint bits, jboolean fp16, jobject out,
+        jint w, jint h, jint phase, jfloat gainR, jfloat gainG, jfloat gainB, jstring cacheDir) {
+    try {
+        if (w < 4 || h < 4 || (w & 1) || (h & 1)) return JNI_FALSE;
+        const bool packed10 = bits == 10;
+        if ((bits != 0 && !packed10) || (packed10 && fp16)) return JNI_FALSE;
+        const size_t pixels = size_t(w) * size_t(h);
+        const size_t inBytes = packed10 ? (pixels * 10 + 7) / 8 : pixels * 2;
+        const uint8_t* src = static_cast<const uint8_t*>(buffer(env, in, inBytes));
+        auto* dst = static_cast<uint16_t*>(buffer(env, out, pixels * 2));
+        auto ctx = photon::gpu::ComputeContext::shared(directory(env, cacheDir));
+        const uint32_t mode = packed10 ? 2u : (fp16 ? 1u : 0u);
+        return remosaicQuadGpu(*ctx, src, inBytes, mode, dst, w, h, phase, gainR, gainG, gainB)
+                ? JNI_TRUE : JNI_FALSE;
+    } catch (const std::exception& e) {
+        __android_log_print(ANDROID_LOG_ERROR, "ESD4D", "GPU remosaic failed: %s", e.what());
+        return JNI_FALSE;
     }
 }

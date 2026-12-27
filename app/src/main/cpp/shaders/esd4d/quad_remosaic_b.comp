@@ -1,0 +1,99 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "workgroup.glsl"
+// GPU port of the CPU remosaic middle stage: coarse planes (bilinear
+// upsample of the macro block-mean lattice) + per-sample residuals,
+// stored as fp16 planes. planeMode selects the written plane
+// (0=R, 1=G, 2=B, 3=residual) so each TensorPass dispatch writes one
+// output; other planes are recomputed from the shared Means/Unpacked
+// inputs (L2-resident). One thread per macro cell.
+layout(std430,binding=0) readonly buffer Means {uint means[];};
+layout(std430,binding=1) readonly buffer Unpacked {uint unpackedWords[];};
+layout(std430,binding=2) buffer CoarseR {uint coarseR[];};
+layout(std430,binding=3) buffer CoarseG {uint coarseG[];};
+layout(std430,binding=4) buffer CoarseB {uint coarseB[];};
+layout(std430,binding=5) buffer Resid {uint resid[];};
+layout(push_constant) uniform Params {
+    ivec2 rawSize;
+    ivec2 phaseXY;
+    uint planeMode;
+};
+
+float meanAt(int x, int y) {
+    ivec2 m = rawSize / 2;
+    int mx = clamp(x, 0, m.x - 1);
+    int my = clamp(y, 0, m.y - 1);
+    return unpackHalf2x16(means[my * m.x + mx]).x;
+}
+
+uint unpackedAt(int idx) {
+    return (unpackedWords[idx >> 1] >> (16u * uint(idx & 1))) & 0xFFFFu;
+}
+
+float upsampleSub(int ox, int oy, vec2 pos) {
+    ivec2 g = rawSize / 4;
+    float u = (pos.x - (float(ox) * 2.0 + 0.5)) * 0.25;
+    float v = (pos.y - (float(oy) * 2.0 + 0.5)) * 0.25;
+    int iu = clamp(int(floor(u)), 0, max(g.x - 2, 0));
+    int iv = clamp(int(floor(v)), 0, max(g.y - 2, 0));
+    float fu = clamp(u - float(iu), 0.0, 1.0);
+    float fv = clamp(v - float(iv), 0.0, 1.0);
+    float top = meanAt(2 * iu + ox, 2 * iv + oy) * (1.0 - fu) + meanAt(2 * iu + ox + 2, 2 * iv + oy) * fu;
+    float bot = meanAt(2 * iu + ox, 2 * iv + oy + 2) * (1.0 - fu) + meanAt(2 * iu + ox + 2, 2 * iv + oy + 2) * fu;
+    return top * (1.0 - fv) + bot * fv;
+}
+
+int macroColor(int mx, int my) {
+    int fx = (mx & 1) ^ phaseXY.x;
+    int fy = (my & 1) ^ phaseXY.y;
+    return (fx + fy == 1) ? 1 : (fx == 0 ? 0 : 2);
+}
+
+void storeR(int idx, float v) {
+    uint hw = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    if ((idx & 1) == 0) coarseR[idx >> 1] = (coarseR[idx >> 1] & 0xFFFF0000u) | hw;
+    else coarseR[idx >> 1] = (coarseR[idx >> 1] & 0x0000FFFFu) | (hw << 16);
+}
+void storeG(int idx, float v) {
+    uint hw = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    if ((idx & 1) == 0) coarseG[idx >> 1] = (coarseG[idx >> 1] & 0xFFFF0000u) | hw;
+    else coarseG[idx >> 1] = (coarseG[idx >> 1] & 0x0000FFFFu) | (hw << 16);
+}
+void storeB(int idx, float v) {
+    uint hw = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    if ((idx & 1) == 0) coarseB[idx >> 1] = (coarseB[idx >> 1] & 0xFFFF0000u) | hw;
+    else coarseB[idx >> 1] = (coarseB[idx >> 1] & 0x0000FFFFu) | (hw << 16);
+}
+void storeResid(int idx, float v) {
+    uint hw = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    if ((idx & 1) == 0) resid[idx >> 1] = (resid[idx >> 1] & 0xFFFF0000u) | hw;
+    else resid[idx >> 1] = (resid[idx >> 1] & 0x0000FFFFu) | (hw << 16);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 m = rawSize / 2;
+    if (p.x >= m.x || p.y >= m.y) return;
+    int px = phaseXY.x;
+    int py = phaseXY.y;
+    for (int dy = 0; dy < 2; dy++) {
+        for (int dx = 0; dx < 2; dx++) {
+            vec2 pos = vec2(2 * p + ivec2(dx, dy));
+            int idx = int(pos.y) * rawSize.x + int(pos.x);
+            if (planeMode == 0u) {
+                storeR(idx, upsampleSub(px, py, pos));
+            } else if (planeMode == 2u) {
+                storeB(idx, upsampleSub(px ^ 1, py ^ 1, pos));
+            } else if (planeMode == 1u) {
+                storeG(idx, 0.5 * (upsampleSub(px ^ 1, py, pos) + upsampleSub(px, py ^ 1, pos)));
+            } else {
+                float cR = upsampleSub(px, py, pos);
+                float cB = upsampleSub(px ^ 1, py ^ 1, pos);
+                float cG = 0.5 * (upsampleSub(px ^ 1, py, pos) + upsampleSub(px, py ^ 1, pos));
+                int ch = macroColor(p.x, p.y);
+                float c0 = ch == 0 ? cR : (ch == 1 ? cG : cB);
+                storeResid(idx, float(unpackedAt(idx)) - c0);
+            }
+        }
+    }
+}

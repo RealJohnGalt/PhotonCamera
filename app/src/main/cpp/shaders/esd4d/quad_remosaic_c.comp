@@ -1,0 +1,108 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "workgroup.glsl"
+// GPU port of the CPU remosaic final stage: interpolate residuals over each
+// channel's sample lattice, soft-clip detail (noise-sigma + local gradient
+// limit), add to coarse planes, write the Bayer mosaic (u16 words).
+// One thread per macro cell computes its 2x2 outputs.
+layout(std430,binding=0) readonly buffer CoarseR {uint coarseR[];};
+layout(std430,binding=1) readonly buffer CoarseG {uint coarseG[];};
+layout(std430,binding=2) readonly buffer CoarseB {uint coarseB[];};
+layout(std430,binding=3) readonly buffer Resid {uint resid[];};
+layout(std430,binding=4) buffer Output {uint outWords[];};
+layout(push_constant) uniform Params {
+    ivec2 rawSize;
+    ivec2 phaseXY;
+    vec3 gains;
+    float residSigma;
+};
+
+float halfR(int idx) {
+    uint hw = (coarseR[idx >> 1] >> (16u * uint(idx & 1))) & 0xFFFFu;
+    return unpackHalf2x16(hw).x;
+}
+float halfG(int idx) {
+    uint hw = (coarseG[idx >> 1] >> (16u * uint(idx & 1))) & 0xFFFFu;
+    return unpackHalf2x16(hw).x;
+}
+float halfB(int idx) {
+    uint hw = (coarseB[idx >> 1] >> (16u * uint(idx & 1))) & 0xFFFFu;
+    return unpackHalf2x16(hw).x;
+}
+float halfResid(int idx) {
+    uint hw = (resid[idx >> 1] >> (16u * uint(idx & 1))) & 0xFFFFu;
+    return unpackHalf2x16(hw).x;
+}
+
+float sampleCoord(float t, int o) {
+    int i = int(floor((t - 2.0 * float(o)) / 4.0));
+    float d = t - (4.0 * float(i) + 2.0 * float(o));
+    return 2.0 * float(i) + (d <= 0.0 ? 0.0 : d <= 1.0 ? d : 1.0 + (d - 1.0) / 3.0);
+}
+
+float interpResid(int ox, int oy, vec2 pos) {
+    ivec2 m = rawSize / 2;
+    float u = sampleCoord(pos.x, ox);
+    float v = sampleCoord(pos.y, oy);
+    int iu = clamp(int(floor(u)), 0, max(m.x - 2, 0));
+    int iv = clamp(int(floor(v)), 0, max(m.y - 2, 0));
+    float fu = clamp(u - float(iu), 0.0, 1.0);
+    float fv = clamp(v - float(iv), 0.0, 1.0);
+    int bx0 = 4 * (iu >> 1) + 2 * ox + (iu & 1);
+    int by0 = 4 * (iv >> 1) + 2 * oy + (iv & 1);
+    int bx1 = 4 * ((iu + 1) >> 1) + 2 * ox + ((iu + 1) & 1);
+    int by1 = 4 * ((iv + 1) >> 1) + 2 * oy + ((iv + 1) & 1);
+    bx0 = clamp(bx0, 0, rawSize.x - 1); by0 = clamp(by0, 0, rawSize.y - 1);
+    bx1 = clamp(bx1, 0, rawSize.x - 1); by1 = clamp(by1, 0, rawSize.y - 1);
+    float top = halfResid(by0 * rawSize.x + bx0) * (1.0 - fu) + halfResid(by0 * rawSize.x + bx1) * fu;
+    float bot = halfResid(by1 * rawSize.x + bx0) * (1.0 - fu) + halfResid(by1 * rawSize.x + bx1) * fu;
+    return top * (1.0 - fv) + bot * fv;
+}
+
+float clipDetail(float dval, ivec2 pos) {
+    int xm = max(pos.x - 1, 0);
+    int xp = min(pos.x + 1, rawSize.x - 1);
+    int ym = max(pos.y - 1, 0);
+    int yp = min(pos.y + 1, rawSize.y - 1);
+    float gx = abs(halfG(pos.y * rawSize.x + xp) - halfG(pos.y * rawSize.x + xm));
+    float gy = abs(halfG(yp * rawSize.x + pos.x) - halfG(ym * rawSize.x + pos.x));
+    float limit = 3.0 * residSigma + 0.75 * max(gx, gy);
+    if (limit < 1e-3) return dval;
+    return limit * tanh(dval / limit);
+}
+
+int macroColor(int mx, int my) {
+    int fx = (mx & 1) ^ phaseXY.x;
+    int fy = (my & 1) ^ phaseXY.y;
+    return (fx + fy == 1) ? 1 : (fx == 0 ? 0 : 2);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 m = rawSize / 2;
+    if (p.x >= m.x || p.y >= m.y) return;
+    int px = phaseXY.x;
+    int py = phaseXY.y;
+    for (int dy = 0; dy < 2; dy++) {
+        for (int dx = 0; dx < 2; dx++) {
+            ivec2 pos2 = 2 * p + ivec2(dx, dy);
+            vec2 pos = vec2(pos2);
+            int idx = pos2.y * rawSize.x + pos2.x;
+            int ch = macroColor(p.x, p.y);
+            float v;
+            if (ch == 0) {
+                v = halfR(idx) + clipDetail(gains.x * interpResid(px, py, pos), pos2);
+            } else if (ch == 2) {
+                v = halfB(idx) + clipDetail(gains.z * interpResid(px ^ 1, py ^ 1, pos), pos2);
+            } else {
+                v = halfG(idx) + clipDetail(gains.y * 0.5 * (interpResid(px ^ 1, py, pos) + interpResid(px, py ^ 1, pos)), pos2);
+            }
+            int ivv = int(v + 0.5);
+            uint uv = uint(clamp(ivv, 0, 65535));
+            if ((idx & 1) == 0)
+                outWords[idx >> 1] = (outWords[idx >> 1] & 0xFFFF0000u) | uv;
+            else
+                outWords[idx >> 1] = (outWords[idx >> 1] & 0x0000FFFFu) | (uv << 16);
+        }
+    }
+}
