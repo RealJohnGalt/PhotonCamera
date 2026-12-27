@@ -18,4 +18,7 @@ namespace photon::esd4d {
 bool remosaicQuadGpu(gpu::ComputeContext& context, const uint8_t* src, size_t srcBytes,
                      uint32_t packedMode, uint16_t* dst, int w, int h, int phase,
                      float gainR, float gainG, float gainB);
+
+// Release the burst-scoped tensor cache (call at burst end; see .cpp).
+void releaseRemosaicQuadTensorCache();
 } // namespace photon::esd4d

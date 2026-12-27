@@ -111,6 +111,9 @@ public final class KomputeBurst {
             java.nio.ByteBuffer out, int w, int h, int phase, float gainR, float gainG, float gainB);
 
     /** GPU compute remosaic (zero-copy on unified memory); false = CPU fallback. */
+    /** Free the GPU remosaic tensor cache at burst end (no cross-shot retention). */
+    private static native void nativeReleaseRemosaicQuadTensors();
+
     private static native boolean nativeRemosaicQuadGpu(java.nio.ByteBuffer in, int bits, boolean fp16,
             java.nio.ByteBuffer out, int w, int h, int phase, float gainR, float gainG, float gainB,
             String cacheDir);
@@ -217,6 +220,16 @@ public final class KomputeBurst {
                     frame.pair.iso, frame.pair.exposure, frameCropX, frameCropY, srcBinned,
                     frameHomography);
             frameIndex++;
+        }
+        // GPU remosaic tensors are burst-scoped: free them now (~700MB at
+        // 50MP) so nothing is retained between shots; the next burst
+        // reallocates once and reuses across its frames. Best-effort: the
+        // library may not be loaded on paths that never touched the GPU.
+        if (quad) {
+            try {
+                nativeReleaseRemosaicQuadTensors();
+            } catch (Throwable ignored) {
+            }
         }
     }
 
