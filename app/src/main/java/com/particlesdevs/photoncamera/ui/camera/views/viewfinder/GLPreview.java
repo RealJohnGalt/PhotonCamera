@@ -403,10 +403,6 @@ public class GLPreview extends GLSurfaceView {
         if (mRenderer != null) mRenderer.clearSnapshotLayer();
     }
 
-    /** Gainmap-simulation strength for the blit LLF gain (0 = off). */
-    public void setGainmapSim(float strength) {
-        if (mRenderer != null) mRenderer.setGainmapSim(strength);
-    }
 
     public boolean isAvailable() {
         return surfaceAlive && mRenderer != null && mRenderer.getmSTexture() != null;
