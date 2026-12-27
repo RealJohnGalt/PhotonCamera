@@ -89,6 +89,7 @@ add_subdirectory(../framework/kompute "${CMAKE_CURRENT_BINARY_DIR}/framework/kom
 add_library(photon_esd4d STATIC
     ../shaders/PreparePipelines.cpp
     Shader.cpp
+    QuadRemosaicGpu.cpp
     MergeQueue.cpp
     HotPixelMap.cpp
     nodes/BurstAlignment.cpp

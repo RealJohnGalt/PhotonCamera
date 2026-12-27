@@ -1,0 +1,66 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "workgroup.glsl"
+// GPU port of the CPU quad remosaic front-end (nativeRemosaicQuad stages
+// 1-2). planeMode 0: unpack samples (packed10/u16/fp16) + hot/dead-pixel
+// prefilter -> Unpacked. planeMode 1: macro block means of Unpacked ->
+// Means. One thread per macro cell; word-atomic writes, no atomics.
+layout(std430,binding=0) readonly buffer Input {uint words[];};
+layout(std430,binding=1) buffer Unpacked {uint unpackedWords[];};
+layout(std430,binding=2) buffer Means {uint means[];};
+layout(push_constant) uniform Params {
+    ivec2 rawSize;
+    uint packedMode;
+    uint planeMode;
+    float thresh;
+};
+
+uint sampleAt(int idx) {
+    if (packedMode == 2u) {
+        uint bit = uint(idx) * 10u;
+        uint word = bit >> 5u, off = bit & 31u;
+        uint v = words[word] >> off;
+        if (off > 22u) v |= words[word + 1u] << (32u - off);
+        return v & 1023u;
+    }
+    uint hw = (words[idx >> 1] >> (16u * uint(idx & 1))) & 0xFFFFu;
+    if (packedMode == 1u) {
+        float f = unpackHalf2x16(hw).x * 1023.0;
+        f = clamp(f, 0.0, 1023.0);
+        return uint(f + 0.5);
+    }
+    return hw;
+}
+
+uint unpackedAt(int idx) {
+    return (unpackedWords[idx >> 1] >> (16u * uint(idx & 1))) & 0xFFFFu;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 m = rawSize / 2;
+    if (p.x >= m.x || p.y >= m.y) return;
+    ivec2 base = 2 * p;
+    if (planeMode == 1u) {
+        float mean = 0.25 * (float(unpackedAt(base.y * rawSize.x + base.x)) +
+                             float(unpackedAt(base.y * rawSize.x + base.x + 1)) +
+                             float(unpackedAt((base.y + 1) * rawSize.x + base.x)) +
+                             float(unpackedAt((base.y + 1) * rawSize.x + base.x + 1)));
+        means[p.y * m.x + p.x] = packHalf2x16(vec2(mean, 0.0));
+        return;
+    }
+    uint s[4];
+    s[0] = sampleAt(base.y * rawSize.x + base.x);
+    s[1] = sampleAt(base.y * rawSize.x + base.x + 1);
+    s[2] = sampleAt((base.y + 1) * rawSize.x + base.x);
+    s[3] = sampleAt((base.y + 1) * rawSize.x + base.x + 1);
+    for (int i = 0; i < 4; i++) {
+        float o[3];
+        int n = 0;
+        for (int j = 0; j < 4; j++) if (j != i) o[n++] = float(s[j]);
+        float med = o[0] + o[1] + o[2] - min(min(o[0], o[1]), o[2]) - max(max(o[0], o[1]), o[2]);
+        if (abs(float(s[i]) - med) > thresh) s[i] = uint(med + 0.5);
+    }
+    unpackedWords[(base.y * rawSize.x + base.x) >> 1] = s[0] | (s[1] << 16);
+    unpackedWords[((base.y + 1) * rawSize.x + base.x) >> 1] = s[2] | (s[3] << 16);
+}
