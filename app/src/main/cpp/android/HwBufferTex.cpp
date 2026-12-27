@@ -12,6 +12,7 @@
 #include <vector>
 #include <memory>
 #include <mutex>
+#include <atomic>
 #include <cstring>
 #include <cmath>
 #include <omp.h>
@@ -203,6 +204,21 @@ static inline float halfToFloatH(uint16_t h) {
     return v;
 }
 
+static inline uint16_t floatToHalfH(float v) {
+    uint32_t x;
+    std::memcpy(&x, &v, sizeof(x));
+    uint32_t sign = (x >> 16) & 0x8000;
+    int exp = int((x >> 23) & 0xff) - 112;
+    uint32_t mant = x & 0x7fffff;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant |= 0x800000;
+        return static_cast<uint16_t>(sign | (mant >> (14 - exp)));
+    }
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7c00);
+    return static_cast<uint16_t>(sign | (exp << 10) | (mant >> 13));
+}
+
 // Per-call scratch for nativeRemosaicQuad, pooled and reused across calls.
 // Plain statics were shared by all callers (unsafe once collect() remosaics
 // frames in parallel); thread_local is WRONG here because OpenMP workers
@@ -210,9 +226,14 @@ static inline float halfToFloatH(uint16_t h) {
 // shared by the caller's OpenMP team via reference capture.
 struct RemosaicScratch {
     std::vector<uint16_t> unpacked;
-    std::vector<float> Mblk, subR, subB, subG1, subG2, coarseR, coarseG, coarseB, resid;
+    std::vector<float> Mblk;
+    // Coarse/residual planes stored as fp16: they dominate the kernel's
+    // memory traffic (4 full-res planes); values are smooth means/detail
+    // where fp16's ~1DN quantization at 10-bit magnitudes is invisible.
+    std::vector<uint16_t> coarseR, coarseG, coarseB, resid;
 };
 static std::mutex gRemosaicScratchMutex;
+static std::atomic<int> gRemosaicActive{0};
 static std::vector<std::unique_ptr<RemosaicScratch>> gRemosaicScratchPool;
 struct RemosaicScratchGuard {
     RemosaicScratch* s = nullptr;
@@ -224,9 +245,11 @@ struct RemosaicScratchGuard {
         } else {
             s = new RemosaicScratch();
         }
+        gRemosaicActive.fetch_add(1);
     }
     ~RemosaicScratchGuard() {
         if (!s) return;
+        gRemosaicActive.fetch_sub(1);
         std::lock_guard<std::mutex> lock(gRemosaicScratchMutex);
         gRemosaicScratchPool.emplace_back(s);
     }
@@ -247,9 +270,13 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
     // kernel (50MP frames took >100s under the inherited pin). Static
     // scratch below assumes the serial caller in KomputeBurst.collect()
     // (same contract as `unpacked`).
-    const int nThreads = std::min(8, std::max(1, omp_get_num_procs()));
     RemosaicScratchGuard scratchGuard;
     RemosaicScratch& scratch = *scratchGuard.s;
+    // Cap concurrent OpenMP teams: parallel collect() callers each spawn a
+    // team; 2 hosts x 8 workers on 8 cores thrashes. First caller keeps the
+    // full team, concurrent callers share the core budget.
+    const int activeCalls = std::max(1, gRemosaicActive.load());
+    const int nThreads = std::max(2, std::min(8, 8 / activeCalls));
     auto& unpacked = scratch.unpacked;
     unpacked.resize(pixels);
     if (fp16) {
@@ -363,7 +390,7 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
             resY[o][t] = {ri, rf};
         }
     }
-    auto upsampleSub = [&](const std::vector<float>& sub, int ox, int oy, float x, float y) -> float {
+    auto upsampleSub = [&](int ox, int oy, float x, float y) -> float {
         const AxisW& ax = upX[ox][int(x)];
         const AxisW& ay = upY[oy][int(y)];
         int iu = ax.i, iv = ay.i;
@@ -371,27 +398,12 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
         auto at = [&](int i, int j) -> float {
             i = i < 0 ? 0 : (i >= gh ? gh - 1 : i);
             j = j < 0 ? 0 : (j >= gw ? gw - 1 : j);
-            return sub[i * gw + j];
+            return Mblk[(2 * j + oy) * mw + (2 * i + ox)];
         };
         float top = at(iv, iu) * (1 - fu) + at(iv, iu + 1) * fu;
         float bot = at(iv + 1, iu) * (1 - fu) + at(iv + 1, iu + 1) * fu;
         return top * (1 - fv) + bot * fv;
     };
-    auto& subR = scratch.subR;
-    auto& subB = scratch.subB;
-    auto& subG1 = scratch.subG1;
-    auto& subG2 = scratch.subG2;
-    subR.resize(gw * gh); subB.resize(gw * gh);
-    subG1.resize(gw * gh); subG2.resize(gw * gh);
-    #pragma omp parallel for schedule(static) num_threads(nThreads)
-    for (int j = 0; j < gh; j++) {
-        for (int i = 0; i < gw; i++) {
-            subR[j * gw + i] = Mblk[(2 * j + py) * mw + (2 * i + px)];
-            subB[j * gw + i] = Mblk[(2 * j + (py ^ 1)) * mw + (2 * i + (px ^ 1))];
-            subG1[j * gw + i] = Mblk[(2 * j + py) * mw + (2 * i + (px ^ 1))];
-            subG2[j * gw + i] = Mblk[(2 * j + (py ^ 1)) * mw + (2 * i + px)];
-        }
-    }
     // Coarse RGB planes + per-sample residuals in one pass: the residual
     // at p needs only p's own coarse value, so the separate sweep over
     // three full-res planes is redundant. Static scratch is reused across
@@ -407,13 +419,13 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
     for (int y = 0; y < h; y++) {
         for (int x = 0; x < w; x++) {
             int p = y * w + x;
-            coarseR[p] = upsampleSub(subR, px, py, float(x), float(y));
-            coarseB[p] = upsampleSub(subB, px ^ 1, py ^ 1, float(x), float(y));
-            coarseG[p] = 0.5f * (upsampleSub(subG1, px ^ 1, py, float(x), float(y)) +
-                                 upsampleSub(subG2, px, py ^ 1, float(x), float(y)));
+            coarseR[p] = floatToHalfH(upsampleSub(px, py, float(x), float(y)));
+            coarseB[p] = floatToHalfH(upsampleSub(px ^ 1, py ^ 1, float(x), float(y)));
+            coarseG[p] = floatToHalfH(0.5f * (upsampleSub(px ^ 1, py, float(x), float(y)) +
+                                 upsampleSub(px, py ^ 1, float(x), float(y))));
             int ch = macroColor(x >> 1, y >> 1);
-            float c0 = ch == 0 ? coarseR[p] : (ch == 1 ? coarseG[p] : coarseB[p]);
-            resid[p] = float(unpacked[p]) - c0;
+            float c0 = ch == 0 ? halfToFloatH(coarseR[p]) : (ch == 1 ? halfToFloatH(coarseG[p]) : halfToFloatH(coarseB[p]));
+            resid[p] = floatToHalfH(float(unpacked[p]) - c0);
         }
     }
     auto interpResid = [&](int ox, int oy, float x, float y) -> float {
@@ -426,7 +438,7 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
             int by = 4 * (sj >> 1) + 2 * oy + (sj & 1);
             bx = bx < 0 ? 0 : (bx >= w ? w - 1 : bx);
             by = by < 0 ? 0 : (by >= h ? h - 1 : by);
-            return resid[by * w + bx];
+            return halfToFloatH(resid[by * w + bx]);
         };
         float top = at(iu, iv) * (1 - fu) + at(iu + 1, iv) * fu;
         float bot = at(iu, iv + 1) * (1 - fu) + at(iu + 1, iv + 1) * fu;
@@ -441,7 +453,7 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
         samples.reserve(1u << 18);
         for (int y = 0; y < h; y += 16)
             for (int x = 0; x < w; x += 16)
-                samples.push_back(std::abs(resid[y * w + x]));
+                samples.push_back(std::abs(halfToFloatH(resid[y * w + x])));
         if (!samples.empty()) {
             size_t mid = samples.size() / 2;
             std::nth_element(samples.begin(), samples.begin() + mid, samples.end());
@@ -452,8 +464,8 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
     auto clipDetail = [&](float d, int x, int y) -> float {
         int xm = x > 0 ? x - 1 : 0, xp = x < w - 1 ? x + 1 : w - 1;
         int ym = y > 0 ? y - 1 : 0, yp = y < h - 1 ? y + 1 : h - 1;
-        float gx = std::abs(coarseG[y * w + xp] - coarseG[y * w + xm]);
-        float gy = std::abs(coarseG[yp * w + x] - coarseG[ym * w + x]);
+        float gx = std::abs(halfToFloatH(coarseG[y * w + xp]) - halfToFloatH(coarseG[y * w + xm]));
+        float gy = std::abs(halfToFloatH(coarseG[yp * w + x]) - halfToFloatH(coarseG[ym * w + x]));
         float L = 3.f * residSigma + 0.75f * std::max(gx, gy);
         if (L < 1e-3f) return d;
         return L * std::tanh(d / L);
@@ -466,9 +478,9 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
             int fx = (x & 1) ^ px;
             int ch = (fx + fy == 1) ? 1 : (fx == 0 ? 0 : 2);
             float v;
-            if (ch == 0) v = coarseR[y * w + x] + clipDetail(gainR * interpResid(px, py, float(x), float(y)), x, y);
-            else if (ch == 2) v = coarseB[y * w + x] + clipDetail(gainB * interpResid(px ^ 1, py ^ 1, float(x), float(y)), x, y);
-            else v = coarseG[y * w + x] + clipDetail(gainG * 0.5f * (interpResid(px ^ 1, py, float(x), float(y)) +
+            if (ch == 0) v = halfToFloatH(coarseR[y * w + x]) + clipDetail(gainR * interpResid(px, py, float(x), float(y)), x, y);
+            else if (ch == 2) v = halfToFloatH(coarseB[y * w + x]) + clipDetail(gainB * interpResid(px ^ 1, py ^ 1, float(x), float(y)), x, y);
+            else v = halfToFloatH(coarseG[y * w + x]) + clipDetail(gainG * 0.5f * (interpResid(px ^ 1, py, float(x), float(y)) +
                                                   interpResid(px, py ^ 1, float(x), float(y))), x, y);
             int ivv = int(v + 0.5f);
             orow[x] = static_cast<uint16_t>(ivv <= 0 ? 0 : ivv >= 65535 ? 65535 : ivv);
