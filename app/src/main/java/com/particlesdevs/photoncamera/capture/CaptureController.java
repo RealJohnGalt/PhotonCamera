@@ -74,6 +74,9 @@ import com.particlesdevs.photoncamera.R;
 import com.particlesdevs.photoncamera.api.Camera2ApiAutoFix;
 import com.particlesdevs.photoncamera.api.CameraEventsListener;
 import com.particlesdevs.photoncamera.api.CameraManager2;
+import com.particlesdevs.photoncamera.processing.render.Parameters;
+import com.particlesdevs.photoncamera.processing.render.RawVfExposureCurve;
+import com.particlesdevs.photoncamera.processing.render.RawVfToneSettings;
 import com.particlesdevs.photoncamera.processing.render.SpecificSettingSensor;
 import com.particlesdevs.photoncamera.api.CameraMode;
 import com.particlesdevs.photoncamera.api.CameraReflectionApi;
@@ -94,9 +97,6 @@ import com.particlesdevs.photoncamera.processing.parameters.FrameNumberSelector;
 import com.particlesdevs.photoncamera.processing.parameters.IsoExpoSelector;
 import com.particlesdevs.photoncamera.processing.parameters.ResolutionSolution;
 import com.particlesdevs.photoncamera.processing.parameters.ColorTemperatureConverter;
-import com.particlesdevs.photoncamera.processing.render.Parameters;
-import com.particlesdevs.photoncamera.processing.render.RawVfExposureCurve;
-import com.particlesdevs.photoncamera.processing.render.RawVfToneSettings;
 import com.particlesdevs.photoncamera.settings.PreferenceKeys;
 import com.particlesdevs.photoncamera.settings.RawStreamConfig;
 import com.particlesdevs.photoncamera.settings.SensorConfigInjector;
@@ -123,14 +123,15 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 import java.util.Locale;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.Objects;
 import android.media.Image;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -264,7 +265,6 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     )
     public int oisMode = 1;
 
-
     @SensorConfig(
             title = "Exposure Balance",
             description = "Shift balance between shutter speed and ISO. Photo and Night modes only",
@@ -336,25 +336,6 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             defaultValue = 0
     )
     public int adrcDisabled = 0;
-
-    @SensorConfig(
-            title = "Disable raw viewfinder",
-            description = "Disable the raw viewfinder on this sensor in all modes (the HAL viewfinder is used instead)",
-            entries = {"Off", "On"},
-            entryValues = {"0", "1"},
-            defaultValue = 0
-    )
-    public int disableRawViewfinder = 0;
-
-    @SensorConfig(
-            title = "Disable raw viewfinder on quad",
-            description = "Disable the raw viewfinder on this sensor only when the Quad Bayer "
-                    + "(full resolution) toggle is on. The quad arrangement override alone does not trigger this",
-            entries = {"Off", "On"},
-            entryValues = {"0", "1"},
-            defaultValue = 0
-    )
-    public int disableRawViewfinderOnQuad = 0;
 
     private static int mTargetFormat = RAW_FORMAT;
     private ManualModeConsole manualModeConsole;
@@ -486,7 +467,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         // Quad HW viewfinder taps ZSL-buffered frames without taking ownership.
         zslCapture.setPreviewTap(this::feedRawViewfinder);
     }
-    private long zslCaptureTimeMs;    private int mConfigureRetryCount;
+    private long zslCaptureTimeMs;
+    private int mConfigureRetryCount;
+    private String mFrontPhysicalId;
+    private boolean mFrontPhysicalIdProbed;
 
     public interface RawFrameCallback {
         void onRawFrameAvailable(@NonNull Image image, CaptureResult result);
@@ -503,17 +487,6 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
 //            msg.obj = reader;
 //            mImageSaver.processingHandler.sendMessage(msg);
             //processExecutor.execute(() -> mImageSaver.initProcess(reader));
-            // Metering must not touch the saver while a still is in flight:
-            // initProcess overwrites the saver's imageFormat from the
-            // metering frame, which then makes HdrxProcessor skip the
-            // still entirely. Drain one frame to keep the reader moving.
-            if (mStillCapturePending || isProcessing || isZslCapturing()) {
-                try {
-                    Image img = reader.acquireNextImage();
-                    if (img != null) img.close();
-                } catch (Exception ignored) {}
-                return;
-            }
             mImageSaver.initProcess(reader);
         }
     };
@@ -559,7 +532,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             }
             // NOTE: mStillCapturePending intentionally NOT cleared here: it is
             // set at still-capture start and cleared on sequence completion.
-            // Clearing it on the first burst frame reopened the quad VF gate
+            // Clearing it on the first burst frame reopened the raw VF gate
             // mid-burst, starving the saver to a single frame (no stacking).
             if (PhotonCamera.getSettings().getActiveFrameCount() == 1) {
                 mBackgroundHandler.post(() -> mImageSaver.initProcess(reader));
@@ -569,1140 +542,6 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         }
 
     };
-
-    /** True when the effective CFA mode is a quad override (legacy helper). */
-    public boolean isQuadViewfinderActive() {
-        return android.os.Build.VERSION.SDK_INT >= 31
-                && com.particlesdevs.photoncamera.processing.render.Parameters.isQuadSensorMode(effectiveCfaModeForPreview());
-    }
-
-    /**
-     * True when the permanent RAW viewfinder should stream: still-photo modes
-     * only (video stays on the HAL surface), RAW10/RAW16 reader, probe passed
-     * (advertised frame duration not slower than 10 fps), and this
-     * camera/format/size has not failed EGL import at runtime. Cached per
-     * probe key; a failed probe falls back to the HAL viewfinder.
-     */
-    public boolean isRawViewfinderActive() {
-        if (android.os.Build.VERSION.SDK_INT < 31) return false;
-        try {
-            Settings settings = PhotonCamera.getSettings();
-            if (settings == null) return false;
-            CameraMode mode = settings.selectedMode;
-            if (mode != CameraMode.PHOTO && mode != CameraMode.NIGHT && mode != CameraMode.MOTION) return false;
-            if (isDualSession || mIsRecordingVideo || mImageReaderRaw == null) return false;
-            int fmt = mTargetFormat;
-            if (fmt != ImageFormat.RAW_SENSOR && fmt != ImageFormat.RAW10) return false;
-            // Per-sensor sensor-config switches (injected by applyToSensor at
-            // session creation): unconditional opt-out, plus an opt-out that
-            // only applies with the Quad Bayer full-resolution toggle on
-            // (Settings.QuadBayer here — not the quad arrangement override).
-            if (disableRawViewfinder != 0) return false;
-            if (disableRawViewfinderOnQuad != 0 && settings.QuadBayer) return false;
-            String key = rawVfKey(fmt, mImageReaderRaw.getWidth(), mImageReaderRaw.getHeight());
-            synchronized (RAW_VF_FAILED) {
-                if (RAW_VF_FAILED.contains(key)) return false;
-            }
-            if (key.equals(mRawVfProbeKey)) return mRawVfProbeOk;
-            boolean ok = probeRawViewfinder(fmt, mImageReaderRaw.getWidth(), mImageReaderRaw.getHeight());
-            mRawVfProbeKey = key;
-            mRawVfProbeOk = ok;
-            return ok;
-        } catch (Exception ignored) {
-            return false;
-        }
-    }
-
-    private String rawVfKey(int fmt, int w, int h) {
-        return String.valueOf(physicalID) + "|" + fmt + "|" + w + "x" + h;
-    }
-
-    /**
-     * Phase-0 probe: log the RAW stream's timing contract and decide whether
-     * it can drive a viewfinder. Unknown duration (0) is allowed (some HALs
-     * only list the size in high-resolution/custom maps); >100 ms is not.
-     */
-    private boolean probeRawViewfinder(int fmt, int w, int h) {
-        try {
-            CameraCharacteristics chars = mCameraCharacteristics;
-            if (chars == null) return false;
-            StreamConfigurationMap map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
-            if (map == null) return false;
-            long dur = 0, stall = 0;
-            try { dur = map.getOutputMinFrameDuration(fmt, new Size(w, h)); } catch (Exception ignored) {}
-            try { stall = map.getOutputStallDuration(fmt, new Size(w, h)); } catch (Exception ignored) {}
-            boolean inHighRes = false;
-            try {
-                Size[] hi = map.getHighResolutionOutputSizes(fmt);
-                if (hi != null) {
-                    for (Size s : hi) {
-                        if (s.getWidth() == w && s.getHeight() == h) { inHighRes = true; break; }
-                    }
-                }
-            } catch (Exception ignored) {}
-            mRawVfFpsCap = dur > 0 ? Math.max(1, (int) (1_000_000_000L / dur)) : (inHighRes ? 10 : 0);
-            Log.d(TAG, "RawVf probe fmt=" + fmt + " " + w + "x" + h + " minDurNs=" + dur
-                    + " stallNs=" + stall + " highRes=" + inHighRes + " fpsCap=" + mRawVfFpsCap);
-            return dur <= 100_000_000L;
-        } catch (Exception e) {
-            Log.w(TAG, "RawVf probe failed", e);
-            return false;
-        }
-    }
-
-    /**
-     * Pre-flight for the GPU RAW reader: test-allocates one buffer with the
-     * gralloc format/usage the reader will request. Some MTK/Mali gralloc
-     * builds reject RAW10+HW_TEXTURE outright (lapis Mali-G615/Android 17:
-     * "unsupported format 0x20 and usage ...HW_TEXTURE"); the session then
-     * configures but fails every frame allocation and the finder is dead.
-     * Returns the usage to create the reader with: the preferred GPU combo
-     * when the probe passes, else CPU-only (GPU_SAMPLED_IMAGE dropped) with
-     * RAW_VF_FAILED seeded so the finder falls back to HAL cleanly.
-     * Verdicts are cached per physical|fmt|size for the process lifetime.
-     */
-    private int rawReaderUsage(int fmt, int w, int h, int preferredUsage) {
-        if (android.os.Build.VERSION.SDK_INT < 31) return preferredUsage;
-        String key = rawVfKey(fmt, w, h);
-        synchronized (RAW_VF_RESOLVED_USAGE) {
-            Integer cached = RAW_VF_RESOLVED_USAGE.get(key);
-            if (cached != null) {
-                if ((cached & 0x100) == 0) {
-                    synchronized (RAW_VF_FAILED) { RAW_VF_FAILED.add(key); }
-                }
-                return cached;
-            }
-        }
-        int ahbFmt = 32; // gralloc RAW10 (HAL_PIXEL_FORMAT_RAW10) for RAW_SENSOR/RAW10 streams
-        int resolved;
-        try {
-            if (com.particlesdevs.photoncamera.processing.processor.KomputeBurst
-                    .probeRawGpuAlloc(w, h, ahbFmt, preferredUsage)) {
-                Log.d(TAG, "RAW GPU alloc probe ok " + w + "x" + h + " usage=0x"
-                        + Integer.toHexString(preferredUsage));
-                resolved = preferredUsage;
-            } else if ((preferredUsage & ~0x100) != preferredUsage
-                    && com.particlesdevs.photoncamera.processing.processor.KomputeBurst
-                    .probeRawGpuAlloc(w, h, ahbFmt, preferredUsage & ~0x100)) {
-                // Private bit was the problem; GPU sampling itself is fine.
-                Log.w(TAG, "RAW GPU alloc probe: private usage bit refused " + w + "x" + h
-                        + "; retrying without it");
-                resolved = preferredUsage & ~0x100;
-            } else {
-                Log.w(TAG, "RAW GPU alloc probe refused " + w + "x" + h
-                        + " fmt=" + fmt + "; CPU-only reader, RAW VF unavailable");
-                resolved = preferredUsage & ~0x100;
-                synchronized (RAW_VF_FAILED) { RAW_VF_FAILED.add(key); }
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "RAW GPU alloc probe failed", e);
-            return preferredUsage;
-        }
-        synchronized (RAW_VF_RESOLVED_USAGE) { RAW_VF_RESOLVED_USAGE.put(key, resolved); }
-        return resolved;
-    }
-
-    /**
-     * Frame-starvation watchdog: a configured RAW-VF session that delivers
-     * no frame within 3s (e.g. gralloc rejecting the stream combo at frame
-     * allocation time despite the pre-flight passing) falls back to the HAL
-     * finder via the existing onRawViewfinderFailed path instead of a dead
-     * preview. Runs on the UI thread (View.postDelayed).
-     */
-    private void armRawVfWatchdog() {
-        try {
-            if (!isRawViewfinderActive()) return;
-            final long startNs = SystemClock.elapsedRealtimeNanos();
-            mRawVfSessionStartNs = startNs;
-            mRawVfLastFrameNs = 0L;
-            if (mTextureView != null) {
-                mTextureView.postDelayed(() -> {
-                    try {
-                        if (mRawVfSessionStartNs != startNs) return;
-                        if (mRawVfLastFrameNs > startNs) return;
-                        if (!isRawViewfinderActive()) return;
-                        Log.w(TAG, "RAW VF starved: no frame 3s after configure; falling back to HAL");
-                        onRawViewfinderFailed();
-                    } catch (Exception ignored) {}
-                }, 3000L);
-            }
-        } catch (Exception ignored) {}
-    }
-
-    /** Selected preview FPS range, intersected with the RAW stream cap when the RAW VF drives. */
-    private Range<Integer> getPreviewFpsRange() {
-        Range<Integer> sel = getSelectedFpsRange();
-        if (sel == null) return sel;
-        try {
-            if (isRawViewfinderActive() && mRawVfFpsCap > 0 && mRawVfFpsCap < sel.getUpper()) {
-                int up = mRawVfFpsCap;
-                return new Range<>(Math.min(sel.getLower(), up), up);
-            }
-        } catch (Exception ignored) {}
-        return sel;
-    }
-
-    /**
-     * Resolves {phaseByte, binFactor} for the RAW VF from the effective CFA
-     * mode: quad = collapsed phase + 2x2 bin (separated front-end), native
-     * Bayer = arrangement byte + 1. Null (mono/unknown) keeps the HAL VF.
-     */
-    private int[] resolveRawVfPhaseBin(int eff) {
-        try {
-            if (com.particlesdevs.photoncamera.processing.render.Parameters.isQuadSensorMode(eff)) {
-                return new int[]{com.particlesdevs.photoncamera.processing.render.Parameters.quadBayerPhase(eff), 2};
-            }
-            int phase = (eff >= 0 && eff <= 3) ? eff : -1;
-            if (phase < 0 && mCameraCharacteristics != null) {
-                Integer arr = mCameraCharacteristics.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT);
-                if (arr != null && arr >= 0 && arr <= 3) phase = arr;
-            }
-            return phase >= 0 ? new int[]{phase, 1} : null;
-        } catch (Exception ignored) {
-            return null;
-        }
-    }
-
-    /** Crop fraction for digital zoom (centre crop; pinch-focus offset deferred to the fused pass). */
-    private float rawVfZoomFrac() {
-        try {
-            if (isVideoLogicalActive()) return 1f; // logical zoom rides CONTROL_ZOOM_RATIO in the HAL
-            float dz = zoomController == null ? 1f : zoomController.getDigitalZoom();
-            if (!(dz >= 1f)) return 1f;
-            return Math.max(0.05f, 1f / dz);
-        } catch (Exception ignored) {
-            return 1f;
-        }
-    }
-
-    /**
-     * Runtime fallback (EGL import repeatedly failing in the renderer):
-     * remember this camera/format/size as failed, retarget the HAL surface
-     * in the repeating builder (session outputs include it, so no session
-     * rebuild), and disable the HW path. Called on the main thread via the
-     * renderer's post.
-     */
-    public void onRawViewfinderFailed() {
-        try {
-            if (mImageReaderRaw != null) {
-                String key = rawVfKey(mTargetFormat, mImageReaderRaw.getWidth(), mImageReaderRaw.getHeight());
-                synchronized (RAW_VF_FAILED) { RAW_VF_FAILED.add(key); }
-            }
-            mRawVfProbeKey = null;
-            mRawVfProbeOk = false;
-            if (!mHalStreamInSession) {
-                createCameraPreviewSession(false);
-            } else {
-                if (mPreviewRequestBuilder != null) {
-                    if (surface != null) {
-                        try { mPreviewRequestBuilder.addTarget(surface); } catch (Exception ignored) {}
-                    }
-                    if (!isZslStreamingEnabled() && mImageReaderRaw != null) {
-                        try { mPreviewRequestBuilder.removeTarget(mImageReaderRaw.getSurface()); } catch (Exception ignored) {}
-                    }
-                    rebuildPreviewBuilder();
-                }
-                updateRawViewfinderMode();
-            }
-        } catch (Exception ignored) {}
-    }
-
-    private void storeCaptureResult(CaptureResult result) {
-        try {
-            Long ts = result == null ? null : result.get(CaptureResult.SENSOR_TIMESTAMP);
-            if (ts == null) return;
-            synchronized (mCaptureResultsByTimestamp) {
-                mCaptureResultsByTimestamp.put(ts, result);
-                if (mCaptureResultsByTimestamp.size() > 32) mCaptureResultsByTimestamp.clear();
-            }
-        } catch (Exception ignored) {}
-    }
-
-    /** CaptureResult paired with an Image by sensor timestamp (latest-result fallback). */
-    private CaptureResult resultForImage(Image img) {
-        try {
-            Long ts = img == null ? null : img.getTimestamp();
-            if (ts != null) {
-                synchronized (mCaptureResultsByTimestamp) {
-                    CaptureResult r = mCaptureResultsByTimestamp.get(ts);
-                    if (r != null) return r;
-                }
-            }
-        } catch (Exception ignored) {}
-        return mPreviewCaptureResult;
-    }
-
-    /** Effective CFA mode for preview: per-sensor override pref, else global pref. */
-    private int effectiveCfaModeForPreview() {
-        int eff = PhotonCamera.getSettings().cfaPattern;
-        try {
-            String key = "pref_sensorconfig_" + getTunablePhysicalId() + "_bayerpatternoverride";
-            String v = com.particlesdevs.photoncamera.settings.SettingsManagerExtensions.getString(
-                    PhotonCamera.getSettingsManagerStatic(),
-                    com.particlesdevs.photoncamera.settings.SettingsManager.SCOPE_GLOBAL, key, null);
-            if (v != null && !v.trim().isEmpty()) {
-                int ov = Integer.parseInt(v.trim());
-                // Quad override only applies with the Quad Bayer toggle ON (binned otherwise).
-                if (com.particlesdevs.photoncamera.processing.render.Parameters.isQuadSensorMode(ov)
-                        && PhotonCamera.getSettings().QuadBayer) {
-                    eff = ov;
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        if (com.particlesdevs.photoncamera.processing.render.Parameters.isQuadSensorMode(eff)
-                && !PhotonCamera.getSettings().QuadBayer) {
-            return -1;
-        }
-        return eff;
-    }
-
-    /**
-     * Column-major correction for the HAL preview's Bayer demosaic of a quad
-     * stream, per QUAD phase. Initial estimates (swap + gains); tune by eye
-     * against a neutral target per phase.
-     */
-    private static float[] quadColorFixMatrix(int sensorMode) {
-        switch (sensorMode) {
-            case -3: // QUAD BGGR: R<->B swap + linear gains
-                return new float[]{0, 0, 0.33f, 0, 2.0f, 0, 0.38f, 0, 0};
-            case -4: // QUAD GRBG: G<->R swap + linear gains
-                return new float[]{0, 2.0f, 0, 0.38f, 0, 0, 0, 0, 0.38f};
-            case -5: // QUAD GBRG: G<->B swap + linear gains
-                return new float[]{0.33f, 0, 0, 0, 0, 0.38f, 0, 2.0f, 0};
-            default: // QUAD RGGB: linear gains (HAL G deficit ~6x, measured)
-                return new float[]{0.33f, 0, 0, 0, 2.0f, 0, 0, 0, 0.38f};
-        }
-    }
-
-    private void updateRawViewfinderMode() {
-        if (mTextureView == null) return;
-        // Refresh VF mirroring on every session (re)creation so toggling
-        // "Disable front mirror" in Settings applies on return to camera.
-        updatePreviewMirror();
-        int eff = effectiveCfaModeForPreview();
-        boolean quad = com.particlesdevs.photoncamera.processing.render.Parameters.isQuadSensorMode(eff);
-        boolean rawActive = isRawViewfinderActive();
-        // HAL quad correction only matters when the HAL surface is presented.
-        mTextureView.setQuadColorFix(quad && !rawActive, quad ? quadColorFixMatrix(eff) : null);
-        int[] phaseBin = rawActive ? resolveRawVfPhaseBin(eff) : null;
-        // This reset pushes default gains; invalidate the feed's config key
-        // so the next feed re-pushes WB/CCM/black instead of trusting the
-        // stale key (previously the finder stayed in the reset state until
-        // WB drifted — visible as a tint that cleared only after capture).
-        mQuadVfCfgKey = null;
-        // Session (re)start (initial open, lens/mode switch, return from
-        // gallery): the GL context may have been recreated while away,
-        // killing every uploaded texture. Clear the process-lifetime
-        // upload dedupe caches so HSV/PostLut/shading/LLF-LUT force a
-        // re-upload on this session's pushes instead of the fused pass
-        // sampling dead textures (wrong colors, pulsing vignette, very
-        // dark finder after gallery return).
-        mLastHsvUploaded = null;
-        mLastLutKey = null;
-        mLastShadingGains = null;
-        mLlfLutCache = null;
-        mLlfLutSig = 0;
-        // Fresh curve EMA: a stale smooth/awp carried across sessions (or
-        // seeded by first garbage frames) caused bright/dark swings.
-        mRawVfCurveInit = false;
-        mRawVfCurveWp = null;
-        mRawVfAwpSmooth = 1f;
-        resetRawVfHistograms();
-        // Transient native-import failures during the previous session's
-        // teardown must not blacklist this buffer key for the process
-        // lifetime (that silently demoted the whole next session to HAL).
-        try {
-            if (mImageReaderRaw != null) {
-                String key = rawVfKey(mTargetFormat, mImageReaderRaw.getWidth(), mImageReaderRaw.getHeight());
-                synchronized (RAW_VF_FAILED) { RAW_VF_FAILED.remove(key); }
-            }
-        } catch (Exception ignored) {}
-        if (phaseBin != null) {
-            // Defaults here; feedRawViewfinder pushes format-exact levels/WB per frame.
-            mTextureView.setRawHwViewfinder(true, phaseBin[0],
-                    64f, 1023f, new float[]{1f, 1f, 1f}, rawVfRotationDeg(), phaseBin[1]);
-            mTextureView.setRawHwZoomFrac(rawVfZoomFrac());
-            mLastVfZoomFrac = rawVfZoomFrac();
-            if (zoomController != null) {
-                mLastVfFocusX = zoomController.getFocusX();
-                mLastVfFocusY = zoomController.getFocusY();
-                mTextureView.setRawHwFocus(mLastVfFocusX, mLastVfFocusY);
-            }
-            if (!mRawVfLinearRegistered) {
-                mRawVfLinearRegistered = true;
-                mTextureView.setRawHwLinearCallback(this::onRawVfLinearFrame);
-            }
-            pushRawVfTone();
-        } else {
-            mTextureView.setRawHwViewfinder(false, 0, 64f, 1023f, null, 0, 1);
-        }
-    }
-
-    private String mQuadVfCfgKey;
-    private float[] mLastShadingGains;
-    private float[] mShadingScratch;
-    private volatile boolean mStillCapturePending;
-    // RAW viewfinder probe/fallback state (see isRawViewfinderActive).
-    private String mRawVfProbeKey;
-    private boolean mRawVfProbeOk;
-    private int mRawVfFpsCap;
-    private static final Set<String> RAW_VF_FAILED = Collections.synchronizedSet(new HashSet<>());
-    /** Resolved RAW reader usage per rawVfKey (GPU alloc pre-flight verdicts). */
-    private static final java.util.Map<String, Integer> RAW_VF_RESOLVED_USAGE =
-            Collections.synchronizedMap(new HashMap<>());
-    private volatile long mRawVfSessionStartNs;
-    private volatile long mRawVfLastFrameNs;
-    /** Whether the HAL preview surface is in the current session (gates still-capture HAL target + fallback path). */
-    private boolean mHalStreamInSession = true;
-    private volatile int mRawVfSettleFrames;
-    private float mLastVfZoomFrac = 1f;
-    private final HashMap<Long, CaptureResult> mCaptureResultsByTimestamp = new HashMap<>();
-    // Parameters snapshot for finder color (CCM/black), refreshed throttled.
-    private Parameters mRawVfParams;
-    private String mRawVfParamsKey;
-    private long mRawVfParamsRefreshMs;
-    private long mRawVfParamsSig;
-    private boolean mRawVfParamsSigInit;
-    private float[] mRawVfParamsCcmColumnMajor;
-    private RawVfToneSettings mRawVfTone;
-    private float[] mLlfLutCache;
-    private float mLastVfRenderScale = -1f;
-    private float mLastVfIsoCap = 1f;
-    private int mRawVfIsoCapLevel;
-    private float mLastLlfEps = -1f;
-    private float mLastDenoiseAmt = -1f;
-    private long mLlfLutSig;
-    private float[] mLastHsvUploaded;
-    private String mLastLutKey;
-    private long mLastTonePushMs;
-    private boolean mRawVfLinearRegistered;
-    private float mLastVfFocusX = 0.5f, mLastVfFocusY = 0.5f;
-    private float[] mRawVfCurveWp;
-    private float[] mRawVfCurveSmooth;
-    private float mRawVfAwpSmooth = 1f;
-    private boolean mRawVfCurveInit;
-
-    /** Zero-copy RAW viewfinder feed: hands the frame HardwareBuffer to GL. */
-    private void feedRawViewfinder(Image img) {
-        if (mTextureView == null || android.os.Build.VERSION.SDK_INT < 31) return;
-        mRawVfLastFrameNs = SystemClock.elapsedRealtimeNanos();
-        if (!isRawViewfinderActive()) return;
-        // ISZ settle mask: count raw arrivals instead of feeding the finder.
-        if (mRawVfSettleFrames > 0) { mRawVfSettleFrames--; return; }
-        int eff = effectiveCfaModeForPreview();
-        boolean quad = com.particlesdevs.photoncamera.processing.render.Parameters.isQuadSensorMode(eff);
-        int[] phaseBin = resolveRawVfPhaseBin(eff);
-        if (phaseBin == null) return;
-        int phase = phaseBin[0];
-        int bin = phaseBin[1];
-        CaptureResult vfResult = resultForImage(img);
-        int fmt = img.getFormat();
-        int shaderFmt;
-        if (fmt == ImageFormat.RAW_SENSOR) shaderFmt = 2;
-        else if (fmt == ImageFormat.RAW10) shaderFmt = 0;
-        else return;
-        android.hardware.HardwareBuffer hb;
-        try {
-            hb = img.getHardwareBuffer();
-        } catch (Exception e) {
-            return;
-        }
-        if (hb == null) return;
-        refreshRawVfParams(vfResult, img.getWidth(), img.getHeight());
-        // Lens shading gains from the preview result (skip fake all-ones maps).
-        try {
-            android.hardware.camera2.params.LensShadingMap lensMap = vfResult == null ? null
-                    : vfResult.get(android.hardware.camera2.CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP);
-            if (lensMap != null && lensMap.getColumnCount() > 0 && lensMap.getRowCount() > 0) {
-                int n = lensMap.getGainFactorCount();
-                if (mShadingScratch == null || mShadingScratch.length < n) mShadingScratch = new float[n];
-                lensMap.copyGainFactors(mShadingScratch, 0);
-                // Uploaded unnormalized: shaders derive the mean-normalized
-                // gains for values and the unnormalized mean for the
-                // Reinhard white point, mirroring Bayer2Float + Initial.
-                boolean anyNonOne = false;
-                for (int i = 0; i < n; i++) if (mShadingScratch[i] != 1.0f) { anyNonOne = true; break; }
-                boolean unchanged = mLastShadingGains != null && mLastShadingGains.length == n;
-                if (unchanged) {
-                    for (int i = 0; i < n; i++) {
-                        if (mLastShadingGains[i] != mShadingScratch[i]) { unchanged = false; break; }
-                    }
-                }
-                if (anyNonOne && !unchanged) {
-                    // Copy: the renderer holds the reference until its GL-thread upload.
-                    mLastShadingGains = java.util.Arrays.copyOf(mShadingScratch, n);
-                    mTextureView.queueShadingMap(mLastShadingGains, lensMap.getColumnCount(), lensMap.getRowCount());
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        // Metadata-correct levels/WB/CCM (Photon stills derivations), pushed on change.
-        float[] wb = new float[]{1f, 1f, 1f};
-        float[] neutral = null;
-        try {
-            android.util.Rational[] nn = vfResult == null ? null
-                    : vfResult.get(android.hardware.camera2.CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
-            if (nn != null && nn.length >= 3 && nn[0] != null && nn[1] != null && nn[2] != null) {
-                float nr = nn[0].floatValue(), ng = nn[1].floatValue(), nb = nn[2].floatValue();
-                if (nr > 0 && ng > 0 && nb > 0) {
-                    neutral = new float[]{nr, ng, nb};
-                    wb = new float[]{ng / nr, 1f, ng / nb};
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        // Manual / spot WB: with AWB off the stills path uses the request's
-        // COLOR_CORRECTION_GAINS; the finder must show the same gains.
-        try {
-            Integer awb = vfResult == null ? null : vfResult.get(CaptureResult.CONTROL_AWB_MODE);
-            RggbChannelVector gains = vfResult == null ? null : vfResult.get(CaptureResult.COLOR_CORRECTION_GAINS);
-            if (gains == null && mPreviewCaptureRequest != null) {
-                if (awb == null) awb = mPreviewCaptureRequest.get(CaptureRequest.CONTROL_AWB_MODE);
-                gains = mPreviewCaptureRequest.get(CaptureRequest.COLOR_CORRECTION_GAINS);
-            }
-            if (awb != null && awb == CaptureRequest.CONTROL_AWB_MODE_OFF && gains != null) {
-                float gAvg = (gains.getGreenEven() + gains.getGreenOdd()) * 0.5f;
-                if (gAvg > 1e-4f && gains.getRed() > 0 && gains.getBlue() > 0) {
-                    neutral = new float[]{gAvg / gains.getRed(), 1f, gAvg / gains.getBlue()};
-                    wb = new float[]{gains.getRed() / gAvg, 1f, gains.getBlue() / gAvg};
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        // NOTE: WB is applied exactly once, via the CCM (the neutral-point
-        // diagonal D is baked into sensorToProPhoto by interpolateColor,
-        // mirroring stills where Bayer2Float's /WP and Initial's *WP cancel).
-        // Pass-1 gains stay {1,1,1}: applying wb here as well double-applies
-        // WB and tints the finder (the old quad residual factors compensated
-        // that double application on LYT808 and are dropped with it).
-        float zoomFrac = rawVfZoomFrac();
-        if (Math.abs(zoomFrac - mLastVfZoomFrac) > 0.001f) {
-            mLastVfZoomFrac = zoomFrac;
-            mTextureView.setRawHwZoomFrac(zoomFrac);
-        }
-        float focusX = zoomController == null ? 0.5f : zoomController.getFocusX();
-        float focusY = zoomController == null ? 0.5f : zoomController.getFocusY();
-        if (Math.abs(focusX - mLastVfFocusX) > 0.001f || Math.abs(focusY - mLastVfFocusY) > 0.001f) {
-            mLastVfFocusX = focusX;
-            mLastVfFocusY = focusY;
-            mTextureView.setRawHwFocus(focusX, focusY);
-        }
-        long toneNowMs = SystemClock.elapsedRealtime();
-        if (toneNowMs - mLastTonePushMs > 1000) {
-            mLastTonePushMs = toneNowMs;
-            pushRawVfTone();
-        }
-        int rotationDeg = rawVfRotationDeg();
-        String cfgKey = phase + "|" + bin + "|" + shaderFmt + "|" + rotationDeg + "|"
-                + Math.round(wb[0] * 100) + "|" + Math.round(wb[2] * 100);
-        if (!cfgKey.equals(mQuadVfCfgKey)) {
-            mQuadVfCfgKey = cfgKey;
-            float wht = shaderFmt == 2 ? rawVfWhiteLevel() : 1023f;
-            mTextureView.setRawHwViewfinder(true, phase, 64f, wht, new float[]{1f, 1f, 1f}, rotationDeg, bin);
-            // CCM/black from the shared Parameters snapshot when available
-            // (inherits wrong-calibration/custom-CCT handling); the direct
-            // derivations remain as fallback.
-            float[] blk3 = mRawVfParams != null
-                    ? rawVfBlack3(phase, mRawVfParams.blackLevel) : rawVfBlack3(phase);
-            float[] ccm = mRawVfParamsCcmColumnMajor != null
-                    ? mRawVfParamsCcmColumnMajor : rawVfCcm(neutral);
-            mTextureView.setRawQuadHwColor(blk3, ccm);
-            mTextureView.setRawHwBlack4(rawVfBlack4(
-                    mRawVfParams != null ? mRawVfParams.blackLevel : null));
-            mTextureView.setRawHwWhitePoint(neutral != null ? neutral : new float[]{1f, 1f, 1f});
-            pushRawVfTone();
-        }
-        mTextureView.queueRawHardwareBuffer(hb, img.getWidth(), img.getHeight(), shaderFmt);
-    }
-
-    private float rawVfWhiteLevel() {
-        try {
-            Integer w = mCameraCharacteristics == null ? null
-                    : mCameraCharacteristics.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL);
-            if (w != null && w > 0) return w.floatValue();
-        } catch (Exception ignored) {
-        }
-        return 1023f;
-    }
-
-    private float[] rawVfBlack3(int phase) {
-        return rawVfBlack3(phase, null);
-    }
-
-    /** Per-channel black levels from a pattern-anchored level array (or characteristics). */
-    private float[] rawVfBlack3(int phase, float[] levels4) {
-        float[] black3 = new float[]{64f, 64f, 64f};
-        try {
-            float[] src = levels4;
-            if (src == null) {
-                android.hardware.camera2.params.BlackLevelPattern blp = mCameraCharacteristics == null ? null
-                        : mCameraCharacteristics.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN);
-                if (blp != null) {
-                    int[] offs = new int[4];
-                    blp.copyTo(offs, 0);
-                    src = new float[]{offs[0], offs[1], offs[2], offs[3]};
-                }
-            }
-            if (src != null && src.length >= 4) {
-                int px = phase % 2, py = phase / 2;
-                float[] acc = new float[3];
-                int[] cnt = new int[3];
-                int[][] pos = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
-                for (int i = 0; i < 4; i++) {
-                    int fx = (pos[i][0] + px) & 1, fy = (pos[i][1] + py) & 1;
-                    int ch = (fx + fy == 1) ? 1 : (fx == 0 ? 0 : 2);
-                    acc[ch] += src[i];
-                    cnt[ch]++;
-                }
-                for (int c = 0; c < 3; c++) if (cnt[c] > 0) black3[c] = acc[c] / cnt[c];
-            }
-        } catch (Exception ignored) {
-        }
-        return black3;
-    }
-
-    /** Per-position pattern blacks [TL,TR,BL,BR] (fused pass; no green collapse). */
-    private float[] rawVfBlack4(float[] levels4) {
-        float[] black4 = new float[]{64f, 64f, 64f, 64f};
-        try {
-            float[] src = levels4;
-            if (src == null) {
-                android.hardware.camera2.params.BlackLevelPattern blp = mCameraCharacteristics == null ? null
-                        : mCameraCharacteristics.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN);
-                if (blp != null) {
-                    int[] offs = new int[4];
-                    blp.copyTo(offs, 0);
-                    src = new float[]{offs[0], offs[1], offs[2], offs[3]};
-                }
-            }
-            if (src != null && src.length >= 4) {
-                System.arraycopy(src, 0, black4, 0, 4);
-            }
-        } catch (Exception ignored) {
-        }
-        return black4;
-    }
-
-    /**
-     * Refreshes the Parameters snapshot used for finder CCM/black (the same
-     * derivation stills use, incl. wrong-calibration and sensor-specific
-     * CCT handling), throttled to 150 ms. NOTE: params.binned stays false
-     * (setRawSource is never called), so blackLevel remains in stream
-     * sample units rather than the stills' 16-bit binned scaling.
-     */
-    private void refreshRawVfParams(CaptureResult res, int w, int h) {
-        try {
-            if (res == null || mCameraCharacteristics == null || w <= 0 || h <= 0) return;
-            String key = rawVfKey(mTargetFormat, w, h);
-            long now = SystemClock.elapsedRealtime();
-            boolean newLens = mRawVfParams == null || !key.equals(mRawVfParamsKey);
-            if (!newLens && now - mRawVfParamsRefreshMs < 150) return;
-            // Steady state: skip the (solver-heavy) refresh entirely when the
-            // color inputs are unchanged since the last snapshot.
-            long sig = rawVfParamsSignature(res);
-            if (!newLens && mRawVfParamsSigInit && sig == mRawVfParamsSig) return;
-            if (newLens) {
-                mRawVfParams = new Parameters();
-                mRawVfParams.FillConstParameters(mCameraCharacteristics, new Point(w, h));
-                mRawVfParamsKey = key;
-                mRawVfParamsCcmColumnMajor = null;
-            }
-            Integer isoObj = res.get(CaptureResult.SENSOR_SENSITIVITY);
-            int iso = isoObj != null ? isoObj : mPreviewIso;
-            mRawVfParams.FillDynamicParameters(res, mPreviewCaptureRequest, iso);
-            mRawVfParamsRefreshMs = now;
-            mRawVfParamsSig = sig;
-            mRawVfParamsSigInit = true;
-            float[] ccm = paramsCcmColumnMajor(mRawVfParams);
-            if (ccm != null) mRawVfParamsCcmColumnMajor = ccm;
-        } catch (Exception e) {
-            Log.w(TAG, "RawVf params refresh failed, using fallback color", e);
-            mRawVfParams = null;
-            mRawVfParamsKey = null;
-            mRawVfParamsCcmColumnMajor = null;
-            mRawVfParamsSigInit = false;
-        }
-    }
-
-    /** Cheap hash of the FillDynamicParameters color inputs (neutral/gains/levels/sensitivity). */
-    private long rawVfParamsSignature(CaptureResult res) {
-        long h = 1469598103934665603L;
-        try {
-            android.util.Rational[] nn = res.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
-            if (nn != null) {
-                for (android.util.Rational r : nn) {
-                    h = mix64(h, r == null ? 0 : r.getNumerator());
-                    h = mix64(h, r == null ? 0 : r.getDenominator());
-                }
-            }
-            Integer sens = res.get(CaptureResult.SENSOR_SENSITIVITY);
-            h = mix64(h, sens == null ? 0 : sens);
-            float[] dyn = res.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL);
-            if (dyn != null) {
-                for (float f : dyn) h = mix64(h, Float.floatToRawIntBits(f));
-            }
-            Integer dynW = res.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL);
-            h = mix64(h, dynW == null ? 0 : dynW);
-            Integer awb = res.get(CaptureResult.CONTROL_AWB_MODE);
-            h = mix64(h, awb == null ? -1 : awb);
-            RggbChannelVector gains = res.get(CaptureResult.COLOR_CORRECTION_GAINS);
-            if (gains == null && mPreviewCaptureRequest != null) {
-                gains = mPreviewCaptureRequest.get(CaptureRequest.COLOR_CORRECTION_GAINS);
-            }
-            if (gains != null) {
-                h = mix64(h, Float.floatToRawIntBits(gains.getRed()));
-                h = mix64(h, Float.floatToRawIntBits(gains.getGreenEven()));
-                h = mix64(h, Float.floatToRawIntBits(gains.getGreenOdd()));
-                h = mix64(h, Float.floatToRawIntBits(gains.getBlue()));
-            }
-        } catch (Exception ignored) {}
-        return h;
-    }
-
-    private static long mix64(long h, long v) {
-        h ^= v + 0x9e3779b97f4a7c15L + (h << 6) + (h >> 2);
-        return h;
-    }
-
-    /** Column-major total CCM (display x sensor, row-major inputs) from a Parameters snapshot. */
-    private static float[] paramsCcmColumnMajor(Parameters p) {
-        try {
-            float[] display = p.CCT == null ? p.proPhotoToSRGB : p.CCT.matrixFor(p.whitePoint);
-            float[] sensor = p.sensorToProPhoto;
-            if (display == null || sensor == null || display.length < 9 || sensor.length < 9) return null;
-            float[] colMajor = new float[9];
-            for (int r = 0; r < 3; r++) {
-                for (int c = 0; c < 3; c++) {
-                    float v = 0;
-                    for (int k = 0; k < 3; k++) v += display[r * 3 + k] * sensor[k * 3 + c];
-                    if (!Float.isFinite(v)) return null;
-                    colMajor[c * 3 + r] = v;
-                }
-            }
-            return colMajor;
-        } catch (Exception ignored) {
-            return null;
-        }
-    }
-
-    // Histogram EMA state (Phase 1: stills estimate curve/ABLC from the
-    // merged burst histogram; averaging finder readbacks removes the
-    // single-frame noise bias in both). Background-thread only.
-    private float[] mRawVfHistSmooth;
-    private float[] mRawVfAblcSmooth;
-    private final float[] mRawVfAwpRing = new float[10];
-    private int mRawVfAwpRingPos, mRawVfAwpRingCount;
-    private int mRawVfHistIso = -1;
-
-    private void resetRawVfHistograms() {
-        mRawVfHistSmooth = null;
-        mRawVfAblcSmooth = null;
-        mRawVfAwpRingPos = 0;
-        mRawVfAwpRingCount = 0;
-        mRawVfHistIso = -1;
-    }
-
-    /** GL-thread callback (5 Hz): compute the exposure curve off-thread, EMA-smooth, upload. */
-    private void onRawVfLinearFrame(short[] halfRgba, short[] maxpoolRgba, int w, int h) {
-        final short[] copy = halfRgba.clone();
-        final short[] copyMax = maxpoolRgba != null ? maxpoolRgba.clone() : null;
-        if (mBackgroundHandler == null) return;
-        mBackgroundHandler.post(() -> {
-            try {
-                RawVfToneSettings t = mRawVfTone != null ? mRawVfTone : RawVfToneSettings.read();
-                if (t.toneModel == 0) return;
-                float[] wp = mRawVfParams != null && mRawVfParams.whitePoint != null
-                        ? mRawVfParams.whitePoint : new float[]{1f, 1f, 1f};
-                // WB/lens or large ISO change: reset accumulators so the
-                // curve/ABLC estimates re-converge immediately.
-                int isoNow = mPreviewIso;
-                boolean isoJump = mRawVfHistIso > 0 && isoNow > 0
-                        && (isoNow > mRawVfHistIso * 1.5 || isoNow * 1.5 < mRawVfHistIso);
-                if (mRawVfCurveWp == null
-                        || Math.abs(wp[0] - mRawVfCurveWp[0]) > 0.02f
-                        || Math.abs(wp[1] - mRawVfCurveWp[1]) > 0.02f
-                        || Math.abs(wp[2] - mRawVfCurveWp[2]) > 0.02f
-                        || isoJump) {
-                    mRawVfCurveInit = false;
-                    mRawVfCurveWp = wp.clone();
-                    resetRawVfHistograms();
-                }
-                if (isoNow > 0) mRawVfHistIso = isoNow;
-                double noiseO = rawVfNoiseO();
-                // ABLC sigma at histogram scale (EMA + block-averaged
-                // readback is far less noisy than a single frame; merged
-                // sigma over-subtracts blacks). See evaluate().
-                double ablcNoiseO = noiseO / 6.0;
-                RawVfExposureCurve.Histograms hs0 = RawVfExposureCurve.buildHistograms(
-                        copy, w, h, wp, ablcNoiseO, t);
-                if (mRawVfHistSmooth == null || mRawVfHistSmooth.length != hs0.hist.length) {
-                    mRawVfHistSmooth = hs0.hist.clone();
-                } else {
-                    for (int i = 0; i < hs0.hist.length; i++) {
-                        mRawVfHistSmooth[i] = mRawVfHistSmooth[i] * 0.85f + hs0.hist[i] * 0.15f;
-                    }
-                }
-                if (hs0.ablcHist != null) {
-                    if (mRawVfAblcSmooth == null || mRawVfAblcSmooth.length != hs0.ablcHist.length) {
-                        mRawVfAblcSmooth = hs0.ablcHist.clone();
-                    } else {
-                        for (int i = 0; i < hs0.ablcHist.length; i++) {
-                            mRawVfAblcSmooth[i] = mRawVfAblcSmooth[i] * 0.85f + hs0.ablcHist[i] * 0.15f;
-                        }
-                    }
-                } else {
-                    mRawVfAblcSmooth = null;
-                }
-                RawVfExposureCurve.Histograms hs = new RawVfExposureCurve.Histograms(
-                        mRawVfHistSmooth, mRawVfAblcSmooth, hs0.n, hs0.ab);
-                RawVfExposureCurve.Histograms hsMax = copyMax != null
-                        ? RawVfExposureCurve.buildHistograms(copyMax, w, h, wp, ablcNoiseO, t)
-                        : null;
-                if (hsMax != null && mImageReaderRaw != null) {
-                    hsMax.blockFactor = Math.max(1f,
-                            (mImageReaderRaw.getWidth() * (float) mImageReaderRaw.getHeight())
-                                    / Math.max(1, w * h));
-                }
-                RawVfExposureCurve.Result r = RawVfExposureCurve.evaluate(
-                        hs, hsMax, wp, rawVfNoiseVariance(), ablcNoiseO, t);
-                // Temporal median of raw awp estimates (~1 s window), then
-                // clamp [1,4]: replaces the old hard <=2 clamp that biased
-                // the finder bright whenever stills' awp exceeded 2.
-                float rawAwp = Float.isFinite(r.adaptiveWhitePoint) ? r.adaptiveWhitePoint : 1f;
-                mRawVfAwpRing[mRawVfAwpRingPos] = rawAwp;
-                mRawVfAwpRingPos = (mRawVfAwpRingPos + 1) % mRawVfAwpRing.length;
-                if (mRawVfAwpRingCount < mRawVfAwpRing.length) mRawVfAwpRingCount++;
-                float[] sorted = java.util.Arrays.copyOf(mRawVfAwpRing, mRawVfAwpRingCount);
-                java.util.Arrays.sort(sorted);
-                float awpTarget = Math.max(1f, Math.min(16f, sorted[sorted.length / 2]));
-                if (!mRawVfCurveInit) {
-                    mRawVfCurveSmooth = r.curve.clone();
-                    mRawVfAwpSmooth = awpTarget;
-                    mRawVfCurveInit = true;
-                } else {
-                    for (int i = 0; i < 1024; i++) {
-                        mRawVfCurveSmooth[i] += (r.curve[i] - mRawVfCurveSmooth[i]) * 0.35f;
-                    }
-                    mRawVfAwpSmooth += (awpTarget - mRawVfAwpSmooth) * 0.35f;
-                }
-                if (mTextureView != null) {
-                    mTextureView.setRawHwExposureCurve(mRawVfCurveSmooth.clone(), mRawVfAwpSmooth,
-                            r.blackAdjRaw);
-                }
-            } catch (Exception e) {
-                Log.w(TAG, "RawVf exposure curve failed", e);
-            }
-        });
-    }
-
-    /** Noise variance as stills AutoExposureCurve uses it (noiseS*.5 + noiseO). */
-    /** {noiseS, noiseO} single-frame (baseModel) from the finder params, or null. */
-    private double[] rawVfNoiseModel() {
-        try {
-            if (mRawVfParams != null && mRawVfParams.noiseModeler != null) {
-                // baseModel (pre-stacking) rather than computeModel: the
-                // stacking divisor in the snapshot depends on whether
-                // FrameNumberSelector was seeded when it was built, which
-                // made the curve variance seeding-dependent (too small when
-                // seeded → gain cap too high → finder brighter than stills;
-                // removing the divisor entirely overshot when unseeded).
-                // Callers divide by the burst frame count explicitly.
-                android.util.Pair<Double, Double>[] model =
-                        mRawVfParams.noiseModeler.baseModel != null
-                                && mRawVfParams.noiseModeler.baseModel.length > 0
-                        ? mRawVfParams.noiseModeler.baseModel
-                        : mRawVfParams.noiseModeler.computeModel;
-                if (model == null) return null;
-                double slope = 0, offset = 0;
-                int cnt = 0;
-                for (android.util.Pair<Double, Double> pr : model) {
-                    if (pr == null || pr.first == null || pr.second == null) continue;
-                    // A non-finite pair (e.g. stacking model built before
-                    // FrameNumberSelector seeded its frame count) must not
-                    // poison the curve/ABLC inputs with Infinity/NaN.
-                    if (!Double.isFinite(pr.first) || !Double.isFinite(pr.second)) continue;
-                    slope += pr.first;
-                    offset += pr.second;
-                    cnt++;
-                }
-                if (cnt > 0) {
-                    double mult = Math.pow(2, PhotonCamera.getSettings().noiseRstr);
-                    double s = (slope / cnt) * mult;
-                    double o = (offset / cnt) * mult;
-                    if (Double.isFinite(s) && Double.isFinite(o)) {
-                        return new double[]{s, o};
-                    }
-                }
-            }
-        } catch (Exception ignored) {}
-        return null;
-    }
-
-    /** Burst frame divisor matching stills' stacking (NoiseModeler) divisor:
-     *  replicates FrameNumberSelector.getFrames()' lightcycle clamp exactly
-     *  (the raw active frame count over-divided at mid ISO, raising the
-     *  finder curve gain cap well above stills' — bright-scene +0.4 stops). */
-    private int rawVfFrameDivisor() {
-        try {
-            int frames = Math.max(1, PhotonCamera.getSettings().getActiveFrameCount());
-            double lightcycle = (Math.exp(1.3595 + 1.0020 * mPreviewIso
-                    / com.particlesdevs.photoncamera.processing.parameters.IsoExpoSelector.getISOAnalog())) / 9;
-            int fc = Math.min(Math.max((int) lightcycle, Math.min(8, frames)), frames);
-            return Math.max(1, fc);
-        } catch (Exception ignored) {
-            return 1;
-        }
-    }
-
-    private double rawVfNoiseVariance() {
-        double[] m = rawVfNoiseModel();
-        if (m == null) return 0.001;
-        // Stills feed AutoExposureCurve the stacking variance
-        // (base / burstFrames, via computeModel at capture time). Mirror
-        // with baseModel / activeFrameCount here — deterministic regardless
-        // of snapshot seeding (the previous computeModel-based version
-        // double-divided when seeded, brightening the finder, and removing
-        // the division entirely overshot when unseeded).
-        return Math.max(m[0] * 0.5 + m[1], 1e-9) / rawVfFrameDivisor();
-    }
-
-    /** Single-frame offset variance (baseModel; undiminished). */
-    private double rawVfNoiseOSingle() {
-        double[] m = rawVfNoiseModel();
-        return m == null ? 0.001 : Math.max(m[1], 1e-12);
-    }
-
-    private double rawVfNoiseO() {
-        double[] m = rawVfNoiseModel();
-        if (m == null) return 0.001;
-        // ABLC noise term at merged-burst equivalent sigma: stills ABLC
-        // caps subtraction at ~4*sigma_merged; passing single-frame sigma
-        // made the finder cap ~sqrt(frames)x larger, over-subtracting
-        // blacks (tripod A/B: VF p1 ~5 vs still ~17). The EMA-averaged
-        // finder histogram's own noise is within ~1.5x of sigma_merged.
-        return Math.max(m[1], 1e-12) / rawVfFrameDivisor();
-    }
-
-    /** Pushes the tone snapshot (incl. HSV/LUT textures when changed) to the fused pass. */
-    private void pushRawVfTone() {
-        if (mTextureView == null) return;
-        try {
-            RawVfToneSettings t = RawVfToneSettings.read();
-            mRawVfTone = t;
-            mTextureView.setRawHwTone(t.toneModel, t.saturation, t.contrast, t.shadows,
-                    t.baseContrast, t.highlightRange, t.tonemapX1, t.tonemapX2, t.tonemapX3,
-                    t.saturationRed, t.toneMix);
-            mTextureView.setRawHwHighlightInpaint(t.hlInpaintOpposed ? 0.987f * t.hlClip : 0f);
-            // LLF Tier-B: identity tunables skip the pyramid entirely.
-            // Cache the generated LUT (12k exp evaluations) across the 1Hz
-            // tone pushes; regenerate only when the tunables change.
-            boolean llfOn = t.llfEnable && !t.llfIsIdentity();
-            float[] llfLut = null;
-            if (llfOn) {
-                long sig = 1469598103934665603L;
-                sig = sig * 31 + Float.floatToRawIntBits(t.llfDetail);
-                sig = sig * 31 + Float.floatToRawIntBits(t.llfHighlights);
-                sig = sig * 31 + Float.floatToRawIntBits(t.llfShadows);
-                sig = sig * 31 + Float.floatToRawIntBits(t.llfMidtone);
-                if (sig != mLlfLutSig || mLlfLutCache == null) {
-                    mLlfLutCache = t.llfLut();
-                    mLlfLutSig = sig;
-                }
-                llfLut = mLlfLutCache;
-            }
-            mTextureView.setRawHwLlf(llfOn, llfLut);
-            // LLF gain epsilon from the noise model (gamma-domain sigma
-            // approx): guards near-black gain spikes on noisy luma.
-            {
-                double nO = rawVfNoiseO();
-                double sig0 = Math.sqrt(Math.max(nO, 0.0));
-                // Eps/denoise strength describe the *displayed* (single-frame)
-                // noise: use un-divided baseModel sigma. (Stacked sigma made
-                // denoise-lite inert at all ISOs since the divisor change.)
-                double sigSingle = Math.sqrt(Math.max(rawVfNoiseOSingle(), 0.0));
-                float eps = (float) Math.max(1.0 / 4096.0, Math.min(0.015, sigSingle * 0.5));
-                if (Math.abs(eps - mLastLlfEps) > 0.0005f) {
-                    mLastLlfEps = eps;
-                    mTextureView.setRawHwLlfEps(eps);
-                }
-                // Shadow denoise-lite strength from the same noise term:
-                // off at low ISO, ramping with single-frame noise sigma.
-                // Stills residual black floor: accurate pattern-black
-                // subtraction crushes the finder floor to digital zero,
-                // while stills retain ~13-15 DN at ISO 6400 (ABLC residual
-                // + denoise grain, scaling with sigma_merged). Add back a
-                // sigma-scaled floorhead (empirical ~5 sigma_merged lands
-                // post-curve near the stills floor; vanishes at low ISO).
-                // Push every tone push.
-                {
-                    float[] wpF = mRawVfParams != null && mRawVfParams.whitePoint != null
-                            && mRawVfParams.whitePoint.length >= 3
-                            ? mRawVfParams.whitePoint : new float[]{1f, 1f, 1f};
-                    double sigM = Math.sqrt(Math.max(nO, 0.0));
-                    // Cap the linear floor: uncapped 5*sigma_merged floats
-                    // blacks away at extreme ISO (washout at 18000).
-                    double fl = Math.min(5.0 * sigM, 0.0063);
-                    mTextureView.setRawHwBlackFloor(new float[]{
-                            (float) (fl * wpF[0]),
-                            (float) (fl * wpF[1]),
-                            (float) (fl * wpF[2])});
-                }
-                // Gamma-domain shadow sigma ~3.5x linear sigma (derivative
-                // at L~0.02); amount ramps from there, off at low ISO.
-                // Ramp recalibrated: previous mapping left denoise inert
-                // even at ISO 18000 (sigG~0.021 -> amt 0.23).
-                double sigG = sigSingle * 3.5;
-                float dAmt = (float) Math.max(0.0, Math.min(0.9, (sigG - 0.004) * 45.0));
-                float dSig = (float) Math.max(0.01, Math.min(0.15, sigG));
-                if (Math.abs(dAmt - mLastDenoiseAmt) > 0.01f) {
-                    mLastDenoiseAmt = dAmt;
-                    mTextureView.setRawHwDenoise(dAmt, dSig);
-                }
-            }
-            // Viewfinder render scale ceiling (General slider, default 1.0):
-            // push only on change; the governor adapts below this ceiling.
-            try {
-                String sv = com.particlesdevs.photoncamera.settings.SettingsManagerExtensions.getString(
-                        PhotonCamera.getSettingsManagerStatic(),
-                        com.particlesdevs.photoncamera.settings.SettingsManager.SCOPE_GLOBAL,
-                        "pref_vf_render_scale_key", "1.0");
-                float vfScale = sv != null ? Float.parseFloat(sv.trim()) : 1f;
-                vfScale = Math.max(0.4f, Math.min(1f, vfScale));
-                if (Math.abs(vfScale - mLastVfRenderScale) > 0.001f) {
-                    mLastVfRenderScale = vfScale;
-                    mTextureView.setRawHwUserScale(vfScale);
-                }
-            } catch (Exception ignored) {}
-            // ISO render-scale cap: at high ISO the finder is noise-limited,
-            // so rendering lower averages more sensor pixels per display
-            // pixel (pure spatial lowpass, no temporal artifacts). Hysteresis
-            // bands keep AE ISO bounce from pumping the scale.
-            try {
-                int isoNow = mRawVfParams != null ? mRawVfParams.iso : 0;
-                if (isoNow >= 3600) mRawVfIsoCapLevel = 2;
-                else if (isoNow >= 2800) { if (mRawVfIsoCapLevel < 1) mRawVfIsoCapLevel = 1; }
-                else if (isoNow >= 1800) mRawVfIsoCapLevel = 1;
-                else if (isoNow >= 1400) { if (mRawVfIsoCapLevel == 2) mRawVfIsoCapLevel = 1; }
-                else mRawVfIsoCapLevel = 0;
-                float isoCap = mRawVfIsoCapLevel >= 2 ? 0.62f
-                        : mRawVfIsoCapLevel == 1 ? 0.80f : 1f;
-                if (Math.abs(isoCap - mLastVfIsoCap) > 0.001f) {
-                    mLastVfIsoCap = isoCap;
-                    mTextureView.setRawHwIsoScaleCap(isoCap);
-                }
-            } catch (Exception ignored) {}
-            if (mRawVfParams != null && mRawVfParams.HSVMap != null) {
-                float[] hsv = mRawVfParams.HSVMap;
-                if (!java.util.Arrays.equals(hsv, mLastHsvUploaded)) {
-                    mLastHsvUploaded = hsv.clone();
-                    int hw = mRawVfParams.HSVMapSize[1], hh = mRawVfParams.HSVMapSize[0];
-                    if (hw > 0 && hh > 0) mTextureView.setRawHwHsv(mLastHsvUploaded, hw, hh);
-                }
-            }
-            pushRawVfPostLut();
-        } catch (Exception e) {
-            Log.w(TAG, "RawVf tone push failed", e);
-        }
-    }
-
-    private void pushRawVfPostLut() {
-        try {
-            java.io.File lut = com.particlesdevs.photoncamera.ui.settings.custompreferences.TunablePngPreference
-                    .getSelectedPngFile(activity, "pref_tunable_initial_postlut", null);
-            if (lut == null || !lut.exists()) return;
-            String key = lut.getAbsolutePath() + "|" + lut.length() + "|" + lut.lastModified();
-            if (key.equals(mLastLutKey)) return;
-            mLastLutKey = key;
-            android.graphics.BitmapFactory.Options opts = new android.graphics.BitmapFactory.Options();
-            opts.inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888;
-            android.graphics.Bitmap bmp = android.graphics.BitmapFactory.decodeFile(lut.getAbsolutePath(), opts);
-            if (bmp == null) return;
-            int side = bmp.getWidth();
-            int tiles = Math.round((float) Math.cbrt(side));
-            if (bmp.getHeight() != side || tiles < 1 || tiles * tiles * tiles != side) {
-                bmp.recycle();
-                Log.w(TAG, "RawVf post LUT skipped: not a square tiled CLUT " + side + "x" + bmp.getHeight());
-                return;
-            }
-            mTextureView.setRawHwPostLut(bmp, tiles);
-        } catch (Exception e) {
-            Log.w(TAG, "RawVf post LUT push failed", e);
-        }
-    }
-
-    /** Column-major total CCM (sensor+WB -> sRGB) via Photon's Converter interpolation. */
-    private float[] rawVfCcm(float[] neutral) {
-        float[] identity = {1, 0, 0, 0, 1, 0, 0, 0, 1};
-        try {
-            if (mCameraCharacteristics == null || neutral == null) return identity;
-            android.hardware.camera2.params.ColorSpaceTransform calib1 = mCameraCharacteristics.get(
-                    CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM1);
-            android.hardware.camera2.params.ColorSpaceTransform calib2 = mCameraCharacteristics.get(
-                    CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM2);
-            android.hardware.camera2.params.ColorSpaceTransform color1 = mCameraCharacteristics.get(
-                    CameraCharacteristics.SENSOR_COLOR_TRANSFORM1);
-            android.hardware.camera2.params.ColorSpaceTransform color2 = mCameraCharacteristics.get(
-                    CameraCharacteristics.SENSOR_COLOR_TRANSFORM2);
-            android.hardware.camera2.params.ColorSpaceTransform fwd1 = mCameraCharacteristics.get(
-                    CameraCharacteristics.SENSOR_FORWARD_MATRIX1);
-            android.hardware.camera2.params.ColorSpaceTransform fwd2 = mCameraCharacteristics.get(
-                    CameraCharacteristics.SENSOR_FORWARD_MATRIX2);
-            if (calib1 == null || color1 == null || fwd1 == null) return identity;
-            float[] c1 = new float[9], c2 = new float[9], m1 = new float[9], m2 = new float[9];
-            float[] f1 = new float[9], f2 = new float[9];
-            com.particlesdevs.photoncamera.processing.render.Converter.convertColorspaceTransform(calib1, c1);
-            com.particlesdevs.photoncamera.processing.render.Converter.convertColorspaceTransform(color1, m1);
-            com.particlesdevs.photoncamera.processing.render.Converter.convertColorspaceTransform(fwd1, f1);
-            if (calib2 != null) com.particlesdevs.photoncamera.processing.render.Converter.convertColorspaceTransform(calib2, c2);
-            else System.arraycopy(c1, 0, c2, 0, 9);
-            if (color2 != null) com.particlesdevs.photoncamera.processing.render.Converter.convertColorspaceTransform(color2, m2);
-            else System.arraycopy(m1, 0, m2, 0, 9);
-            if (fwd2 != null) com.particlesdevs.photoncamera.processing.render.Converter.convertColorspaceTransform(fwd2, f2);
-            else System.arraycopy(f1, 0, f2, 0, 9);
-            Object ref1o = mCameraCharacteristics.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1);
-            Object ref2o = mCameraCharacteristics.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2);
-            int ref1 = ref1o instanceof Number ? ((Number) ref1o).intValue() : 0;
-            int ref2 = ref2o instanceof Number ? ((Number) ref2o).intValue() : ref1;
-            float[] sensorToProPhoto = new float[9];
-            float[] proPhotoToSRGB = new float[9];
-            com.particlesdevs.photoncamera.processing.render.Converter.interpolateColor(
-                    ref1, ref2, c1, c2, m1, m2, f1, f2, neutral, sensorToProPhoto, proPhotoToSRGB);
-            // total = proPhotoToSRGB * sensorToProPhoto (row-major), emit column-major.
-            float[] colMajor = new float[9];
-            for (int r = 0; r < 3; r++) {
-                for (int c = 0; c < 3; c++) {
-                    float v = 0;
-                    for (int k = 0; k < 3; k++) v += proPhotoToSRGB[r * 3 + k] * sensorToProPhoto[k * 3 + c];
-                    colMajor[c * 3 + r] = v;
-                }
-            }
-            return colMajor;
-        } catch (Exception e) {
-            return identity;
-        }
-    }
-
-    private int rawVfRotationDeg() {
-        int sensorOri = 90;
-        try {
-            Integer ori = mCameraCharacteristics == null ? null
-                    : mCameraCharacteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
-            if (ori != null) sensorOri = ori;
-        } catch (Exception ignored) {
-        }
-        int displayDeg = 0;
-        try {
-            android.view.WindowManager wm = (android.view.WindowManager)
-                    PhotonCamera.getAppContext().getSystemService(android.content.Context.WINDOW_SERVICE);
-            if (wm != null && wm.getDefaultDisplay() != null) {
-                displayDeg = wm.getDefaultDisplay().getRotation() * 90;
-            }
-        } catch (Exception ignored) {
-        }
-        return ((sensorOri - displayDeg) % 360 + 360) % 360;
-    }
-
     private Range<Integer> FpsRangeAuto;
     private int[] mCameraAfModes;
     private int mPreviewWidth;
@@ -1884,7 +723,6 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             Integer state = result.get(CaptureResult.FLASH_STATE);
             mFlashed = state != null && state == CaptureResult.FLASH_STATE_PARTIAL || state == CaptureResult.FLASH_STATE_FIRED;
             mPreviewCaptureResult = result;
-            storeCaptureResult(result);
             if (isZslMode()) PhotonCamera.getGyro().recordCaptureResult(result, mCameraCharacteristics);
             mPreviewCaptureRequest = request;
 
@@ -2254,25 +1092,6 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         int largestSizeArea = sizes[largestSizeIdx].getWidth() * sizes[largestSizeIdx].getHeight();
 
         if (PhotonCamera.getSettings().QuadBayer) {
-            // ISZ virtual lens: the sensor crops in-sensor, so the stream must
-            // be the cropped size (largest / ISZ ratio), still quad-arranged.
-            String camId = PhotonCamera.getSettings().mCameraID;
-            if (CameraManager2.isIszVirtual(camId) && PhotonCamera.getSpecificSensor() != null) {
-                int phys = com.particlesdevs.photoncamera.api.IszLensUtil.physicalIdFrom(camId);
-                SpecificSettingSensor isz = PhotonCamera.getSpecificSensor().getIszForSensor(phys);
-                if (isz != null && isz.iszZoomRatio > 0f) {
-                    int tw = Math.round(sizes[largestSizeIdx].getWidth() / isz.iszZoomRatio);
-                    int th = Math.round(sizes[largestSizeIdx].getHeight() / isz.iszZoomRatio);
-                    for (Size s : sizes) {
-                        if (s.getWidth() == tw && s.getHeight() == th) {
-                            target = s;
-                            return target;
-                        }
-                    }
-                    target = new Size(tw, th);
-                    return target;
-                }
-            }
             target = sizes[largestSizeIdx];
             Rect preCorrectionActiveArraySize = mCameraCharacteristics.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE);
             Rect activeArraySize = mCameraCharacteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
@@ -2906,9 +1725,6 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             } catch (NumberFormatException ignored) {
                 return;
             }
-            // TEMP: never apply the ISZ key on QUAD-override sensors (their
-            // ISZ virtual lenses are disabled at injection; see CameraManager2).
-            if (CameraManager2.hasQuadArrangementOverride(sensorId)) return;
             SpecificSettingSensor isz = PhotonCamera.getSpecificSensor().getIszForSensor(sensorId);
             if (isz == null || isz.iszKey == null) return;
             // Apply a copy so the shared SensorSpecifics config is not mutated.
@@ -2961,7 +1777,6 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         boolean switchingLens = zoomDrivenLensSwitch
                 || (targetId != null && !targetId.equals(zoomController.getActiveLensId()));
         if (targetId != null && CameraManager2.isIszVirtual(targetId) && switchingLens && mTextureView != null) {
-            mRawVfSettleFrames = 10; // matches MainRenderer.ISZ_SETTLE_FRAMES
             mTextureView.beginPreviewSettleTracking();
         }
     }
@@ -2981,66 +1796,6 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         // The first frame needs both parts of the transform regardless of size.
         preview.setOrientation(mSensorOrientation + 90);
         preview.setMirror(isActiveCameraFrontFacing());
-    }
-
-    private String mFrontPhysicalId;
-    private boolean mFrontPhysicalIdProbed;
-
-    /** Cached scan for the front physical camera ID (characteristics timing
-     *  at flip can leave stale previous-lens values in mCameraCharacteristics). */
-    private String frontPhysicalId() {
-        if (!mFrontPhysicalIdProbed) {
-            mFrontPhysicalIdProbed = true;
-            try {
-                if (mCameraManager != null) {
-                    for (String id : mCameraManager.getCameraIdList()) {
-                        if (id.contains("-")) continue;
-                        CameraCharacteristics c = mCameraManager.getCameraCharacteristics(id);
-                        Integer lf = c.get(CameraCharacteristics.LENS_FACING);
-                        if (lf != null && lf == CameraCharacteristics.LENS_FACING_FRONT) {
-                            mFrontPhysicalId = id;
-                            break;
-                        }
-                    }
-                }
-            } catch (Throwable ignored) {}
-        }
-        return mFrontPhysicalId;
-    }
-
-    private void updatePreviewMirror() {
-        if (mTextureView == null || mCameraCharacteristics == null) {
-            return;
-        }
-        boolean mirror = false;
-        try {
-            String pid = getTunablePhysicalId();
-            mirror = pid != null && pid.equals(frontPhysicalId());
-        } catch (Throwable ignored) {}
-        if (!mirror) {
-            Integer facing = mCameraCharacteristics.get(CameraCharacteristics.LENS_FACING);
-            mirror = facing != null && facing == CameraCharacteristics.LENS_FACING_FRONT;
-        }
-        if (mirror) {
-            // Honor the Parameters "Disable front mirror" tunable in the
-            // viewfinder too (stills already honor it via Parameters.mirror);
-            // otherwise VF and saved selfie disagree on the front camera.
-            // Tunable checkboxes are stored as ints (0/1), so a typed
-            // getBoolean throws ClassCast and silently reads false here.
-            Object v = null;
-            try {
-                v = PhotonCamera.getSettingsManagerStatic().getDefaultPreferences()
-                        .getAll().get("pref_tunable_parameters_disablemirror");
-                boolean disableMirror = false;
-                if (v instanceof Boolean) disableMirror = (Boolean) v;
-                else if (v instanceof Number) disableMirror = ((Number) v).intValue() != 0;
-                else if (v instanceof String) {
-                    disableMirror = "1".equals(v) || "true".equalsIgnoreCase((String) v);
-                }
-                if (disableMirror) mirror = false;
-            } catch (Exception ignored) {}
-        }
-        mTextureView.setMirror(mirror);
     }
 
     private ArrayList<Size> getAllTargets(CameraCharacteristics characteristics, StreamConfigurationMap map,
@@ -3952,84 +2707,1109 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 if (d <= 2) throw e instanceof RuntimeException ? (RuntimeException) e : new RuntimeException(e);
                 d = Math.max(2, d / 2);
             }
-        }    }
+        }
+    }
 
-    public void UpdateCameraCharacteristics(String cameraId) {
-        if (isVideoLogicalActive() && mLogicalMemberPhysical != null
-                && !mLogicalMemberPhysical.isEmpty()) {
-            // Sensor specifics follow the active member stream; the logical
-            // id itself has no sensor-specific tuning block.
-            try {
-                PhotonCamera.getSpecificSensor().selectSpecifics(Integer.parseInt(mLogicalMemberPhysical));
-            } catch (NumberFormatException ignored) {
+    private String mQuadVfCfgKey;
+    private float[] mLastShadingGains;
+    private float[] mShadingScratch;
+    private volatile boolean mStillCapturePending;
+    // RAW viewfinder probe/fallback state (see isRawViewfinderActive).
+    public int disableRawViewfinder = 0;
+    public int disableRawViewfinderOnQuad = 0;
+    private float[] mRawVfHistSmooth;
+    private float[] mRawVfAblcSmooth;
+    private final float[] mRawVfAwpRing = new float[10];
+    private int mRawVfAwpRingPos, mRawVfAwpRingCount;
+    private int mRawVfHistIso = -1;
+    private String mRawVfProbeKey;
+    private boolean mRawVfProbeOk;
+    private int mRawVfFpsCap;
+    private static final Set<String> RAW_VF_FAILED = Collections.synchronizedSet(new HashSet<>());
+    /** Resolved RAW reader usage per rawVfKey (GPU alloc pre-flight verdicts). */
+    private static final java.util.Map<String, Integer> RAW_VF_RESOLVED_USAGE =
+            Collections.synchronizedMap(new HashMap<>());
+    private volatile long mRawVfSessionStartNs;
+    private volatile long mRawVfLastFrameNs;
+    /** Whether the HAL preview surface is in the current session (gates still-capture HAL target + fallback path). */
+    private boolean mHalStreamInSession = true;
+    private volatile int mRawVfSettleFrames;
+    private float mLastVfZoomFrac = 1f;
+    private final HashMap<Long, CaptureResult> mCaptureResultsByTimestamp = new HashMap<>();
+    // Parameters snapshot for finder color (CCM/black), refreshed throttled.
+    private Parameters mRawVfParams;
+    private String mRawVfParamsKey;
+    private long mRawVfParamsRefreshMs;
+    private long mRawVfParamsSig;
+    private boolean mRawVfParamsSigInit;
+    private float[] mRawVfParamsCcmColumnMajor;
+    private RawVfToneSettings mRawVfTone;
+    private float[] mLlfLutCache;
+    private float mLastVfRenderScale = -1f;
+    private float mLastVfIsoCap = 1f;
+    private int mRawVfIsoCapLevel;
+    private float mLastLlfEps = -1f;
+    private float mLastDenoiseAmt = -1f;
+    private long mLlfLutSig;
+    private float[] mLastHsvUploaded;
+    private String mLastLutKey;
+    private long mLastTonePushMs;
+    private boolean mRawVfLinearRegistered;
+    private float mLastVfFocusX = 0.5f, mLastVfFocusY = 0.5f;
+    private float[] mRawVfCurveWp;
+    private float[] mRawVfCurveSmooth;
+    private float mRawVfAwpSmooth = 1f;
+    private boolean mRawVfCurveInit;
+
+    public boolean isQuadViewfinderActive() {
+        return android.os.Build.VERSION.SDK_INT >= 31
+                && com.particlesdevs.photoncamera.processing.render.Parameters.isQuadSensorMode(effectiveCfaModeForPreview());
+    }
+
+    public boolean isRawViewfinderActive() {
+        if (android.os.Build.VERSION.SDK_INT < 31) return false;
+        try {
+            Settings settings = PhotonCamera.getSettings();
+            if (settings == null) return false;
+            CameraMode mode = settings.selectedMode;
+            if (mode != CameraMode.PHOTO && mode != CameraMode.NIGHT && mode != CameraMode.MOTION) return false;
+            if (isDualSession || mIsRecordingVideo || mImageReaderRaw == null) return false;
+            int fmt = mTargetFormat;
+            if (fmt != ImageFormat.RAW_SENSOR && fmt != ImageFormat.RAW10) return false;
+            // Per-sensor sensor-config switches (injected by applyToSensor at
+            // session creation): unconditional opt-out, plus an opt-out that
+            // only applies with the Quad Bayer full-resolution toggle on
+            // (Settings.QuadBayer here — not the quad arrangement override).
+            if (disableRawViewfinder != 0) return false;
+            if (disableRawViewfinderOnQuad != 0 && settings.QuadBayer) return false;
+            String key = rawVfKey(fmt, mImageReaderRaw.getWidth(), mImageReaderRaw.getHeight());
+            synchronized (RAW_VF_FAILED) {
+                if (RAW_VF_FAILED.contains(key)) return false;
             }
-        } else {
-            PhotonCamera.getSpecificSensor().selectSpecifics(Integer.parseInt(cameraId));
+            if (key.equals(mRawVfProbeKey)) return mRawVfProbeOk;
+            boolean ok = probeRawViewfinder(fmt, mImageReaderRaw.getWidth(), mImageReaderRaw.getHeight());
+            mRawVfProbeKey = key;
+            mRawVfProbeOk = ok;
+            return ok;
+        } catch (Exception ignored) {
+            return false;
         }
-        CameraCharacteristics characteristics = this.mCameraCharacteristicsMap.get(cameraId);
-        mCameraCharacteristics = characteristics;
-        if (paramController != null) {
-            paramController.onCameraChanged();
-        }
-        // Re-anchor the active lens choice; the lens/facing model itself is fed
-        // from the lens-data map by CameraFragment on reopen. Skipped in video
-        // logical mode, where the fragment owns member anchoring.
-        if (!isVideoLogicalActive()) {
-            zoomController.setActiveLens(PhotonCamera.getSettings().mCameraID);
-        }
-        //Integer facing = characteristics.get(CameraCharacteristics.LENS_FACING);
+    }
 
-        StreamConfigurationMap map = null;
-        if (mCameraCharacteristics != null) {
-            map = mCameraCharacteristics.get(
-                    CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+    private String rawVfKey(int fmt, int w, int h) {
+        return String.valueOf(physicalID) + "|" + fmt + "|" + w + "x" + h;
+    }
+
+    private int rawReaderUsage(int fmt, int w, int h, int preferredUsage) {
+        if (android.os.Build.VERSION.SDK_INT < 31) return preferredUsage;
+        String key = rawVfKey(fmt, w, h);
+        synchronized (RAW_VF_RESOLVED_USAGE) {
+            Integer cached = RAW_VF_RESOLVED_USAGE.get(key);
+            if (cached != null) {
+                if ((cached & 0x100) == 0) {
+                    synchronized (RAW_VF_FAILED) { RAW_VF_FAILED.add(key); }
+                }
+                return cached;
+            }
         }
-        if (map == null) {
+        int ahbFmt = 32; // gralloc RAW10 (HAL_PIXEL_FORMAT_RAW10) for RAW_SENSOR/RAW10 streams
+        int resolved;
+        try {
+            if (com.particlesdevs.photoncamera.processing.processor.KomputeBurst
+                    .probeRawGpuAlloc(w, h, ahbFmt, preferredUsage)) {
+                Log.d(TAG, "RAW GPU alloc probe ok " + w + "x" + h + " usage=0x"
+                        + Integer.toHexString(preferredUsage));
+                resolved = preferredUsage;
+            } else if ((preferredUsage & ~0x100) != preferredUsage
+                    && com.particlesdevs.photoncamera.processing.processor.KomputeBurst
+                    .probeRawGpuAlloc(w, h, ahbFmt, preferredUsage & ~0x100)) {
+                // Private bit was the problem; GPU sampling itself is fine.
+                Log.w(TAG, "RAW GPU alloc probe: private usage bit refused " + w + "x" + h
+                        + "; retrying without it");
+                resolved = preferredUsage & ~0x100;
+            } else {
+                Log.w(TAG, "RAW GPU alloc probe refused " + w + "x" + h
+                        + " fmt=" + fmt + "; CPU-only reader, RAW VF unavailable");
+                resolved = preferredUsage & ~0x100;
+                synchronized (RAW_VF_FAILED) { RAW_VF_FAILED.add(key); }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "RAW GPU alloc probe failed", e);
+            return preferredUsage;
+        }
+        synchronized (RAW_VF_RESOLVED_USAGE) { RAW_VF_RESOLVED_USAGE.put(key, resolved); }
+        return resolved;
+    }
+
+    private void armRawVfWatchdog() {
+        try {
+            if (!isRawViewfinderActive()) return;
+            final long startNs = SystemClock.elapsedRealtimeNanos();
+            mRawVfSessionStartNs = startNs;
+            mRawVfLastFrameNs = 0L;
+            if (mTextureView != null) {
+                mTextureView.postDelayed(() -> {
+                    try {
+                        if (mRawVfSessionStartNs != startNs) return;
+                        if (mRawVfLastFrameNs > startNs) return;
+                        if (!isRawViewfinderActive()) return;
+                        Log.w(TAG, "RAW VF starved: no frame 3s after configure; falling back to HAL");
+                        onRawViewfinderFailed();
+                    } catch (Exception ignored) {}
+                }, 3000L);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    public void onRawViewfinderFailed() {
+        try {
+            if (mImageReaderRaw != null) {
+                String key = rawVfKey(mTargetFormat, mImageReaderRaw.getWidth(), mImageReaderRaw.getHeight());
+                synchronized (RAW_VF_FAILED) { RAW_VF_FAILED.add(key); }
+            }
+            mRawVfProbeKey = null;
+            mRawVfProbeOk = false;
+            if (!mHalStreamInSession) {
+                createCameraPreviewSession(false);
+            } else {
+                if (mPreviewRequestBuilder != null) {
+                    if (surface != null) {
+                        try { mPreviewRequestBuilder.addTarget(surface); } catch (Exception ignored) {}
+                    }
+                    if (!isZslStreamingEnabled() && mImageReaderRaw != null) {
+                        try { mPreviewRequestBuilder.removeTarget(mImageReaderRaw.getSurface()); } catch (Exception ignored) {}
+                    }
+                    rebuildPreviewBuilder();
+                }
+                updateRawViewfinderMode();
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private int effectiveCfaModeForPreview() {
+        int eff = PhotonCamera.getSettings().cfaPattern;
+        try {
+            String key = "pref_sensorconfig_" + getTunablePhysicalId() + "_bayerpatternoverride";
+            String v = com.particlesdevs.photoncamera.settings.SettingsManagerExtensions.getString(
+                    PhotonCamera.getSettingsManagerStatic(),
+                    com.particlesdevs.photoncamera.settings.SettingsManager.SCOPE_GLOBAL, key, null);
+            if (v != null && !v.trim().isEmpty()) {
+                int ov = Integer.parseInt(v.trim());
+                // Quad override only applies with the Quad Bayer toggle ON (binned otherwise).
+                if (com.particlesdevs.photoncamera.processing.render.Parameters.isQuadSensorMode(ov)
+                        && PhotonCamera.getSettings().QuadBayer) {
+                    eff = ov;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        if (com.particlesdevs.photoncamera.processing.render.Parameters.isQuadSensorMode(eff)
+                && !PhotonCamera.getSettings().QuadBayer) {
+            return -1;
+        }
+        return eff;
+    }
+
+    private void updateRawViewfinderMode() {
+        if (mTextureView == null) return;
+        // Refresh VF mirroring on every session (re)creation so toggling
+        // "Disable front mirror" in Settings applies on return to camera.
+        updatePreviewMirror();
+        int eff = effectiveCfaModeForPreview();
+        boolean quad = com.particlesdevs.photoncamera.processing.render.Parameters.isQuadSensorMode(eff);
+        boolean rawActive = isRawViewfinderActive();
+        // HAL quad correction only matters when the HAL surface is presented.
+        mTextureView.setQuadColorFix(quad && !rawActive, quad ? quadColorFixMatrix(eff) : null);
+        int[] phaseBin = rawActive ? resolveRawVfPhaseBin(eff) : null;
+        // This reset pushes default gains; invalidate the feed's config key
+        // so the next feed re-pushes WB/CCM/black instead of trusting the
+        // stale key (previously the finder stayed in the reset state until
+        // WB drifted — visible as a tint that cleared only after capture).
+        mQuadVfCfgKey = null;
+        // Session (re)start (initial open, lens/mode switch, return from
+        // gallery): the GL context may have been recreated while away,
+        // killing every uploaded texture. Clear the process-lifetime
+        // upload dedupe caches so HSV/PostLut/shading/LLF-LUT force a
+        // re-upload on this session's pushes instead of the fused pass
+        // sampling dead textures (wrong colors, pulsing vignette, very
+        // dark finder after gallery return).
+        mLastHsvUploaded = null;
+        mLastLutKey = null;
+        mLastShadingGains = null;
+        mLlfLutCache = null;
+        mLlfLutSig = 0;
+        // Fresh curve EMA: a stale smooth/awp carried across sessions (or
+        // seeded by first garbage frames) caused bright/dark swings.
+        mRawVfCurveInit = false;
+        mRawVfCurveWp = null;
+        mRawVfAwpSmooth = 1f;
+        resetRawVfHistograms();
+        // Transient native-import failures during the previous session's
+        // teardown must not blacklist this buffer key for the process
+        // lifetime (that silently demoted the whole next session to HAL).
+        try {
+            if (mImageReaderRaw != null) {
+                String key = rawVfKey(mTargetFormat, mImageReaderRaw.getWidth(), mImageReaderRaw.getHeight());
+                synchronized (RAW_VF_FAILED) { RAW_VF_FAILED.remove(key); }
+            }
+        } catch (Exception ignored) {}
+        if (phaseBin != null) {
+            // Defaults here; feedRawViewfinder pushes format-exact levels/WB per frame.
+            mTextureView.setRawHwViewfinder(true, phaseBin[0],
+                    64f, 1023f, new float[]{1f, 1f, 1f}, rawVfRotationDeg(), phaseBin[1]);
+            mTextureView.setRawHwZoomFrac(rawVfZoomFrac());
+            mLastVfZoomFrac = rawVfZoomFrac();
+            if (zoomController != null) {
+                mLastVfFocusX = zoomController.getFocusX();
+                mLastVfFocusY = zoomController.getFocusY();
+                mTextureView.setRawHwFocus(mLastVfFocusX, mLastVfFocusY);
+            }
+            if (!mRawVfLinearRegistered) {
+                mRawVfLinearRegistered = true;
+                mTextureView.setRawHwLinearCallback(this::onRawVfLinearFrame);
+            }
+            pushRawVfTone();
+        } else {
+            mTextureView.setRawHwViewfinder(false, 0, 64f, 1023f, null, 0, 1);
+        }
+    }
+
+    private void feedRawViewfinder(Image img) {
+        if (mTextureView == null || android.os.Build.VERSION.SDK_INT < 31) return;
+        mRawVfLastFrameNs = SystemClock.elapsedRealtimeNanos();
+        if (!isRawViewfinderActive()) return;
+        // ISZ settle mask: count raw arrivals instead of feeding the finder.
+        if (mRawVfSettleFrames > 0) { mRawVfSettleFrames--; return; }
+        int eff = effectiveCfaModeForPreview();
+        boolean quad = com.particlesdevs.photoncamera.processing.render.Parameters.isQuadSensorMode(eff);
+        int[] phaseBin = resolveRawVfPhaseBin(eff);
+        if (phaseBin == null) return;
+        int phase = phaseBin[0];
+        int bin = phaseBin[1];
+        CaptureResult vfResult = resultForImage(img);
+        int fmt = img.getFormat();
+        int shaderFmt;
+        if (fmt == ImageFormat.RAW_SENSOR) shaderFmt = 2;
+        else if (fmt == ImageFormat.RAW10) shaderFmt = 0;
+        else return;
+        android.hardware.HardwareBuffer hb;
+        try {
+            hb = img.getHardwareBuffer();
+        } catch (Exception e) {
             return;
         }
-        VendorStreamConfigurations vendor = new VendorStreamConfigurations(characteristics);
-        ArrayList<Size> allTargets = getAllTargets(characteristics, map, vendor);
-
-        Size preview = getCameraOutputSize(map.getOutputSizes(mPreviewTargetFormat));
-
-        // Reader pool depth follows the active burst frame count for every
-        // stills mode: frames sit in the reader while the saver copies/packs
-        // them, so a pool shallower than the burst stalls the HAL
-        // mid-sequence and large frame counts never complete. Depth is
-        // byte-capped by the RAW target size so full-res quad pools stay
-        // within a sane gralloc budget; createReaderWithRetry halves
-        // further on allocation failure. RAW video keeps its
-        // encoder-oriented depth (the encoder holds Images between
-        // admission and encode completion).
-        Size target = getCameraOutputSize(allTargets.toArray(new Size[0]), preview);
-        int poolFrameCount = PhotonCamera.getSettings().getActiveFrameCount();
-        int maxjpg = PhotonCamera.getSettings().selectedMode == CameraMode.RAWVIDEO
-                ? RAW_VIDEO_MAX_IMAGES : poolFrameCount + 10;
-        // ZSL ring holds Images open by design (plus up to 4 copy tasks
-        // during a shot): its GL-era depth (min(fc+3, 40)) is a floor here.
-        if (isZslMode()) maxjpg = Math.max(maxjpg,
-                Math.min(poolFrameCount + 3, 40));
-        if (maxjpg < 8) maxjpg = 8;
-        {
-            long frameBytes = Math.max(1L, (long) target.getWidth() * target.getHeight() * 2L);
-            long budgetFrames = Math.max(16L, 2_400_000_000L / frameBytes);
-            if (maxjpg > budgetFrames) maxjpg = (int) Math.min(Integer.MAX_VALUE, budgetFrames);
+        if (hb == null) return;
+        refreshRawVfParams(vfResult, img.getWidth(), img.getHeight());
+        // Lens shading gains from the preview result (skip fake all-ones maps).
+        try {
+            android.hardware.camera2.params.LensShadingMap lensMap = vfResult == null ? null
+                    : vfResult.get(android.hardware.camera2.CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP);
+            if (lensMap != null && lensMap.getColumnCount() > 0 && lensMap.getRowCount() > 0) {
+                int n = lensMap.getGainFactorCount();
+                if (mShadingScratch == null || mShadingScratch.length < n) mShadingScratch = new float[n];
+                lensMap.copyGainFactors(mShadingScratch, 0);
+                // Uploaded unnormalized: shaders derive the mean-normalized
+                // gains for values and the unnormalized mean for the
+                // Reinhard white point, mirroring Bayer2Float + Initial.
+                boolean anyNonOne = false;
+                for (int i = 0; i < n; i++) if (mShadingScratch[i] != 1.0f) { anyNonOne = true; break; }
+                boolean unchanged = mLastShadingGains != null && mLastShadingGains.length == n;
+                if (unchanged) {
+                    for (int i = 0; i < n; i++) {
+                        if (mLastShadingGains[i] != mShadingScratch[i]) { unchanged = false; break; }
+                    }
+                }
+                if (anyNonOne && !unchanged) {
+                    // Copy: the renderer holds the reference until its GL-thread upload.
+                    mLastShadingGains = java.util.Arrays.copyOf(mShadingScratch, n);
+                    mTextureView.queueShadingMap(mLastShadingGains, lensMap.getColumnCount(), lensMap.getRowCount());
+                }
+            }
+        } catch (Exception ignored) {
         }
-        Size aspect = getAspect(PhotonCamera.getSettings().selectedMode);
-        if(preview.getWidth() > preview.getHeight())
-            preview = new Size(preview.getWidth(),preview.getWidth()*aspect.getWidth()/aspect.getHeight());
-        else {
-            preview = new Size(preview.getHeight()*aspect.getWidth()/aspect.getHeight(),preview.getHeight());
+        // Metadata-correct levels/WB/CCM (Photon stills derivations), pushed on change.
+        float[] wb = new float[]{1f, 1f, 1f};
+        float[] neutral = null;
+        try {
+            android.util.Rational[] nn = vfResult == null ? null
+                    : vfResult.get(android.hardware.camera2.CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
+            if (nn != null && nn.length >= 3 && nn[0] != null && nn[1] != null && nn[2] != null) {
+                float nr = nn[0].floatValue(), ng = nn[1].floatValue(), nb = nn[2].floatValue();
+                if (nr > 0 && ng > 0 && nb > 0) {
+                    neutral = new float[]{nr, ng, nb};
+                    wb = new float[]{ng / nr, 1f, ng / nb};
+                }
+            }
+        } catch (Exception ignored) {
         }
-        if(mImageReaderPreview != null)
-            mImageReaderPreview.close();
+        // Manual / spot WB: with AWB off the stills path uses the request's
+        // COLOR_CORRECTION_GAINS; the finder must show the same gains.
+        try {
+            Integer awb = vfResult == null ? null : vfResult.get(CaptureResult.CONTROL_AWB_MODE);
+            RggbChannelVector gains = vfResult == null ? null : vfResult.get(CaptureResult.COLOR_CORRECTION_GAINS);
+            if (gains == null && mPreviewCaptureRequest != null) {
+                if (awb == null) awb = mPreviewCaptureRequest.get(CaptureRequest.CONTROL_AWB_MODE);
+                gains = mPreviewCaptureRequest.get(CaptureRequest.COLOR_CORRECTION_GAINS);
+            }
+            if (awb != null && awb == CaptureRequest.CONTROL_AWB_MODE_OFF && gains != null) {
+                float gAvg = (gains.getGreenEven() + gains.getGreenOdd()) * 0.5f;
+                if (gAvg > 1e-4f && gains.getRed() > 0 && gains.getBlue() > 0) {
+                    neutral = new float[]{gAvg / gains.getRed(), 1f, gAvg / gains.getBlue()};
+                    wb = new float[]{gains.getRed() / gAvg, 1f, gains.getBlue() / gAvg};
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        // NOTE: WB is applied exactly once, via the CCM (the neutral-point
+        // diagonal D is baked into sensorToProPhoto by interpolateColor,
+        // mirroring stills where Bayer2Float's /WP and Initial's *WP cancel).
+        // Pass-1 gains stay {1,1,1}: applying wb here as well double-applies
+        // WB and tints the finder (the old quad residual factors compensated
+        // that double application on LYT808 and are dropped with it).
+        float zoomFrac = rawVfZoomFrac();
+        if (Math.abs(zoomFrac - mLastVfZoomFrac) > 0.001f) {
+            mLastVfZoomFrac = zoomFrac;
+            mTextureView.setRawHwZoomFrac(zoomFrac);
+        }
+        float focusX = zoomController == null ? 0.5f : zoomController.getFocusX();
+        float focusY = zoomController == null ? 0.5f : zoomController.getFocusY();
+        if (Math.abs(focusX - mLastVfFocusX) > 0.001f || Math.abs(focusY - mLastVfFocusY) > 0.001f) {
+            mLastVfFocusX = focusX;
+            mLastVfFocusY = focusY;
+            mTextureView.setRawHwFocus(focusX, focusY);
+        }
+        long toneNowMs = SystemClock.elapsedRealtime();
+        if (toneNowMs - mLastTonePushMs > 1000) {
+            mLastTonePushMs = toneNowMs;
+            pushRawVfTone();
+        }
+        int rotationDeg = rawVfRotationDeg();
+        String cfgKey = phase + "|" + bin + "|" + shaderFmt + "|" + rotationDeg + "|"
+                + Math.round(wb[0] * 100) + "|" + Math.round(wb[2] * 100);
+        if (!cfgKey.equals(mQuadVfCfgKey)) {
+            mQuadVfCfgKey = cfgKey;
+            float wht = shaderFmt == 2 ? rawVfWhiteLevel() : 1023f;
+            mTextureView.setRawHwViewfinder(true, phase, 64f, wht, new float[]{1f, 1f, 1f}, rotationDeg, bin);
+            // CCM/black from the shared Parameters snapshot when available
+            // (inherits wrong-calibration/custom-CCT handling); the direct
+            // derivations remain as fallback.
+            float[] blk3 = mRawVfParams != null
+                    ? rawVfBlack3(phase, mRawVfParams.blackLevel) : rawVfBlack3(phase);
+            float[] ccm = mRawVfParamsCcmColumnMajor != null
+                    ? mRawVfParamsCcmColumnMajor : rawVfCcm(neutral);
+            mTextureView.setRawQuadHwColor(blk3, ccm);
+            mTextureView.setRawHwBlack4(rawVfBlack4(
+                    mRawVfParams != null ? mRawVfParams.blackLevel : null));
+            mTextureView.setRawHwWhitePoint(neutral != null ? neutral : new float[]{1f, 1f, 1f});
+            pushRawVfTone();
+        }
+        mTextureView.queueRawHardwareBuffer(hb, img.getWidth(), img.getHeight(), shaderFmt);
+    }
 
-        mImageReaderPreview = createReaderWithRetry(preview.getWidth(), preview.getHeight(), mPreviewTargetFormat, maxjpg, 0);
-        mImageReaderPreview.setOnImageAvailableListener(mOnYuvImageAvailableListener, mBackgroundHandler);
-            mBufferSize = getPreviewOutputSize(getSafeDisplay(),characteristics,PhotonCamera.getSettings().selectedMode);
+    private void updatePreviewMirror() {
+        if (mTextureView == null || mCameraCharacteristics == null) {
+            return;
+        }
+        boolean mirror = false;
+        try {
+            String pid = getTunablePhysicalId();
+            mirror = pid != null && pid.equals(frontPhysicalId());
+        } catch (Throwable ignored) {}
+        if (!mirror) {
+            Integer facing = mCameraCharacteristics.get(CameraCharacteristics.LENS_FACING);
+            mirror = facing != null && facing == CameraCharacteristics.LENS_FACING_FRONT;
+        }
+        if (mirror) {
+            // Honor the Parameters "Disable front mirror" tunable in the
+            // viewfinder too (stills already honor it via Parameters.mirror);
+            // otherwise VF and saved selfie disagree on the front camera.
+            // Tunable checkboxes are stored as ints (0/1), so a typed
+            // getBoolean throws ClassCast and silently reads false here.
+            Object v = null;
+            try {
+                v = PhotonCamera.getSettingsManagerStatic().getDefaultPreferences()
+                        .getAll().get("pref_tunable_parameters_disablemirror");
+                boolean disableMirror = false;
+                if (v instanceof Boolean) disableMirror = (Boolean) v;
+                else if (v instanceof Number) disableMirror = ((Number) v).intValue() != 0;
+                else if (v instanceof String) {
+                    disableMirror = "1".equals(v) || "true".equalsIgnoreCase((String) v);
+                }
+                if (disableMirror) mirror = false;
+            } catch (Exception ignored) {}
+        }
+        mTextureView.setMirror(mirror);
+    }
 
-        if(mImageReaderRaw != null)
-            mImageReaderRaw.close();
+    private float[] rawVfBlack3(int phase) {
+        return rawVfBlack3(phase, null);
+    }
+
+    private float[] rawVfBlack3(int phase, float[] levels4) {
+        float[] black3 = new float[]{64f, 64f, 64f};
+        try {
+            float[] src = levels4;
+            if (src == null) {
+                android.hardware.camera2.params.BlackLevelPattern blp = mCameraCharacteristics == null ? null
+                        : mCameraCharacteristics.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN);
+                if (blp != null) {
+                    int[] offs = new int[4];
+                    blp.copyTo(offs, 0);
+                    src = new float[]{offs[0], offs[1], offs[2], offs[3]};
+                }
+            }
+            if (src != null && src.length >= 4) {
+                int px = phase % 2, py = phase / 2;
+                float[] acc = new float[3];
+                int[] cnt = new int[3];
+                int[][] pos = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
+                for (int i = 0; i < 4; i++) {
+                    int fx = (pos[i][0] + px) & 1, fy = (pos[i][1] + py) & 1;
+                    int ch = (fx + fy == 1) ? 1 : (fx == 0 ? 0 : 2);
+                    acc[ch] += src[i];
+                    cnt[ch]++;
+                }
+                for (int c = 0; c < 3; c++) if (cnt[c] > 0) black3[c] = acc[c] / cnt[c];
+            }
+        } catch (Exception ignored) {
+        }
+        return black3;
+    }
+
+    private float[] rawVfBlack4(float[] levels4) {
+        float[] black4 = new float[]{64f, 64f, 64f, 64f};
+        try {
+            float[] src = levels4;
+            if (src == null) {
+                android.hardware.camera2.params.BlackLevelPattern blp = mCameraCharacteristics == null ? null
+                        : mCameraCharacteristics.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN);
+                if (blp != null) {
+                    int[] offs = new int[4];
+                    blp.copyTo(offs, 0);
+                    src = new float[]{offs[0], offs[1], offs[2], offs[3]};
+                }
+            }
+            if (src != null && src.length >= 4) {
+                System.arraycopy(src, 0, black4, 0, 4);
+            }
+        } catch (Exception ignored) {
+        }
+        return black4;
+    }
+
+    private float[] rawVfCcm(float[] neutral) {
+        float[] identity = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        try {
+            if (mCameraCharacteristics == null || neutral == null) return identity;
+            android.hardware.camera2.params.ColorSpaceTransform calib1 = mCameraCharacteristics.get(
+                    CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM1);
+            android.hardware.camera2.params.ColorSpaceTransform calib2 = mCameraCharacteristics.get(
+                    CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM2);
+            android.hardware.camera2.params.ColorSpaceTransform color1 = mCameraCharacteristics.get(
+                    CameraCharacteristics.SENSOR_COLOR_TRANSFORM1);
+            android.hardware.camera2.params.ColorSpaceTransform color2 = mCameraCharacteristics.get(
+                    CameraCharacteristics.SENSOR_COLOR_TRANSFORM2);
+            android.hardware.camera2.params.ColorSpaceTransform fwd1 = mCameraCharacteristics.get(
+                    CameraCharacteristics.SENSOR_FORWARD_MATRIX1);
+            android.hardware.camera2.params.ColorSpaceTransform fwd2 = mCameraCharacteristics.get(
+                    CameraCharacteristics.SENSOR_FORWARD_MATRIX2);
+            if (calib1 == null || color1 == null || fwd1 == null) return identity;
+            float[] c1 = new float[9], c2 = new float[9], m1 = new float[9], m2 = new float[9];
+            float[] f1 = new float[9], f2 = new float[9];
+            com.particlesdevs.photoncamera.processing.render.Converter.convertColorspaceTransform(calib1, c1);
+            com.particlesdevs.photoncamera.processing.render.Converter.convertColorspaceTransform(color1, m1);
+            com.particlesdevs.photoncamera.processing.render.Converter.convertColorspaceTransform(fwd1, f1);
+            if (calib2 != null) com.particlesdevs.photoncamera.processing.render.Converter.convertColorspaceTransform(calib2, c2);
+            else System.arraycopy(c1, 0, c2, 0, 9);
+            if (color2 != null) com.particlesdevs.photoncamera.processing.render.Converter.convertColorspaceTransform(color2, m2);
+            else System.arraycopy(m1, 0, m2, 0, 9);
+            if (fwd2 != null) com.particlesdevs.photoncamera.processing.render.Converter.convertColorspaceTransform(fwd2, f2);
+            else System.arraycopy(f1, 0, f2, 0, 9);
+            Object ref1o = mCameraCharacteristics.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1);
+            Object ref2o = mCameraCharacteristics.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2);
+            int ref1 = ref1o instanceof Number ? ((Number) ref1o).intValue() : 0;
+            int ref2 = ref2o instanceof Number ? ((Number) ref2o).intValue() : ref1;
+            float[] sensorToProPhoto = new float[9];
+            float[] proPhotoToSRGB = new float[9];
+            com.particlesdevs.photoncamera.processing.render.Converter.interpolateColor(
+                    ref1, ref2, c1, c2, m1, m2, f1, f2, neutral, sensorToProPhoto, proPhotoToSRGB);
+            // total = proPhotoToSRGB * sensorToProPhoto (row-major), emit column-major.
+            float[] colMajor = new float[9];
+            for (int r = 0; r < 3; r++) {
+                for (int c = 0; c < 3; c++) {
+                    float v = 0;
+                    for (int k = 0; k < 3; k++) v += proPhotoToSRGB[r * 3 + k] * sensorToProPhoto[k * 3 + c];
+                    colMajor[c * 3 + r] = v;
+                }
+            }
+            return colMajor;
+        } catch (Exception e) {
+            return identity;
+        }
+    }
+
+    private int rawVfRotationDeg() {
+        int sensorOri = 90;
+        try {
+            Integer ori = mCameraCharacteristics == null ? null
+                    : mCameraCharacteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
+            if (ori != null) sensorOri = ori;
+        } catch (Exception ignored) {
+        }
+        int displayDeg = 0;
+        try {
+            android.view.WindowManager wm = (android.view.WindowManager)
+                    PhotonCamera.getAppContext().getSystemService(android.content.Context.WINDOW_SERVICE);
+            if (wm != null && wm.getDefaultDisplay() != null) {
+                displayDeg = wm.getDefaultDisplay().getRotation() * 90;
+            }
+        } catch (Exception ignored) {
+        }
+        return ((sensorOri - displayDeg) % 360 + 360) % 360;
+    }
+
+    private float rawVfWhiteLevel() {
+        try {
+            Integer w = mCameraCharacteristics == null ? null
+                    : mCameraCharacteristics.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL);
+            if (w != null && w > 0) return w.floatValue();
+        } catch (Exception ignored) {
+        }
+        return 1023f;
+    }
+
+    private float rawVfZoomFrac() {
+        try {
+            if (isVideoLogicalActive()) return 1f; // logical zoom rides CONTROL_ZOOM_RATIO in the HAL
+            float dz = zoomController == null ? 1f : zoomController.getDigitalZoom();
+            if (!(dz >= 1f)) return 1f;
+            return Math.max(0.05f, 1f / dz);
+        } catch (Exception ignored) {
+            return 1f;
+        }
+    }
+
+    private String frontPhysicalId() {
+        if (!mFrontPhysicalIdProbed) {
+            mFrontPhysicalIdProbed = true;
+            try {
+                if (mCameraManager != null) {
+                    for (String id : mCameraManager.getCameraIdList()) {
+                        if (id.contains("-")) continue;
+                        CameraCharacteristics c = mCameraManager.getCameraCharacteristics(id);
+                        Integer lf = c.get(CameraCharacteristics.LENS_FACING);
+                        if (lf != null && lf == CameraCharacteristics.LENS_FACING_FRONT) {
+                            mFrontPhysicalId = id;
+                            break;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return mFrontPhysicalId;
+    }
+
+    /** Selected preview FPS range, intersected with the RAW stream cap when the RAW VF drives. */
+    private Range<Integer> getPreviewFpsRange() {
+        Range<Integer> sel = getSelectedFpsRange();
+        if (sel == null) return sel;
+        try {
+            if (isRawViewfinderActive() && mRawVfFpsCap > 0 && mRawVfFpsCap < sel.getUpper()) {
+                int up = mRawVfFpsCap;
+                return new Range<>(Math.min(sel.getLower(), up), up);
+            }
+        } catch (Exception ignored) {}
+        return sel;
+    }
+
+    private boolean probeRawViewfinder(int fmt, int w, int h) {
+        try {
+            CameraCharacteristics chars = mCameraCharacteristics;
+            if (chars == null) return false;
+            StreamConfigurationMap map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+            if (map == null) return false;
+            long dur = 0, stall = 0;
+            try { dur = map.getOutputMinFrameDuration(fmt, new Size(w, h)); } catch (Exception ignored) {}
+            try { stall = map.getOutputStallDuration(fmt, new Size(w, h)); } catch (Exception ignored) {}
+            boolean inHighRes = false;
+            try {
+                Size[] hi = map.getHighResolutionOutputSizes(fmt);
+                if (hi != null) {
+                    for (Size s : hi) {
+                        if (s.getWidth() == w && s.getHeight() == h) { inHighRes = true; break; }
+                    }
+                }
+            } catch (Exception ignored) {}
+            mRawVfFpsCap = dur > 0 ? Math.max(1, (int) (1_000_000_000L / dur)) : (inHighRes ? 10 : 0);
+            Log.d(TAG, "RawVf probe fmt=" + fmt + " " + w + "x" + h + " minDurNs=" + dur
+                    + " stallNs=" + stall + " highRes=" + inHighRes + " fpsCap=" + mRawVfFpsCap);
+            return dur <= 100_000_000L;
+        } catch (Exception e) {
+            Log.w(TAG, "RawVf probe failed", e);
+            return false;
+        }
+    }
+
+    private static float[] quadColorFixMatrix(int sensorMode) {
+        switch (sensorMode) {
+            case -3: // QUAD BGGR: R<->B swap + linear gains
+                return new float[]{0, 0, 0.33f, 0, 2.0f, 0, 0.38f, 0, 0};
+            case -4: // QUAD GRBG: G<->R swap + linear gains
+                return new float[]{0, 2.0f, 0, 0.38f, 0, 0, 0, 0, 0.38f};
+            case -5: // QUAD GBRG: G<->B swap + linear gains
+                return new float[]{0.33f, 0, 0, 0, 0, 0.38f, 0, 2.0f, 0};
+            default: // QUAD RGGB: linear gains (HAL G deficit ~6x, measured)
+                return new float[]{0.33f, 0, 0, 0, 2.0f, 0, 0, 0, 0.38f};
+        }
+    }
+
+    private void onRawVfLinearFrame(short[] halfRgba, short[] maxpoolRgba, int w, int h) {
+        final short[] copy = halfRgba.clone();
+        final short[] copyMax = maxpoolRgba != null ? maxpoolRgba.clone() : null;
+        if (mBackgroundHandler == null) return;
+        mBackgroundHandler.post(() -> {
+            try {
+                RawVfToneSettings t = mRawVfTone != null ? mRawVfTone : RawVfToneSettings.read();
+                if (t.toneModel == 0) return;
+                float[] wp = mRawVfParams != null && mRawVfParams.whitePoint != null
+                        ? mRawVfParams.whitePoint : new float[]{1f, 1f, 1f};
+                // WB/lens or large ISO change: reset accumulators so the
+                // curve/ABLC estimates re-converge immediately.
+                int isoNow = mPreviewIso;
+                boolean isoJump = mRawVfHistIso > 0 && isoNow > 0
+                        && (isoNow > mRawVfHistIso * 1.5 || isoNow * 1.5 < mRawVfHistIso);
+                if (mRawVfCurveWp == null
+                        || Math.abs(wp[0] - mRawVfCurveWp[0]) > 0.02f
+                        || Math.abs(wp[1] - mRawVfCurveWp[1]) > 0.02f
+                        || Math.abs(wp[2] - mRawVfCurveWp[2]) > 0.02f
+                        || isoJump) {
+                    mRawVfCurveInit = false;
+                    mRawVfCurveWp = wp.clone();
+                    resetRawVfHistograms();
+                }
+                if (isoNow > 0) mRawVfHistIso = isoNow;
+                double noiseO = rawVfNoiseO();
+                // ABLC sigma at histogram scale (EMA + block-averaged
+                // readback is far less noisy than a single frame; merged
+                // sigma over-subtracts blacks). See evaluate().
+                double ablcNoiseO = noiseO / 6.0;
+                RawVfExposureCurve.Histograms hs0 = RawVfExposureCurve.buildHistograms(
+                        copy, w, h, wp, ablcNoiseO, t);
+                if (mRawVfHistSmooth == null || mRawVfHistSmooth.length != hs0.hist.length) {
+                    mRawVfHistSmooth = hs0.hist.clone();
+                } else {
+                    for (int i = 0; i < hs0.hist.length; i++) {
+                        mRawVfHistSmooth[i] = mRawVfHistSmooth[i] * 0.85f + hs0.hist[i] * 0.15f;
+                    }
+                }
+                if (hs0.ablcHist != null) {
+                    if (mRawVfAblcSmooth == null || mRawVfAblcSmooth.length != hs0.ablcHist.length) {
+                        mRawVfAblcSmooth = hs0.ablcHist.clone();
+                    } else {
+                        for (int i = 0; i < hs0.ablcHist.length; i++) {
+                            mRawVfAblcSmooth[i] = mRawVfAblcSmooth[i] * 0.85f + hs0.ablcHist[i] * 0.15f;
+                        }
+                    }
+                } else {
+                    mRawVfAblcSmooth = null;
+                }
+                RawVfExposureCurve.Histograms hs = new RawVfExposureCurve.Histograms(
+                        mRawVfHistSmooth, mRawVfAblcSmooth, hs0.n, hs0.ab);
+                RawVfExposureCurve.Histograms hsMax = copyMax != null
+                        ? RawVfExposureCurve.buildHistograms(copyMax, w, h, wp, ablcNoiseO, t)
+                        : null;
+                if (hsMax != null && mImageReaderRaw != null) {
+                    hsMax.blockFactor = Math.max(1f,
+                            (mImageReaderRaw.getWidth() * (float) mImageReaderRaw.getHeight())
+                                    / Math.max(1, w * h));
+                }
+                RawVfExposureCurve.Result r = RawVfExposureCurve.evaluate(
+                        hs, hsMax, wp, rawVfNoiseVariance(), ablcNoiseO, t);
+                // Temporal median of raw awp estimates (~1 s window), then
+                // clamp [1,4]: replaces the old hard <=2 clamp that biased
+                // the finder bright whenever stills' awp exceeded 2.
+                float rawAwp = Float.isFinite(r.adaptiveWhitePoint) ? r.adaptiveWhitePoint : 1f;
+                mRawVfAwpRing[mRawVfAwpRingPos] = rawAwp;
+                mRawVfAwpRingPos = (mRawVfAwpRingPos + 1) % mRawVfAwpRing.length;
+                if (mRawVfAwpRingCount < mRawVfAwpRing.length) mRawVfAwpRingCount++;
+                float[] sorted = java.util.Arrays.copyOf(mRawVfAwpRing, mRawVfAwpRingCount);
+                java.util.Arrays.sort(sorted);
+                float awpTarget = Math.max(1f, Math.min(16f, sorted[sorted.length / 2]));
+                if (!mRawVfCurveInit) {
+                    mRawVfCurveSmooth = r.curve.clone();
+                    mRawVfAwpSmooth = awpTarget;
+                    mRawVfCurveInit = true;
+                } else {
+                    for (int i = 0; i < 1024; i++) {
+                        mRawVfCurveSmooth[i] += (r.curve[i] - mRawVfCurveSmooth[i]) * 0.35f;
+                    }
+                    mRawVfAwpSmooth += (awpTarget - mRawVfAwpSmooth) * 0.35f;
+                }
+                if (mTextureView != null) {
+                    mTextureView.setRawHwExposureCurve(mRawVfCurveSmooth.clone(), mRawVfAwpSmooth,
+                            r.blackAdjRaw);
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "RawVf exposure curve failed", e);
+            }
+        });
+    }
+
+    private void pushRawVfTone() {
+        if (mTextureView == null) return;
+        try {
+            RawVfToneSettings t = RawVfToneSettings.read();
+            mRawVfTone = t;
+            mTextureView.setRawHwTone(t.toneModel, t.saturation, t.contrast, t.shadows,
+                    t.baseContrast, t.highlightRange, t.tonemapX1, t.tonemapX2, t.tonemapX3,
+                    t.saturationRed, t.toneMix);
+            mTextureView.setRawHwHighlightInpaint(t.hlInpaintOpposed ? 0.987f * t.hlClip : 0f);
+            // LLF Tier-B: identity tunables skip the pyramid entirely.
+            // Cache the generated LUT (12k exp evaluations) across the 1Hz
+            // tone pushes; regenerate only when the tunables change.
+            boolean llfOn = t.llfEnable && !t.llfIsIdentity();
+            float[] llfLut = null;
+            if (llfOn) {
+                long sig = 1469598103934665603L;
+                sig = sig * 31 + Float.floatToRawIntBits(t.llfDetail);
+                sig = sig * 31 + Float.floatToRawIntBits(t.llfHighlights);
+                sig = sig * 31 + Float.floatToRawIntBits(t.llfShadows);
+                sig = sig * 31 + Float.floatToRawIntBits(t.llfMidtone);
+                if (sig != mLlfLutSig || mLlfLutCache == null) {
+                    mLlfLutCache = t.llfLut();
+                    mLlfLutSig = sig;
+                }
+                llfLut = mLlfLutCache;
+            }
+            mTextureView.setRawHwLlf(llfOn, llfLut);
+            // LLF gain epsilon from the noise model (gamma-domain sigma
+            // approx): guards near-black gain spikes on noisy luma.
+            {
+                double nO = rawVfNoiseO();
+                double sig0 = Math.sqrt(Math.max(nO, 0.0));
+                // Eps/denoise strength describe the *displayed* (single-frame)
+                // noise: use un-divided baseModel sigma. (Stacked sigma made
+                // denoise-lite inert at all ISOs since the divisor change.)
+                double sigSingle = Math.sqrt(Math.max(rawVfNoiseOSingle(), 0.0));
+                float eps = (float) Math.max(1.0 / 4096.0, Math.min(0.015, sigSingle * 0.5));
+                if (Math.abs(eps - mLastLlfEps) > 0.0005f) {
+                    mLastLlfEps = eps;
+                    mTextureView.setRawHwLlfEps(eps);
+                }
+                // Shadow denoise-lite strength from the same noise term:
+                // off at low ISO, ramping with single-frame noise sigma.
+                // Stills residual black floor: accurate pattern-black
+                // subtraction crushes the finder floor to digital zero,
+                // while stills retain ~13-15 DN at ISO 6400 (ABLC residual
+                // + denoise grain, scaling with sigma_merged). Add back a
+                // sigma-scaled floorhead (empirical ~5 sigma_merged lands
+                // post-curve near the stills floor; vanishes at low ISO).
+                // Push every tone push.
+                {
+                    float[] wpF = mRawVfParams != null && mRawVfParams.whitePoint != null
+                            && mRawVfParams.whitePoint.length >= 3
+                            ? mRawVfParams.whitePoint : new float[]{1f, 1f, 1f};
+                    double sigM = Math.sqrt(Math.max(nO, 0.0));
+                    // Cap the linear floor: uncapped 5*sigma_merged floats
+                    // blacks away at extreme ISO (washout at 18000).
+                    double fl = Math.min(5.0 * sigM, 0.0063);
+                    mTextureView.setRawHwBlackFloor(new float[]{
+                            (float) (fl * wpF[0]),
+                            (float) (fl * wpF[1]),
+                            (float) (fl * wpF[2])});
+                }
+                // Gamma-domain shadow sigma ~3.5x linear sigma (derivative
+                // at L~0.02); amount ramps from there, off at low ISO.
+                // Ramp recalibrated: previous mapping left denoise inert
+                // even at ISO 18000 (sigG~0.021 -> amt 0.23).
+                double sigG = sigSingle * 3.5;
+                float dAmt = (float) Math.max(0.0, Math.min(0.9, (sigG - 0.004) * 45.0));
+                float dSig = (float) Math.max(0.01, Math.min(0.15, sigG));
+                if (Math.abs(dAmt - mLastDenoiseAmt) > 0.01f) {
+                    mLastDenoiseAmt = dAmt;
+                    mTextureView.setRawHwDenoise(dAmt, dSig);
+                }
+            }
+            // Viewfinder render scale ceiling (General slider, default 1.0):
+            // push only on change; the governor adapts below this ceiling.
+            try {
+                String sv = com.particlesdevs.photoncamera.settings.SettingsManagerExtensions.getString(
+                        PhotonCamera.getSettingsManagerStatic(),
+                        com.particlesdevs.photoncamera.settings.SettingsManager.SCOPE_GLOBAL,
+                        "pref_vf_render_scale_key", "1.0");
+                float vfScale = sv != null ? Float.parseFloat(sv.trim()) : 1f;
+                vfScale = Math.max(0.4f, Math.min(1f, vfScale));
+                if (Math.abs(vfScale - mLastVfRenderScale) > 0.001f) {
+                    mLastVfRenderScale = vfScale;
+                    mTextureView.setRawHwUserScale(vfScale);
+                }
+            } catch (Exception ignored) {}
+            // ISO render-scale cap: at high ISO the finder is noise-limited,
+            // so rendering lower averages more sensor pixels per display
+            // pixel (pure spatial lowpass, no temporal artifacts). Hysteresis
+            // bands keep AE ISO bounce from pumping the scale.
+            try {
+                int isoNow = mRawVfParams != null ? mRawVfParams.iso : 0;
+                if (isoNow >= 3600) mRawVfIsoCapLevel = 2;
+                else if (isoNow >= 2800) { if (mRawVfIsoCapLevel < 1) mRawVfIsoCapLevel = 1; }
+                else if (isoNow >= 1800) mRawVfIsoCapLevel = 1;
+                else if (isoNow >= 1400) { if (mRawVfIsoCapLevel == 2) mRawVfIsoCapLevel = 1; }
+                else mRawVfIsoCapLevel = 0;
+                float isoCap = mRawVfIsoCapLevel >= 2 ? 0.62f
+                        : mRawVfIsoCapLevel == 1 ? 0.80f : 1f;
+                if (Math.abs(isoCap - mLastVfIsoCap) > 0.001f) {
+                    mLastVfIsoCap = isoCap;
+                    mTextureView.setRawHwIsoScaleCap(isoCap);
+                }
+            } catch (Exception ignored) {}
+            if (mRawVfParams != null && mRawVfParams.HSVMap != null) {
+                float[] hsv = mRawVfParams.HSVMap;
+                if (!java.util.Arrays.equals(hsv, mLastHsvUploaded)) {
+                    mLastHsvUploaded = hsv.clone();
+                    int hw = mRawVfParams.HSVMapSize[1], hh = mRawVfParams.HSVMapSize[0];
+                    if (hw > 0 && hh > 0) mTextureView.setRawHwHsv(mLastHsvUploaded, hw, hh);
+                }
+            }
+            pushRawVfPostLut();
+        } catch (Exception e) {
+            Log.w(TAG, "RawVf tone push failed", e);
+        }
+    }
+
+    private void pushRawVfPostLut() {
+        try {
+            java.io.File lut = com.particlesdevs.photoncamera.ui.settings.custompreferences.TunablePngPreference
+                    .getSelectedPngFile(activity, "pref_tunable_initial_postlut", null);
+            if (lut == null || !lut.exists()) return;
+            String key = lut.getAbsolutePath() + "|" + lut.length() + "|" + lut.lastModified();
+            if (key.equals(mLastLutKey)) return;
+            mLastLutKey = key;
+            android.graphics.BitmapFactory.Options opts = new android.graphics.BitmapFactory.Options();
+            opts.inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888;
+            android.graphics.Bitmap bmp = android.graphics.BitmapFactory.decodeFile(lut.getAbsolutePath(), opts);
+            if (bmp == null) return;
+            int side = bmp.getWidth();
+            int tiles = Math.round((float) Math.cbrt(side));
+            if (bmp.getHeight() != side || tiles < 1 || tiles * tiles * tiles != side) {
+                bmp.recycle();
+                Log.w(TAG, "RawVf post LUT skipped: not a square tiled CLUT " + side + "x" + bmp.getHeight());
+                return;
+            }
+            mTextureView.setRawHwPostLut(bmp, tiles);
+        } catch (Exception e) {
+            Log.w(TAG, "RawVf post LUT push failed", e);
+        }
+    }
+
+    private int rawVfFrameDivisor() {
+        try {
+            int frames = Math.max(1, PhotonCamera.getSettings().getActiveFrameCount());
+            double lightcycle = (Math.exp(1.3595 + 1.0020 * mPreviewIso
+                    / com.particlesdevs.photoncamera.processing.parameters.IsoExpoSelector.getISOAnalog())) / 9;
+            int fc = Math.min(Math.max((int) lightcycle, Math.min(8, frames)), frames);
+            return Math.max(1, fc);
+        } catch (Exception ignored) {
+            return 1;
+        }
+    }
+
+    private double[] rawVfNoiseModel() {
+        try {
+            if (mRawVfParams != null && mRawVfParams.noiseModeler != null) {
+                // baseModel (pre-stacking) rather than computeModel: the
+                // stacking divisor in the snapshot depends on whether
+                // FrameNumberSelector was seeded when it was built, which
+                // made the curve variance seeding-dependent (too small when
+                // seeded → gain cap too high → finder brighter than stills;
+                // removing the divisor entirely overshot when unseeded).
+                // Callers divide by the burst frame count explicitly.
+                android.util.Pair<Double, Double>[] model =
+                        mRawVfParams.noiseModeler.baseModel != null
+                                && mRawVfParams.noiseModeler.baseModel.length > 0
+                        ? mRawVfParams.noiseModeler.baseModel
+                        : mRawVfParams.noiseModeler.computeModel;
+                if (model == null) return null;
+                double slope = 0, offset = 0;
+                int cnt = 0;
+                for (android.util.Pair<Double, Double> pr : model) {
+                    if (pr == null || pr.first == null || pr.second == null) continue;
+                    // A non-finite pair (e.g. stacking model built before
+                    // FrameNumberSelector seeded its frame count) must not
+                    // poison the curve/ABLC inputs with Infinity/NaN.
+                    if (!Double.isFinite(pr.first) || !Double.isFinite(pr.second)) continue;
+                    slope += pr.first;
+                    offset += pr.second;
+                    cnt++;
+                }
+                if (cnt > 0) {
+                    double mult = Math.pow(2, PhotonCamera.getSettings().noiseRstr);
+                    double s = (slope / cnt) * mult;
+                    double o = (offset / cnt) * mult;
+                    if (Double.isFinite(s) && Double.isFinite(o)) {
+                        return new double[]{s, o};
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private double rawVfNoiseO() {
+        double[] m = rawVfNoiseModel();
+        if (m == null) return 0.001;
+        // ABLC noise term at merged-burst equivalent sigma: stills ABLC
+        // caps subtraction at ~4*sigma_merged; passing single-frame sigma
+        // made the finder cap ~sqrt(frames)x larger, over-subtracting
+        // blacks (tripod A/B: VF p1 ~5 vs still ~17). The EMA-averaged
+        // finder histogram's own noise is within ~1.5x of sigma_merged.
+        return Math.max(m[1], 1e-12) / rawVfFrameDivisor();
+    }
+
+    private double rawVfNoiseOSingle() {
+        double[] m = rawVfNoiseModel();
+        return m == null ? 0.001 : Math.max(m[1], 1e-12);
+    }
+
+    private double rawVfNoiseVariance() {
+        double[] m = rawVfNoiseModel();
+        if (m == null) return 0.001;
+        // Stills feed AutoExposureCurve the stacking variance
+        // (base / burstFrames, via computeModel at capture time). Mirror
+        // with baseModel / activeFrameCount here — deterministic regardless
+        // of snapshot seeding (the previous computeModel-based version
+        // double-divided when seeded, brightening the finder, and removing
+        // the division entirely overshot when unseeded).
+        return Math.max(m[0] * 0.5 + m[1], 1e-9) / rawVfFrameDivisor();
+    }
+
+    private long rawVfParamsSignature(CaptureResult res) {
+        long h = 1469598103934665603L;
+        try {
+            android.util.Rational[] nn = res.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
+            if (nn != null) {
+                for (android.util.Rational r : nn) {
+                    h = mix64(h, r == null ? 0 : r.getNumerator());
+                    h = mix64(h, r == null ? 0 : r.getDenominator());
+                }
+            }
+            Integer sens = res.get(CaptureResult.SENSOR_SENSITIVITY);
+            h = mix64(h, sens == null ? 0 : sens);
+            float[] dyn = res.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL);
+            if (dyn != null) {
+                for (float f : dyn) h = mix64(h, Float.floatToRawIntBits(f));
+            }
+            Integer dynW = res.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL);
+            h = mix64(h, dynW == null ? 0 : dynW);
+            Integer awb = res.get(CaptureResult.CONTROL_AWB_MODE);
+            h = mix64(h, awb == null ? -1 : awb);
+            RggbChannelVector gains = res.get(CaptureResult.COLOR_CORRECTION_GAINS);
+            if (gains == null && mPreviewCaptureRequest != null) {
+                gains = mPreviewCaptureRequest.get(CaptureRequest.COLOR_CORRECTION_GAINS);
+            }
+            if (gains != null) {
+                h = mix64(h, Float.floatToRawIntBits(gains.getRed()));
+                h = mix64(h, Float.floatToRawIntBits(gains.getGreenEven()));
+                h = mix64(h, Float.floatToRawIntBits(gains.getGreenOdd()));
+                h = mix64(h, Float.floatToRawIntBits(gains.getBlue()));
+            }
+        } catch (Exception ignored) {}
+        return h;
+    }
+
+    private void refreshRawVfParams(CaptureResult res, int w, int h) {
+        try {
+            if (res == null || mCameraCharacteristics == null || w <= 0 || h <= 0) return;
+            String key = rawVfKey(mTargetFormat, w, h);
+            long now = SystemClock.elapsedRealtime();
+            boolean newLens = mRawVfParams == null || !key.equals(mRawVfParamsKey);
+            if (!newLens && now - mRawVfParamsRefreshMs < 150) return;
+            // Steady state: skip the (solver-heavy) refresh entirely when the
+            // color inputs are unchanged since the last snapshot.
+            long sig = rawVfParamsSignature(res);
+            if (!newLens && mRawVfParamsSigInit && sig == mRawVfParamsSig) return;
+            if (newLens) {
+                mRawVfParams = new Parameters();
+                mRawVfParams.FillConstParameters(mCameraCharacteristics, new Point(w, h));
+                mRawVfParamsKey = key;
+                mRawVfParamsCcmColumnMajor = null;
+            }
+            Integer isoObj = res.get(CaptureResult.SENSOR_SENSITIVITY);
+            int iso = isoObj != null ? isoObj : mPreviewIso;
+            mRawVfParams.FillDynamicParameters(res, mPreviewCaptureRequest, iso);
+            mRawVfParamsRefreshMs = now;
+            mRawVfParamsSig = sig;
+            mRawVfParamsSigInit = true;
+            float[] ccm = paramsCcmColumnMajor(mRawVfParams);
+            if (ccm != null) mRawVfParamsCcmColumnMajor = ccm;
+        } catch (Exception e) {
+            Log.w(TAG, "RawVf params refresh failed, using fallback color", e);
+            mRawVfParams = null;
+            mRawVfParamsKey = null;
+            mRawVfParamsCcmColumnMajor = null;
+            mRawVfParamsSigInit = false;
+        }
+    }
+
+    private void resetRawVfHistograms() {
+        mRawVfHistSmooth = null;
+        mRawVfAblcSmooth = null;
+        mRawVfAwpRingPos = 0;
+        mRawVfAwpRingCount = 0;
+        mRawVfHistIso = -1;
+    }
+
+    private int[] resolveRawVfPhaseBin(int eff) {
+        try {
+            if (com.particlesdevs.photoncamera.processing.render.Parameters.isQuadSensorMode(eff)) {
+                return new int[]{com.particlesdevs.photoncamera.processing.render.Parameters.quadBayerPhase(eff), 2};
+            }
+            int phase = (eff >= 0 && eff <= 3) ? eff : -1;
+            if (phase < 0 && mCameraCharacteristics != null) {
+                Integer arr = mCameraCharacteristics.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT);
+                if (arr != null && arr >= 0 && arr <= 3) phase = arr;
+            }
+            return phase >= 0 ? new int[]{phase, 1} : null;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private CaptureResult resultForImage(Image img) {
+        try {
+            Long ts = img == null ? null : img.getTimestamp();
+            if (ts != null) {
+                synchronized (mCaptureResultsByTimestamp) {
+                    CaptureResult r = mCaptureResultsByTimestamp.get(ts);
+                    if (r != null) return r;
+                }
+            }
+        } catch (Exception ignored) {}
+        return mPreviewCaptureResult;
+    }
+
+    private static long mix64(long h, long v) {
+        h ^= v + 0x9e3779b97f4a7c15L + (h << 6) + (h >> 2);
+        return h;
+    }
+
+    private static float[] paramsCcmColumnMajor(Parameters p) {
+        try {
+            float[] display = p.CCT == null ? p.proPhotoToSRGB : p.CCT.matrixFor(p.whitePoint);
+            float[] sensor = p.sensorToProPhoto;
+            if (display == null || sensor == null || display.length < 9 || sensor.length < 9) return null;
+            float[] colMajor = new float[9];
+            for (int r = 0; r < 3; r++) {
+                for (int c = 0; c < 3; c++) {
+                    float v = 0;
+                    for (int k = 0; k < 3; k++) v += display[r * 3 + k] * sensor[k * 3 + c];
+                    if (!Float.isFinite(v)) return null;
+                    colMajor[c * 3 + r] = v;
+                }
+            }
+            return colMajor;
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     public void UpdateCameraCharacteristics(String cameraId) {
@@ -4070,23 +3850,21 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
 
         Size preview = getCameraOutputSize(map.getOutputSizes(mPreviewTargetFormat));
 
-        // Reader pool depth follows the active burst frame count for every
-        // stills mode: frames sit in the reader while the saver copies/packs
-        // them, so a pool shallower than the burst stalls the HAL
-        // mid-sequence and large frame counts never complete. Depth is
-        // byte-capped by the RAW target size so full-res quad pools stay
-        // within a sane gralloc budget; createReaderWithRetry halves
-        // further on allocation failure. RAW video keeps its
-        // encoder-oriented depth (the encoder holds Images between
-        // admission and encode completion).
-        Size target = getCameraOutputSize(allTargets.toArray(new Size[0]), preview);
         int poolFrameCount = PhotonCamera.getSettings().getActiveFrameCount();
         int maxjpg = PhotonCamera.getSettings().selectedMode == CameraMode.RAWVIDEO
                 ? RAW_VIDEO_MAX_IMAGES : poolFrameCount + 10;
+        // ZSL ring holds Images open by design (plus up to 4 copy tasks
+        // during a shot): its GL-era depth (min(fc+3, 40)) is a floor here.
+        // RAW video benefits from a deep buffer pool: the encoder holds a
+        // few Images between admission and encode completion, and a shallow
+        // reader starves the capture pipeline during encoder or file I/O stalls.
+        if (isZslMode()) maxjpg = Math.max(maxjpg,
+                Math.min(poolFrameCount + 3, 40));
         if (maxjpg < 8) maxjpg = 8;
+        Size target = getCameraOutputSize(allTargets.toArray(new Size[0]), preview);
         {
             long frameBytes = Math.max(1L, (long) target.getWidth() * target.getHeight() * 2L);
-            long budgetFrames = Math.max(8L, 900_000_000L / frameBytes);
+            long budgetFrames = Math.max(16L, 2_400_000_000L / frameBytes);
             if (maxjpg > budgetFrames) maxjpg = (int) Math.min(Integer.MAX_VALUE, budgetFrames);
         }
         Size aspect = getAspect(PhotonCamera.getSettings().selectedMode);
@@ -4442,7 +4220,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
 
                         // Finally, we start displaying the camera preview.
                         mPreviewRequestBuilder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
-                                getPreviewFpsRange());
+                                getSelectedFpsRange());
                         mPreviewInputRequest = mPreviewRequestBuilder.build();
                         if (isBurstSession && isDualSession) {
                             switch (CameraFragment.mSelectedMode) {
@@ -4681,11 +4459,6 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 surfaces = Arrays.asList(surface, mImageReaderRaw.getSurface());
            }
         }
-        // NOTE: the HAL surface stays configured at full size even under
-        // RAW VF (untargeted by the repeating builder, so it produces zero
-        // frames — verified via dumpsys). Removing/shrinking it changed
-        // the HAL's sensor-mode selection (green finder, broken AF on
-        // device), so it is deliberately kept as-is.
         if (mIsRecordingVideo) {
             // Resolve the 10-bit session profile BEFORE preparing the encoder
             // so both degrade to SDR together when 10-bit output is
@@ -4721,7 +4494,6 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             // and starting a recording needs no session rebuild.
             surfaces = Arrays.asList(surface);
         }
-        mHalStreamInSession = surfaces.contains(surface);
         return surfaces;
     }
 
@@ -5064,8 +4836,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         if (isZslMode()) com.particlesdevs.photoncamera.control.Gyro.enableOisReporting(
                 mPreviewRequestBuilder, mCameraCharacteristics);
         // RAW VF drives the finder: the HAL surface stays configured in the
-        // session (instant fallback; untargeted streams produce no frames)
-        // but is not targeted by the repeating request.
+        // session (instant fallback) but is not targeted by the repeating request.
         boolean rawVf = isRawViewfinderActive();
         if (!rawVf) mPreviewRequestBuilder.addTarget(surface);
         zslCapture.clear();
@@ -5077,7 +4848,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 while ((stale = mImageReaderRaw.acquireNextImage()) != null) stale.close();
             } catch (Exception ignored) {}
         }
-        if (isZslStreamingEnabled() || rawVf) {
+        if (isZslStreamingEnabled()) {
             mPreviewRequestBuilder.addTarget(mImageReaderRaw.getSurface());
         }
         mInitialMeteringAF = mPreviewRequestBuilder.get(CONTROL_AF_REGIONS);
@@ -5477,15 +5248,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 return;
             }
             SensorConfigInjector.applyToSensor(getTunablePhysicalId(), this); updateRawViewfinderMode();
-            // A held snapshot layer must never survive into a capture.
-            if (mTextureView != null) {
-                try { mTextureView.clearSnapshotLayer(); } catch (Throwable ignored) {}
-            }
             if (isZslMode()) {
                 triggerZslCapture();
                 return;
             }
-            mStillCapturePending = true;
             // This is the CaptureRequest.Builder that we use to take a picture.
             final CaptureRequest.Builder captureBuilder;
             if(PhotonCamera.getSettings().selectedMode.equals(CameraMode.RAWVIDEO)) {
@@ -5515,7 +5281,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             } else {
                 captureBuilder.addTarget(mImageReaderRaw.getSurface());
                 CameraMode selectedMode = PhotonCamera.getSettings().selectedMode;
-                if (mHalStreamInSession && (frametime > 0.06 && !isDualSession || selectedMode == CameraMode.RAWVIDEO || selectedMode == CameraMode.UNLIMITED || (!IsoExpoSelector.HDR))) {
+                if(frametime > 0.06 && !isDualSession || selectedMode == CameraMode.RAWVIDEO || selectedMode == CameraMode.UNLIMITED || (!IsoExpoSelector.HDR)) {
                     captureBuilder.addTarget(surface);
                 }
             }
@@ -5757,1788 +5523,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                     Log.d(TAG, "SequenceCompleted");
                     mMeasuredFrameCnt = finalFrameCount;
                     cameraEventsListener.onCaptureSequenceCompleted(null);
-                    mStillCapturePending = false;
                     burst = false;
                     CameraMode mode = PhotonCamera.getSettings().selectedMode;
                     if (mode != CameraMode.UNLIMITED && mode != CameraMode.RAWVIDEO) {
                         processExecutor.execute(() -> processStillBurst(finalFrameCount));
-    }
-
-    public void UpdateCameraCharacteristics(String cameraId) {
-        if (isVideoLogicalActive() && mLogicalMemberPhysical != null
-                && !mLogicalMemberPhysical.isEmpty()) {
-            // Sensor specifics follow the active member stream; the logical
-            // id itself has no sensor-specific tuning block.
-            try {
-                PhotonCamera.getSpecificSensor().selectSpecifics(Integer.parseInt(mLogicalMemberPhysical));
-            } catch (NumberFormatException ignored) {
-            }
-        } else {
-            PhotonCamera.getSpecificSensor().selectSpecifics(Integer.parseInt(cameraId));
-        }
-        CameraCharacteristics characteristics = this.mCameraCharacteristicsMap.get(cameraId);
-        mCameraCharacteristics = characteristics;
-        if (paramController != null) {
-            paramController.onCameraChanged();
-        }
-        // Re-anchor the active lens choice; the lens/facing model itself is fed
-        // from the lens-data map by CameraFragment on reopen. Skipped in video
-        // logical mode, where the fragment owns member anchoring.
-        if (!isVideoLogicalActive()) {
-            zoomController.setActiveLens(PhotonCamera.getSettings().mCameraID);
-        }
-        //Integer facing = characteristics.get(CameraCharacteristics.LENS_FACING);
-
-        StreamConfigurationMap map = null;
-        if (mCameraCharacteristics != null) {
-            map = mCameraCharacteristics.get(
-                    CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
-        }
-        if (map == null) {
-            return;
-        }
-        VendorStreamConfigurations vendor = new VendorStreamConfigurations(characteristics);
-        ArrayList<Size> allTargets = getAllTargets(characteristics, map, vendor);
-
-        Size preview = getCameraOutputSize(map.getOutputSizes(mPreviewTargetFormat));
-
-        // Reader pool depth follows the active burst frame count for every
-        // stills mode: frames sit in the reader while the saver copies/packs
-        // them, so a pool shallower than the burst stalls the HAL
-        // mid-sequence and large frame counts never complete. Depth is
-        // byte-capped by the RAW target size so full-res quad pools stay
-        // within a sane gralloc budget; createReaderWithRetry halves
-        // further on allocation failure. RAW video keeps its
-        // encoder-oriented depth (the encoder holds Images between
-        // admission and encode completion).
-        Size target = getCameraOutputSize(allTargets.toArray(new Size[0]), preview);
-        int poolFrameCount = PhotonCamera.getSettings().getActiveFrameCount();
-        int maxjpg = PhotonCamera.getSettings().selectedMode == CameraMode.RAWVIDEO
-                ? RAW_VIDEO_MAX_IMAGES : poolFrameCount + 10;
-        if (maxjpg < 8) maxjpg = 8;
-        {
-            long frameBytes = Math.max(1L, (long) target.getWidth() * target.getHeight() * 2L);
-            long budgetFrames = Math.max(8L, 900_000_000L / frameBytes);
-            if (maxjpg > budgetFrames) maxjpg = (int) Math.min(Integer.MAX_VALUE, budgetFrames);
-        }
-        Size aspect = getAspect(PhotonCamera.getSettings().selectedMode);
-        if(preview.getWidth() > preview.getHeight())
-            preview = new Size(preview.getWidth(),preview.getWidth()*aspect.getWidth()/aspect.getHeight());
-        else {
-            preview = new Size(preview.getHeight()*aspect.getWidth()/aspect.getHeight(),preview.getHeight());
-        }
-        if(mImageReaderPreview != null)
-            mImageReaderPreview.close();
-
-        mImageReaderPreview = createReaderWithRetry(preview.getWidth(), preview.getHeight(), mPreviewTargetFormat, maxjpg, 0);
-        mImageReaderPreview.setOnImageAvailableListener(mOnYuvImageAvailableListener, mBackgroundHandler);
-            mBufferSize = getPreviewOutputSize(getSafeDisplay(),characteristics,PhotonCamera.getSettings().selectedMode);
-
-        if(mImageReaderRaw != null)
-            mImageReaderRaw.close();
-    }
-
-    public void UpdateCameraCharacteristics(String cameraId) {
-        if (isVideoLogicalActive() && mLogicalMemberPhysical != null
-                && !mLogicalMemberPhysical.isEmpty()) {
-            // Sensor specifics follow the active member stream; the logical
-            // id itself has no sensor-specific tuning block.
-            try {
-                PhotonCamera.getSpecificSensor().selectSpecifics(Integer.parseInt(mLogicalMemberPhysical));
-            } catch (NumberFormatException ignored) {
-            }
-        } else {
-            PhotonCamera.getSpecificSensor().selectSpecifics(Integer.parseInt(cameraId));
-        }
-        CameraCharacteristics characteristics = this.mCameraCharacteristicsMap.get(cameraId);
-        mCameraCharacteristics = characteristics;
-        if (paramController != null) {
-            paramController.onCameraChanged();
-        }
-        // Re-anchor the active lens choice; the lens/facing model itself is fed
-        // from the lens-data map by CameraFragment on reopen. Skipped in video
-        // logical mode, where the fragment owns member anchoring.
-        if (!isVideoLogicalActive()) {
-            zoomController.setActiveLens(PhotonCamera.getSettings().mCameraID);
-        }
-        //Integer facing = characteristics.get(CameraCharacteristics.LENS_FACING);
-
-        StreamConfigurationMap map = null;
-        if (mCameraCharacteristics != null) {
-            map = mCameraCharacteristics.get(
-                    CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
-        }
-        if (map == null) {
-            return;
-        }
-        VendorStreamConfigurations vendor = new VendorStreamConfigurations(characteristics);
-        ArrayList<Size> allTargets = getAllTargets(characteristics, map, vendor);
-
-        Size preview = getCameraOutputSize(map.getOutputSizes(mPreviewTargetFormat));
-
-        // Reader pool depth follows the active burst frame count for every
-        // stills mode: frames sit in the reader while the saver copies/packs
-        // them, so a pool shallower than the burst stalls the HAL
-        // mid-sequence and large frame counts never complete. Depth is
-        // byte-capped by the RAW target size so full-res quad pools stay
-        // within a sane gralloc budget; createReaderWithRetry halves
-        // further on allocation failure. RAW video keeps its
-        // encoder-oriented depth (the encoder holds Images between
-        // admission and encode completion).
-        Size target = getCameraOutputSize(allTargets.toArray(new Size[0]), preview);
-        int poolFrameCount = PhotonCamera.getSettings().getActiveFrameCount();
-        int maxjpg = PhotonCamera.getSettings().selectedMode == CameraMode.RAWVIDEO
-                ? RAW_VIDEO_MAX_IMAGES : poolFrameCount + 10;
-        if (maxjpg < 8) maxjpg = 8;
-        {
-            long frameBytes = Math.max(1L, (long) target.getWidth() * target.getHeight() * 2L);
-            long budgetFrames = Math.max(8L, 900_000_000L / frameBytes);
-            if (maxjpg > budgetFrames) maxjpg = (int) Math.min(Integer.MAX_VALUE, budgetFrames);
-        }
-        Size aspect = getAspect(PhotonCamera.getSettings().selectedMode);
-        if(preview.getWidth() > preview.getHeight())
-            preview = new Size(preview.getWidth(),preview.getWidth()*aspect.getWidth()/aspect.getHeight());
-        else {
-            preview = new Size(preview.getHeight()*aspect.getWidth()/aspect.getHeight(),preview.getHeight());
-        }
-        if(mImageReaderPreview != null)
-            mImageReaderPreview.close();
-
-        mImageReaderPreview = createReaderWithRetry(preview.getWidth(), preview.getHeight(), mPreviewTargetFormat, maxjpg, 0);
-        mImageReaderPreview.setOnImageAvailableListener(mOnYuvImageAvailableListener, mBackgroundHandler);
-            mBufferSize = getPreviewOutputSize(getSafeDisplay(),characteristics,PhotonCamera.getSettings().selectedMode);
-
-        if(mImageReaderRaw != null)
-            mImageReaderRaw.close();
-        CameraMode mode = PhotonCamera.getSettings().selectedMode;
-        mImageReaderRaw = createTargetReader(characteristics, map, vendor, target, maxjpg, mTargetFormat, mode);
-        mImageReaderRaw.setOnImageAvailableListener(mOnRawImageAvailableListener, mBackgroundHandler);
-        if (mTargetFormat == RAW_FORMAT && PhotonCamera.getSettings().frameCount != 1
-                && (mode == CameraMode.PHOTO || mode == CameraMode.NIGHT || mode == CameraMode.MOTION)) {
-            int cfa = PhotonCamera.getSettings().cfaPattern;
-            if (cfa < 0) {
-                Integer arrangement = characteristics.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT);
-                cfa = arrangement == null ? 0 : arrangement;
-            }
-            PhotonCamera.getInstance(activity).warmBurstKernelNet(target.getWidth(), target.getHeight(), cfa);
-        }
-        // Find out if we need to swap dimension to get the preview size relative to sensor
-        // coordinate.
-        int displayRotation = PhotonCamera.getGravity().getRotation();
-        mSensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
-        populateFpsRanges(characteristics);
-
-        /*boolean swappedDimensions = false;
-        switch (displayRotation) {
-            case 0:
-            case 180:
-                if (mSensorOrientation == 90 || mSensorOrientation == 270) {
-                    swappedDimensions = true;
-                }
-                break;
-            case 90:
-            case 270:
-                if (mSensorOrientation == 0 || mSensorOrientation == 180) {
-                    swappedDimensions = true;
-                }
-                break;
-            default:
-                Log.e(TAG, "Display rotation is invalid: " + displayRotation);
-        }*/
-
-        mCameraAfModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
-
-        /*Point displaySize = new Point();
-        activity.getWindowManager().getDefaultDisplay().getSize(displaySize);
-        int rotatedPreviewWidth = mPreviewWidth;
-        int rotatedPreviewHeight = mPreviewHeight;
-
-        mPreviewWidth = Math.max(rotatedPreviewHeight, rotatedPreviewWidth);
-        mPreviewHeight = Math.min(rotatedPreviewHeight, rotatedPreviewWidth);*/
-
-
-
-
-        /*mPreviewSize = chooseOptimalSize(map.getOutputSizes(SurfaceTexture.class),
-                rotatedPreviewWidth, rotatedPreviewHeight, maxPreviewWidth*2,
-                maxPreviewHeight*2, target);*/
-        //mPreviewSize = new Size(mPreviewWidth, mPreviewHeight);
-
-
-        // Danger, W.R.! Attempting to use too large a preview size could  exceed the camera
-        //        // bus' bandwidth limitation, resulting in gorgeous previews but the storage of
-        //        // garbage capture data.
-
-
-
-        // We fit the aspect ratio of TextureView to the size of preview we picked.
-        /*
-        int orientation = activity.getResources().getConfiguration().orientation;
-
-        if (orientation == Configuration.ORIENTATION_LANDSCAPE) {
-            mTextureView.setAspectRatio(
-                    mPreviewSize.getWidth(), mPreviewSize.getHeight());
-            mTextureView.cameraSize = new Point(mPreviewSize.getWidth(), mPreviewSize.getHeight());
-        } else {
-            mTextureView.setAspectRatio(
-                    mPreviewSize.getHeight(), mPreviewSize.getWidth());
-            mTextureView.cameraSize = new Point(mPreviewSize.getHeight(), mPreviewSize.getWidth());
-        }*/
-
-
-        // Check if the flash is supported.
-        Boolean available = characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
-        mFlashSupported = available != null && available;
-        Camera2ApiAutoFix.Init();
-        if (mMediaRecorder == null) {
-            mMediaRecorder = new MediaRecorder();
-//            setUpMediaRecorder();
-        }
-        activity.runOnUiThread(() -> {
-            //Preview drawing size changing
-            mPreviewSize = getTextureOutputSize(getSafeDisplay(), PhotonCamera.getSettings().selectedMode);
-            applyPreviewAspect();
-            updatePreviewTransform();
-            cameraEventsListener.onCharacteristicsUpdated(characteristics);
-            if (PhotonCamera.getSettings().DebugData)
-                showToast(R.string.camera_preview_size, mPreviewWidth, mPreviewHeight);
-        });
-        //activity.runOnUiThread(() -> cameraEventsListener.onCharacteristicsUpdated(characteristics));
-    }
-
-    /**
-     * Sizes the viewfinder frame to the preview aspect. The frame anchors the HUD
-     * and defines the sharp rect the renderer letterboxes into; the preview
-     * surface itself (ViewfinderEdgeBlurController) fills the layout or the frame.
-     */
-    private void applyPreviewAspect() {
-        if (mPreviewSize == null) {
-            return;
-        }
-        View frame = activity.findViewById(R.id.viewfinder_frame);
-        if (frame instanceof ViewfinderFrameView) {
-            ((ViewfinderFrameView) frame).setAspectRatio(
-                    mPreviewSize.getHeight(), mPreviewSize.getWidth());
-        }
-    }
-
-    Surface surface;
-
-    /** True when the characteristics advertise the given stream use case (API 33+). */
-    private static boolean isUseCaseSupported(CameraCharacteristics chars, long useCase) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || chars == null) return false;
-        try {
-            long[] available = chars.get(CameraCharacteristics.SCALER_AVAILABLE_STREAM_USE_CASES);
-            if (available == null) return false;
-            for (long c : available) {
-                if (c == useCase) return true;
-            }
-        } catch (Exception ignored) {
-        }
-        return false;
-    }
-
-    /**
-     * Tags video output surfaces with their stream use case while recording
-     * (recorder = VIDEO_RECORD, viewfinder = PREVIEW) when the HAL advertises
-     * them, helping vendor HALs pick the right sensor mode for high-fps/HDR
-     * recording. Unsupported HALs are unaffected.
-     */
-    private void applyVideoStreamUseCases(OutputConfiguration config, Surface outputSurface) {
-        if (!mIsRecordingVideo || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return;
-        try {
-            if (mVideoRecorderSurface != null && outputSurface == mVideoRecorderSurface
-                    && isUseCaseSupported(mCameraCharacteristics,
-                            CameraMetadata.SCALER_AVAILABLE_STREAM_USE_CASES_VIDEO_RECORD)) {
-                config.setStreamUseCase(
-                        CameraMetadata.SCALER_AVAILABLE_STREAM_USE_CASES_VIDEO_RECORD);
-            } else if (outputSurface == surface
-                    && isUseCaseSupported(mCameraCharacteristics,
-                            CameraMetadata.SCALER_AVAILABLE_STREAM_USE_CASES_PREVIEW)) {
-                config.setStreamUseCase(CameraMetadata.SCALER_AVAILABLE_STREAM_USE_CASES_PREVIEW);
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "stream use case not applied", e);
-        }
-    }
-
-    public void createCameraPreviewSession(boolean isBurstSession) {
-        if (mCameraDevice == null) {
-            // The device is gone (error or disconnect). Recovery reopens it and
-            // rebuilds the session; continuing here would only NPE.
-            Log.w(TAG, "createCameraPreviewSession: no camera device, skipping");
-            return;
-        }
-        final int sessionToken = openToken.get();
-        cancelLogicalZoom();
-        try {
-            SensorConfigInjector.applyToSensor(getTunablePhysicalId(), this); updateRawViewfinderMode();
-            SurfaceTexture texture = mTextureView.getSurfaceTexture();
-            if (texture == null) {
-                Log.w(TAG, "createCameraPreviewSession(): SurfaceTexture not ready, waiting for surface");
-                mTextureView.setSurfaceTextureListener(mSurfaceTextureListener);
-                // Report the missing session so a lens-switch cycle cannot stay
-                // active forever with no preview.
-                onPreviewSessionFailed(sessionToken);
-                return;
-            }
-            // We configure the size of default buffer to be the size of camera preview we want.
-            Log.d(TAG, "createCameraPreviewSession() mTextureView:" + mTextureView);
-            Log.d(TAG, "createCameraPreviewSession() Texture:" + texture);
-            Log.d(TAG, "bufferSize:" + mBufferSize);
-            Log.d(TAG, "previewSize:" + mPreviewSize);
-            Log.d(TAG, "ID:" + PhotonCamera.getSettings().mCameraID + " deviceID:" + mCameraDevice.getId() + " logicalID:" + logicalID + " physicalID:" + physicalID);
-
-            //Camera output
-            texture.setDefaultBufferSize(mBufferSize.getHeight(), mBufferSize.getWidth());
-
-            // This is the output Surface we need to start preview.
-            if(surface == null)
-                surface = new Surface(texture);
-            // We set up a CaptureRequest.Builder with the output Surface.
-            setCaptureRequestBuilder();
-
-            // Here, we create a CameraCaptureSession for camera preview.
-            List<Surface> surfaces = configureSurfaces(isBurstSession);
-            Log.d(TAG, "createCameraPreviewSession() surfaces:" + Arrays.toString(surfaces.toArray()));
-            ArrayList<OutputConfiguration> outputConfigurations = new ArrayList<>();
-            long videoDynamicRange = android.hardware.camera2.params.DynamicRangeProfiles.STANDARD;
-            boolean wantVideoHdrSession = mIsRecordingVideo && mVideoHdrActive
-                    && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU;
-            if (wantVideoHdrSession) {
-                // Resolved in configureSurfaces() before the encoder was
-                // prepared, so both already agree; just consume it here.
-                videoDynamicRange = mPendingVideoDynamicRange;
-                if (videoDynamicRange
-                        == android.hardware.camera2.params.DynamicRangeProfiles.STANDARD) {
-                    wantVideoHdrSession = false;
-                    mVideoHdrActive = false;
-                }
-            }
-            boolean hdrApplyFailed = false;
-            String streamPhysicalId = getSessionStreamPhysicalId();
-            for (Surface surfacei : surfaces) {
-                var config = new OutputConfiguration(surfacei);
-                if(!Objects.equals(streamPhysicalId, logicalID) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P){
-                    config.setPhysicalCameraId(streamPhysicalId);
-                }
-                if (wantVideoHdrSession
-                        && videoDynamicRange
-                                != android.hardware.camera2.params.DynamicRangeProfiles.STANDARD) {
-                    try {
-                        if (mVideoRecorderSurface != null && surfacei == mVideoRecorderSurface) {
-                            config.setDynamicRangeProfile(videoDynamicRange);
-                            Log.d(TAG, "video HDR dynamic range profile=" + videoDynamicRange
-                                    + " transfer=" + PreferenceKeys.getVideoHdrTransfer());
-                        }
-                    } catch (Exception e) {
-                        Log.w(TAG, "HDR dynamic range profile not applied", e);
-                        hdrApplyFailed = true;
                     }
-                }
-                applyVideoStreamUseCases(config, surfacei);
-                outputConfigurations.add(config);
-            }
-            if (hdrApplyFailed && mVideoHdrActive && mIsRecordingVideo) {
-                // The HAL rejected the 10-bit output: re-prepare a consistent
-                // SDR encoder instead of writing Main10 with SDR transfer.
-                Log.w(TAG, "HDR output rejected, re-preparing SDR encoder");
-                showToast(R.string.video_hdr_output_unsupported);
-                try {
-                    mVideoHdrActive = false;
-                    mPendingVideoDynamicRange =
-                            android.hardware.camera2.params.DynamicRangeProfiles.STANDARD;
-                    mPreviewRequestBuilder.removeTarget(mVideoRecorderSurface);
-                    mRecorderTargetAdded = false;
-                    setUpMediaRecorder(false);
-                    mVideoRecorderSurface = mMediaRecorder.getSurface();
-                    surfaces = Arrays.asList(surface, mVideoRecorderSurface);
-                    if (!mRecorderTargetAdded) {
-                        mPreviewRequestBuilder.addTarget(mVideoRecorderSurface);
-                        mRecorderTargetAdded = true;
-                    }
-                    outputConfigurations.clear();
-                    String retryStreamPhysicalId = getSessionStreamPhysicalId();
-                    for (Surface surfacei : surfaces) {
-                        var config = new OutputConfiguration(surfacei);
-                        if (!Objects.equals(retryStreamPhysicalId, logicalID)
-                                && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                            config.setPhysicalCameraId(retryStreamPhysicalId);
-                        }
-                        applyVideoStreamUseCases(config, surfacei);
-                        outputConfigurations.add(config);
-                    }
-                } catch (Exception e) {
-                    throw new IllegalStateException("SDR fallback re-prepare failed", e);
-                }
-            }
-
-            final Surface recorderSurface = mVideoRecorderSurface;
-            CaptureRequest sessionParams = buildSessionParams();
-
-            CameraCaptureSession.StateCallback stateCallback =
-                    new CameraCaptureSession.StateCallback() {
-                @Override
-                public void onConfigured(@NonNull CameraCaptureSession cameraCaptureSession) {
-                    Log.d(TAG, "CameraCaptureSession onConfigured():" + cameraCaptureSession);
-                    // The camera is already closed
-                    if (null == mCameraDevice || sessionToken != openToken.get()
-                            || recorderSurface != mVideoRecorderSurface) {
-                        cameraCaptureSession.close();
-                        return;
-                    }
-                    // When the session is ready, we start displaying the preview.
-                    mCaptureSession = cameraCaptureSession;
-                    armRawVfWatchdog();
-                    try {
-                        // Auto focus should be continuous for camera preview.
-                        //mPreviewRequestBuilder.set(CaptureRequest.CONTROL_AF_MODE,CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
-                        // Flash is automatically enabled when necessary.
-                        resetPreviewAEMode();
-                        applyAeMeteringRegions(mPreviewRequestBuilder);
-                        Camera2ApiAutoFix.applyPrev(mPreviewRequestBuilder);
-                        VendorTagUtils.builderSessionApply(mPreviewRequestBuilder, false, useMaximumResolutionKey,
-                                getTunablePhysicalId(), adrcDisabled != 0);
-                        // Video-only tunable keys: global list, applied in VIDEO mode only
-                        // (preview + recording share this repeating builder).
-                        // HDR recordings get the HDR list, everything else the
-                        // SDR list; mVideoHdrActive is fresh here (set during
-                        // configureSurfaces for recordings, stale-false for
-                        // idle preview) so fallbacks stay consistent.
-                        try {
-                            if (PhotonCamera.getSettings() != null
-                                    && PhotonCamera.getSettings().selectedMode == CameraMode.VIDEO) {
-                                com.particlesdevs.photoncamera.settings.TunableKeyManager
-                                        .applyVideoTunableKeys(mPreviewRequestBuilder, getTunablePhysicalId(),
-                                                mVideoHdrActive && mIsRecordingVideo,
-                                                isActiveCameraFrontFacing(), getActiveVideoResolution(),
-                                                PhotonCamera.getSettings().getActiveFpsMode());
-                            }
-                        } catch (Exception e) {
-                            Log.w(TAG, "video tunable keys failed", e);
-                        }
-                        applyIszIfActive(mPreviewRequestBuilder, physicalID);
-                        // Lens-shading stats cost DMA/CPU per frame and nothing
-                        // consumes the map on the repeating video path: keep it
-                        // for still/photo sessions, skip it while recording.
-                        //if(isZslMode()){
-                        if (!mIsRecordingVideo) {
-                            try {
-                                mPreviewRequestBuilder.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON);
-                            } catch (Exception e) {
-                                Log.d(TAG, "Failed to set LENS_SHADING_MAP_MODE_ON for ZSL mode:" + Log.getStackTraceString(e));
-                            }
-                        }
-                        //}
-
-                        // Apply dynamic OIS for preview stream
-                        applyOisMode(mPreviewRequestBuilder, false);
-
-                        // Finally, we start displaying the camera preview.
-                        mPreviewRequestBuilder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
-                                getPreviewFpsRange());
-                        mPreviewInputRequest = mPreviewRequestBuilder.build();
-                        if (isBurstSession && isDualSession) {
-                            switch (CameraFragment.mSelectedMode) {
-                                case NIGHT:
-                                case PHOTO:
-                                case MOTION:
-                                    mCaptureSession.captureBurst(captures, CaptureCallback, mBackgroundHandler);
-                                    break;
-                                case VIDEO:
-                                    // VIDEO never bursts: fall through to repeating preview.
-                                    submitVideoRepeating();
-                                    break;
-                                case UNLIMITED:
-                                case RAWVIDEO:
-                                    mCaptureSession.setRepeatingBurst(captures, CaptureCallback, mBackgroundHandler);
-                                    break;
-                            }
-                        } else {
-                            //if(mSelectedMode != CameraMode.VIDEO)
-                            submitVideoRepeating();
-                            if (!isVideoMode()) {
-                                // Photo-mode AF trigger dance; in VIDEO it would
-                                // clobber CONTINUOUS_VIDEO back to the photo pref.
-                                unlockFocus();
-                            }
-                        }
-                    } catch (Exception e) {
-                        Log.e(TAG, Log.getStackTraceString(e));
-                    }
-                    // A configured session completes the current switch cycle;
-                    // a newer pending target (if any) starts from here.
-                    onPreviewConfigured(sessionToken);
-                    if (recorderSurface != null) {
-                        runOnMain(() -> startConfiguredRecorder(sessionToken, recorderSurface, cameraCaptureSession));
-                    }
-                }
-
-                @Override
-                public void onConfigureFailed(
-                        @NonNull CameraCaptureSession cameraCaptureSession) {
-                    Log.d(TAG, "CameraCaptureSession onConfigureFailed()");
-                    runOnMain(() -> {
-                        if (recorderSurface == mVideoRecorderSurface) onPreviewConfigureFailed(sessionToken);
-                    });
-                }
-            };
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                SessionConfiguration configuration = new SessionConfiguration(
-                        resolveVideoSessionType(),
-                        outputConfigurations,
-                        processExecutor,
-                        stateCallback
-                );
-                if (sessionParams != null) {
-                    try {
-                        configuration.setSessionParameters(sessionParams);
-                    } catch (Exception e) {
-                        Log.w(TAG, "setSessionParameters failed, continuing without", e);
-                    }
-                }
-                mCameraDevice.createCaptureSession(configuration);
-            } else {
-                mCameraDevice.createCaptureSession(surfaces, stateCallback, mBackgroundHandler);
-            }
-        } catch (Exception e) {
-            Log.e(TAG, Log.getStackTraceString(e));
-            onPreviewSessionFailed(sessionToken);
-        }
-    }
-
-    /**
-     * Builds session parameters from session-init tunable keys (sensor list
-     * for the current physical id, plus the active video SDR/HDR list in
-     * VIDEO mode). Only keys the HAL advertises via available-session-keys
-     * are included; anything else would fail session creation. Returns null
-     * when there is nothing to apply. Support flags are persisted back so
-     * the settings rows show honest green/red status.
-     */
-    private CaptureRequest buildSessionParams() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null;
-        if (mCameraDevice == null) return null;
-        android.content.Context context = PhotonCamera.getSettingsManagerStatic() != null
-                ? PhotonCamera.getSettingsManagerStatic().getContext() : null;
-        if (context == null) return null;
-        String tunablePhysicalId = getTunablePhysicalId();
-        List<VendorTagUtils.TunableKey> sensorFull =
-                com.particlesdevs.photoncamera.settings.TunableKeyManager.loadKeys(
-                        context, tunablePhysicalId);
-        List<VendorTagUtils.TunableKey> sensorKeys =
-                com.particlesdevs.photoncamera.settings.TunableKeyManager.sessionSubset(sensorFull);
-        boolean videoMode = PhotonCamera.getSettings() != null
-                && PhotonCamera.getSettings().selectedMode == CameraMode.VIDEO;
-        // Video session parameters carry the requested frame rate so the HAL
-        // selects the sensor mode during configure, before streaming starts.
-        Range<Integer> videoFpsRange = videoMode ? getSelectedFpsRange() : null;
-        List<VendorTagUtils.TunableKey> videoFull = null;
-        boolean videoListIsHdr = false;
-        // Scope for the video lists/session types: active lens + resolution + fps.
-        boolean videoSelfie = isActiveCameraFrontFacing();
-        String videoResolution = getActiveVideoResolution();
-        int videoFpsMode = PhotonCamera.getSettings() != null
-                ? PhotonCamera.getSettings().getActiveFpsMode() : 0;
-        List<VendorTagUtils.TunableKey> videoKeys = new java.util.ArrayList<>();
-        try {
-            if (videoMode) {
-                videoListIsHdr = mVideoHdrActive && mIsRecordingVideo;
-                videoFull = videoListIsHdr
-                        ? com.particlesdevs.photoncamera.settings.TunableKeyManager
-                                .loadVideoHdrKeys(context, videoSelfie, videoResolution, videoFpsMode)
-                        : com.particlesdevs.photoncamera.settings.TunableKeyManager
-                                .loadVideoKeys(context, videoSelfie, videoResolution, videoFpsMode);
-                videoKeys = com.particlesdevs.photoncamera.settings.TunableKeyManager.sessionSubset(videoFull);
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "buildSessionParams: video list load failed", e);
-        }
-        if (sensorKeys.isEmpty() && videoKeys.isEmpty() && videoFpsRange == null) return null;
-        CaptureRequest.Builder builder;
-        try {
-            builder = mCameraDevice.createCaptureRequest(
-                    (mIsRecordingVideo || videoMode)
-                            ? CameraDevice.TEMPLATE_RECORD
-                            : CameraDevice.TEMPLATE_PREVIEW);
-        } catch (Exception e) {
-            Log.w(TAG, "buildSessionParams: request creation failed", e);
-            return null;
-        }
-        int applied = 0;
-        applied += setSessionKeys(builder, sensorKeys);
-        applied += setSessionKeys(builder, videoKeys);
-        if (videoFpsRange != null) {
-            try {
-                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, videoFpsRange);
-                applied++;
-                Log.d(TAG, "buildSessionParams: fps range=" + videoFpsRange);
-            } catch (Exception e) {
-                Log.w(TAG, "buildSessionParams: fps range rejected", e);
-            }
-        }
-        if (applied == 0) return null;
-        try {
-            com.particlesdevs.photoncamera.settings.TunableKeyManager.saveKeys(
-                    context, tunablePhysicalId, sensorFull);
-            if (videoFull != null) {
-                if (videoListIsHdr) {
-                    com.particlesdevs.photoncamera.settings.TunableKeyManager.saveVideoHdrKeys(
-                            context, videoSelfie, videoResolution, videoFpsMode, videoFull);
-                } else {
-                    com.particlesdevs.photoncamera.settings.TunableKeyManager.saveVideoKeys(
-                            context, videoSelfie, videoResolution, videoFpsMode, videoFull);
-                }
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "buildSessionParams: status persist failed", e);
-        }
-        try {
-            Log.d(TAG, "buildSessionParams: applied " + applied + " session params");
-            return builder.build();
-        } catch (Exception e) {
-            Log.w(TAG, "buildSessionParams: build failed", e);
-            return null;
-        }
-    }
-
-    /**
-     * Sets session-init keys on a session-params builder (plain set only,
-     * never physical duplication). Keys are attempted unconditionally:
-     * vendor HALs commonly accept tags that
-     * {@code getAvailableSessionKeys()} does not advertise (e.g. OPlus EIS
-     * controls), so advertisement must not gate them. Support is recorded
-     * from the actual set result, so the settings UI shows real red/green
-     * feedback. Returns the number applied.
-     */
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    private int setSessionKeys(CaptureRequest.Builder builder,
-            List<VendorTagUtils.TunableKey> keys) {
-        int applied = 0;
-        if (builder == null || keys == null) return 0;
-        for (VendorTagUtils.TunableKey tunableKey : keys) {
-            if (tunableKey == null) continue;
-            tunableKey.tested = true;
-            if (!"CaptureRequest".equals(tunableKey.type)
-                    || tunableKey.name == null || tunableKey.name.isEmpty()) {
-                tunableKey.supported = false;
-                continue;
-            }
-            try {
-                CaptureRequest.Key<?> key = tunableKey.toCaptureRequestKey();
-                Object parsedValue = tunableKey.parseValue();
-                ((CaptureRequest.Builder) builder).set((CaptureRequest.Key) key, parsedValue);
-                tunableKey.supported = true;
-                applied++;
-                Log.d(TAG, "Applied session key " + tunableKey.name + " = " + tunableKey.value);
-            } catch (Exception e) {
-                tunableKey.supported = false;
-                Log.w(TAG, "session key rejected, not applied: " + tunableKey.name, e);
-            }
-        }
-        return applied;
-    }
-
-    @NotNull
-    private List<Surface> configureSurfaces(boolean isBurstSession) {
-        if (mImageReaderPreview == null || mImageReaderRaw == null) {
-            throw new IllegalStateException("Preview/RAW ImageReader not ready (preview="
-                    + mImageReaderPreview + ", raw=" + mImageReaderRaw + ")");
-        }
-        List<Surface> surfaces = Arrays.asList(surface, mImageReaderPreview.getSurface());
-        if (isDualSession) {
-            if (isBurstSession) {
-                surfaces = Arrays.asList(mImageReaderPreview.getSurface(), mImageReaderRaw.getSurface());
-            }
-            if (mTargetFormat == mPreviewTargetFormat) {
-                surfaces = Arrays.asList(surface, mImageReaderPreview.getSurface());
-            }
-        } else {
-           if(Build.BRAND.equalsIgnoreCase("samsung")){
-                surfaces = Arrays.asList(surface, mImageReaderRaw.getSurface());
-            } else {
-                surfaces = Arrays.asList(surface, mImageReaderPreview.getSurface(), mImageReaderRaw.getSurface());
-            }
-           if(PhotonCamera.getSettings().previewFormat == 0) {
-                surfaces = Arrays.asList(surface, mImageReaderRaw.getSurface());
-           }
-        }
-        // NOTE: the HAL surface stays configured at full size even under
-        // RAW VF (untargeted by the repeating builder, so it produces zero
-        // frames — verified via dumpsys). Removing/shrinking it changed
-        // the HAL's sensor-mode selection (green finder, broken AF on
-        // device), so it is deliberately kept as-is.
-        if (mIsRecordingVideo) {
-            // Resolve the 10-bit session profile BEFORE preparing the encoder
-            // so both degrade to SDR together when 10-bit output is
-            // unavailable (otherwise the file ends up Main10 with SDR
-            // transfer: BT.2020 primaries + BT.709 transfer).
-            mPendingVideoDynamicRange = 0L;
-            boolean allowHdr = true;
-            if (isVideoHdrRequested()
-                    && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                try {
-                    mPendingVideoDynamicRange = resolveVideoDynamicRangeProfile();
-                } catch (Exception e) {
-                    Log.w(TAG, "HDR dynamic range resolve failed, using SDR session", e);
-                    mPendingVideoDynamicRange = 0L;
-                }
-                if (mPendingVideoDynamicRange
-                        == android.hardware.camera2.params.DynamicRangeProfiles.STANDARD) {
-                    allowHdr = false;
-                    Log.w(TAG, "no 10-bit dynamic range profile, recording SDR");
-                    showToast(R.string.video_hdr_camera_unsupported);
-                }
-            }
-            setUpMediaRecorder(allowHdr);
-            mVideoRecorderSurface = mMediaRecorder.getSurface();
-            surfaces = Arrays.asList(surface, mVideoRecorderSurface);
-            if (!mRecorderTargetAdded) {
-                mPreviewRequestBuilder.addTarget(mVideoRecorderSurface);
-                mRecorderTargetAdded = true;
-            }
-        } else if (isVideoMode()) {
-            // Idle VIDEO preview: record-ready session with the preview surface
-            // only. Still ImageReaders stay out so no photo bandwidth is spent
-            // and starting a recording needs no session rebuild.
-            surfaces = Arrays.asList(surface);
-        }
-        mHalStreamInSession = surfaces.contains(surface);
-        return surfaces;
-    }
-
-    /** Recorder Surface captured at setup, for reliable OutputConfiguration matching. */
-    private volatile Surface mVideoRecorderSurface;
-    /**
-     * 10-bit session profile resolved before the encoder is prepared
-     * ({@code 0} = STANDARD/SDR). Avoids referencing DynamicRangeProfiles in
-     * an initializer so the class stays loadable below API 33.
-     */
-    private long mPendingVideoDynamicRange = 0L;
-    /** Guards the recorder target against double-add on SDR-fallback retry. */
-    private boolean mRecorderTargetAdded = false;
-
-    /** True when the camera is in VIDEO mode (idling or recording). */
-    public boolean isVideoMode() {
-        try {
-            return PhotonCamera.getSettings() != null
-                    && PhotonCamera.getSettings().selectedMode == CameraMode.VIDEO;
-        } catch (Exception e) {
-            return false;
-        }
-    }
-
-    /** Physical id of the active logical member (null when synthetic/none). */
-    private String mLogicalMemberPhysical;
-    /** Pill id of the active logical member (e.g. "5#2"), or null. */
-    private String mActiveLogicalMemberId;
-    /** In-flight smooth-zoom animator for logical pill taps (null when idle). */
-    private ValueAnimator mLogicalZoomAnimator;
-    /** Last ratio actually submitted in logical mode (animation seed). */
-    private float mLogicalRenderRatio;
-    /** Smooth logical pill-tap zoom duration in ms. */
-    private static final long LOGICAL_ZOOM_ANIM_MS = 400L;
-
-    /** Pill id of the active logical member, or null when not in logical mode. */
-    public String getActiveLogicalMemberId() {
-        return mActiveLogicalMemberId;
-    }
-
-    /** True when video logical-id mode is effectively active. */
-    public boolean isVideoLogicalActive() {
-        try {
-            return LogicalCameraResolver.isVideoLogicalActive(activity);
-        } catch (Exception e) {
-            return false;
-        }
-    }
-
-    /** Member list driving the pill/zoom in video logical mode (empty when inactive). */
-    @NonNull
-    public List<LogicalCameraResolver.Member> getEffectiveLogicalMembers() {
-        try {
-            if (!isVideoLogicalActive()) return Collections.emptyList();
-            return LogicalCameraResolver.resolveEffectiveMembers(
-                    activity, PreferenceKeys.getVideoLogicalId());
-        } catch (Exception e) {
-            return Collections.emptyList();
-        }
-    }
-
-    /**
-     * Physical id whose stream the session outputs should come from. In video
-     * logical mode on API 30+ the logical HAL switches internally (untagged);
-     * below API 30 (no zoom-ratio API) member streams are targeted explicitly.
-     */
-    private String getSessionStreamPhysicalId() {
-        try {
-            if (isVideoLogicalActive()
-                    && Build.VERSION.SDK_INT < Build.VERSION_CODES.R
-                    && mLogicalMemberPhysical != null && !mLogicalMemberPhysical.isEmpty()) {
-                return mLogicalMemberPhysical;
-            }
-        } catch (Exception ignored) {
-        }
-        return physicalID;
-    }
-
-    /**
-     * Feeds logical member entries to the zoom controller and anchors the
-     * member nearest the current target (preselect). Returns the anchor
-     * member id for the pill highlight.
-     */
-    @NonNull
-    public String configureLogicalZoomLenses(
-            @NonNull List<LogicalCameraResolver.Member> members) {
-        String anchor = "";
-        try {
-            cancelLogicalZoom();
-            mLogicalRenderRatio = 0f;
-            List<ZoomController.LensEntry> entries = new ArrayList<>();
-            for (int i = 0; i < members.size(); i++) {
-                LogicalCameraResolver.Member m = members.get(i);
-                if (m == null) continue;
-                float maxD = (i + 1 < members.size())
-                        ? members.get(i + 1).zoomFactor / m.zoomFactor
-                        : Math.max(1f, m.maxDigitalZoom);
-                entries.add(new ZoomController.LensEntry(m.memberId, m.zoomFactor, maxD));
-                if (anchor.isEmpty()) anchor = m.memberId;
-            }
-            zoomController.setLenses(entries);
-            float target = zoomController.getZoomRatio();
-            float best = Float.MAX_VALUE;
-            for (LogicalCameraResolver.Member m : members) {
-                if (m == null) continue;
-                float d = Math.abs(m.zoomFactor - target);
-                if (d < best) {
-                    best = d;
-                    anchor = m.memberId;
-                }
-            }
-            zoomController.setActiveLens(anchor);
-            mActiveLogicalMemberId = anchor;
-            LogicalCameraResolver.Member anchored =
-                    LogicalCameraResolver.findMember(members, anchor);
-            mLogicalMemberPhysical =
-                    (anchored != null && !anchored.synthetic) ? anchored.physicalId : null;
-            Log.d(TAG, "logical zoom lenses=" + entries.size() + " anchor=" + anchor);
-        } catch (Exception e) {
-            Log.w(TAG, "configureLogicalZoomLenses failed", e);
-        }
-        return anchor;
-    }
-
-    /**
-     * Pill tap on a logical member: smooth-zooms to the member native ratio
-     * instead of jumping, without reopening the camera. Pre-R snaps (no
-     * zoom-ratio API to animate through).
-     */
-    public void zoomToLogicalMember(@NonNull String memberId) {
-        try {
-            if (!isVideoLogicalActive()) return;
-            List<LogicalCameraResolver.Member> members = getEffectiveLogicalMembers();
-            LogicalCameraResolver.Member target =
-                    LogicalCameraResolver.findMember(members, memberId);
-            if (target == null) return;
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-                // Video mode never uses detent snap + hysteresis (see setZoom).
-                String switchTo = zoomController.setTargetZoom(target.zoomFactor, 0.5f, 0.5f, false);
-                if (switchTo != null) {
-                    requestLensSwitch(switchTo);
-                } else if (mPreviewRequestBuilder != null) {
-                    applyZoom(mPreviewRequestBuilder);
-                    rebuildPreviewBuilder();
-                }
-                try {
-                    cameraEventsListener.onLogicalZoomProgress(zoomController.getZoomRatio());
-                } catch (Exception ignored) {
-                }
-                return;
-            }
-            startLogicalZoom(memberId, target.zoomFactor);
-        } catch (Exception e) {
-            Log.w(TAG, "zoomToLogicalMember failed", e);
-        }
-    }
-
-    /**
-     * Animates CONTROL_ZOOM_RATIO from the last rendered value to the target
-     * through the seamless-apply path (no session churn), then commits the
-     * zoom-controller state and member bookkeeping. Interruptible: any new
-     * tap, gesture, mode/lens change or lifecycle event cancels first.
-     */
-    private void startLogicalZoom(@NonNull final String memberId, final float to) {
-        try {
-            cancelLogicalZoom();
-            float from = mLogicalRenderRatio > 0f ? mLogicalRenderRatio : zoomController.getZoomRatio();
-            if (Math.abs(to - from) < 1e-4f) {
-                String switchTo = zoomController.setTargetZoom(to, 0.5f, 0.5f, false);
-                if (switchTo != null) {
-                    requestLensSwitch(switchTo);
-                } else if (mPreviewRequestBuilder != null) {
-                    applyZoom(mPreviewRequestBuilder);
-                    rebuildPreviewBuilder();
-                }
-                try {
-                    cameraEventsListener.onLogicalZoomProgress(to);
-                } catch (Exception ignored) {
-                }
-                return;
-            }
-            mLogicalRenderRatio = from;
-            mLogicalZoomAnimator = ValueAnimator.ofFloat(from, to);
-            mLogicalZoomAnimator.setDuration(LOGICAL_ZOOM_ANIM_MS);
-            try {
-                mLogicalZoomAnimator.setInterpolator(Motion.emphasized(activity));
-            } catch (Exception ignored) {
-            }
-            mLogicalZoomAnimator.addUpdateListener(animation -> {
-                try {
-                    float value = (float) animation.getAnimatedValue();
-                    if (mPreviewRequestBuilder != null) {
-                        applyZoomLogical(mPreviewRequestBuilder, value);
-                        rebuildPreviewBuilder();
-                    }
-                    try {
-                        cameraEventsListener.onLogicalZoomProgress(value);
-                    } catch (Exception ignored) {
-                    }
-                } catch (Exception e) {
-                    Log.w(TAG, "logical zoom tick failed", e);
-                }
-            });
-            mLogicalZoomAnimator.addListener(new AnimatorListenerAdapter() {
-                @Override
-                public void onAnimationEnd(Animator animation) {
-                    mLogicalZoomAnimator = null;
-                    try {
-                        String switchTo = zoomController.setTargetZoom(to, 0.5f, 0.5f, false);
-                        if (switchTo != null) {
-                            requestLensSwitch(switchTo);
-                        } else if (mPreviewRequestBuilder != null) {
-                            applyZoom(mPreviewRequestBuilder);
-                            rebuildPreviewBuilder();
-                        }
-                        try {
-                            cameraEventsListener.onLogicalZoomProgress(to);
-                        } catch (Exception ignored) {
-                        }
-                    } catch (Exception e) {
-                        Log.w(TAG, "logical zoom commit failed", e);
-                    }
-                }
-            });
-            mLogicalZoomAnimator.start();
-        } catch (Exception e) {
-            Log.w(TAG, "startLogicalZoom failed", e);
-        }
-    }
-
-    /** Cancels any in-flight smooth logical zoom (safe from any thread). */
-    private void cancelLogicalZoom() {
-        try {
-            if (Looper.myLooper() != Looper.getMainLooper()) {
-                mMainHandler.post(this::cancelLogicalZoom);
-                return;
-            }
-            if (mLogicalZoomAnimator != null) {
-                mLogicalZoomAnimator.cancel();
-                mLogicalZoomAnimator = null;
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "cancelLogicalZoom failed", e);
-        }
-    }
-
-    /** Seamless member switch on the open logical device (no reopen). */
-    private void applyLogicalMemberSwitch(@NonNull String memberId) {
-        try {
-            List<LogicalCameraResolver.Member> members = getEffectiveLogicalMembers();
-            LogicalCameraResolver.Member target =
-                    LogicalCameraResolver.findMember(members, memberId);
-            if (target == null) return;
-            mActiveLogicalMemberId = memberId;
-            mLogicalMemberPhysical = target.synthetic ? null : target.physicalId;
-            // Per-sensor settings (including the OIS mode) follow the newly
-            // active member instead of staying on the previous lens.
-            try {
-                SensorConfigInjector.applyToSensor(getTunablePhysicalId(), this); updateRawViewfinderMode();
-            } catch (Exception e) {
-                Log.w(TAG, "member sensor config refresh failed", e);
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                if (mPreviewRequestBuilder != null) {
-                    applyOisMode(mPreviewRequestBuilder, false);
-                    applyZoom(mPreviewRequestBuilder);
-                    rebuildPreviewBuilder();
-                }
-            } else {
-                // Pre-R has no zoom-ratio API: rebuild the session on the
-                // member's physical stream instead (brief freeze, no reopen).
-                createCameraPreviewSession(false);
-            }
-            try {
-                cameraEventsListener.onLogicalMemberChanged(memberId);
-            } catch (Exception ignored) {
-            }
-            Log.d(TAG, "logical member switch -> " + memberId
-                    + " ratio=" + zoomController.getZoomRatio());
-        } catch (Exception e) {
-            Log.w(TAG, "applyLogicalMemberSwitch failed", e);
-        }
-    }
-
-    /**
-     * Derives the auto-mode fallback range from the camera's advertised FPS
-     * ranges: lowest supported lower bound up to 30fps.
-     */
-    private void populateFpsRanges(CameraCharacteristics characteristics) {
-        try {
-            if (characteristics == null) {
-                Log.w(TAG, "populateFpsRanges: no characteristics, keeping previous range");
-                return;
-            }
-            Range<Integer>[] ranges = characteristics.get(
-                    CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
-            if (ranges == null) {
-                ranges = new Range[1];
-                ranges[0] = new Range<>(14, 30);
-            }
-            int minLower = Integer.MAX_VALUE;
-            for (Range<Integer> range : ranges) {
-                if (range != null && range.getLower() < minLower) {
-                    minLower = range.getLower();
-                }
-            }
-            if (minLower == Integer.MAX_VALUE) minLower = 14;
-            // Clamp the auto upper bound to what the HAL actually offers.
-            int maxUpper = 30;
-            try {
-                int supportedMax = Integer.MIN_VALUE;
-                for (Range<Integer> range : ranges) {
-                    if (range != null && range.getUpper() > supportedMax) {
-                        supportedMax = range.getUpper();
-                    }
-                }
-                if (supportedMax != Integer.MIN_VALUE) maxUpper = Math.min(30, supportedMax);
-            } catch (Exception ignored) {
-            }
-            FpsRangeAuto = new Range<>(minLower, maxUpper);
-            Log.d(TAG, "fps auto range=" + FpsRangeAuto + " from " + Arrays.toString(ranges));
-        } catch (Exception e) {
-            Log.w(TAG, "populateFpsRanges failed", e);
-        }
-    }
-
-    private void setCaptureRequestBuilder() throws CameraAccessException {
-        mPreviewRequestBuilder = null;
-        mVideoRecorderSurface = null;
-        mRecorderTargetAdded = false;
-        // VIDEO mode idles record-ready: TEMPLATE_RECORD both while previewing
-        // and while recording, so entering video never needs a session rebuild.
-        boolean recordTemplate = mIsRecordingVideo || isVideoMode();
-        if (recordTemplate) {
-            mPreviewRequestBuilder = mCameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
-        } else {
-            mPreviewRequestBuilder = mCameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
-        }
-
-        if (isZslMode()) com.particlesdevs.photoncamera.control.Gyro.enableOisReporting(
-                mPreviewRequestBuilder, mCameraCharacteristics);
-        // RAW VF drives the finder: the HAL surface stays configured in the
-        // session (instant fallback; untargeted streams produce no frames)
-        // but is not targeted by the repeating request.
-        boolean rawVf = isRawViewfinderActive();
-        if (!rawVf) mPreviewRequestBuilder.addTarget(surface);
-        zslCapture.clear();
-        // Drain any frames still queued in the RAW ImageReader to prevent them leaking
-        // into the next non-ZSL capture's IMAGE_BUFFER
-        if (mImageReaderRaw != null) {
-            Image stale;
-            try {
-                while ((stale = mImageReaderRaw.acquireNextImage()) != null) stale.close();
-            } catch (Exception ignored) {}
-        }
-        if (isZslStreamingEnabled() || rawVf) {
-            mPreviewRequestBuilder.addTarget(mImageReaderRaw.getSurface());
-        }
-        mInitialMeteringAF = mPreviewRequestBuilder.get(CONTROL_AF_REGIONS);
-        mPreviewMeteringAF = mInitialMeteringAF;
-        mPreviewAFMode = PreferenceKeys.getAfMode();
-        if (recordTemplate) {
-            mPreviewRequestBuilder.set(CONTROL_AF_MODE, CONTROL_AF_MODE_CONTINUOUS_VIDEO);
-            mPreviewAFMode = CONTROL_AF_MODE_CONTINUOUS_VIDEO;
-            // Explicit ON/OFF: leaving the key unset would inherit whatever the
-            // previous session left behind.
-            mPreviewRequestBuilder.set(CONTROL_VIDEO_STABILIZATION_MODE,
-                    PreferenceKeys.isEisPhotoOn()
-                            ? CONTROL_VIDEO_STABILIZATION_MODE_ON
-                            : CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
-        }
-        mInitialMeteringAE = mPreviewRequestBuilder.get(CONTROL_AE_REGIONS);
-        mPreviewMeteringAE = mInitialMeteringAE;
-        mPreviewAEMode = mPreviewRequestBuilder.get(CONTROL_AE_MODE);
-        applyZoom(mPreviewRequestBuilder);
-    }
-
-    private void showToast(@androidx.annotation.StringRes int message, Object... args) {
-        Activity current = activity;
-        if (current != null) {
-            new Handler(Looper.getMainLooper()).post(() -> Toast.makeText(current,
-                    current.getString(message, args), Toast.LENGTH_SHORT).show());
-        }
-    }
-
-    /**
-     * Initiate a still image capture.
-     */
-    public void takePicture() {
-        if (mPreviewRequestBuilder == null || mCaptureSession == null) {
-            Log.w(TAG, "takePicture(): camera not ready, ignoring shutter press");
-            return;
-        }
-        if (isZslShutterBlocked()) return;
-        if (isZslMode()) {
-            captureStillPicture();
-            return;
-        }
-        if (mCameraAfModes.length > 1) lockFocus();
-        else {
-            try {
-                mState = STATE_WAITING_NON_PRECAPTURE;
-                mCaptureSession.setRepeatingRequest(mPreviewRequestBuilder.build(), mCaptureCallback,
-                        mBackgroundHandler);
-            } catch (CameraAccessException e) {
-                Log.e(TAG, "Failed to start camera preview because it couldn't access camera", e);
-            } catch (IllegalStateException e) {
-                Log.e(TAG, "Failed to start camera preview.", e);
-            }
-        }
-    }
-
-    /**
-     * Unlock the focus. This method should be called when still image capture sequence is
-     * finished.
-     */
-    public void unlockFocus() {
-        if (mPreviewRequestBuilder == null || mCaptureSession == null) {
-            Log.d(TAG, "unlockFocus(): camera not ready (builder=" + mPreviewRequestBuilder + ", session=" + mCaptureSession + ")");
-            return;
-        }
-        try {
-            // Reset the auto-focus trigger
-            //mCaptureSession.stopRepeating();
-            //mCaptureSession.abortCaptures();
-            mPreviewRequestBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER,
-                    CameraMetadata.CONTROL_AF_TRIGGER_CANCEL);
-            rebuildPreviewBuilderOneShot();
-            //mPreviewRequestBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER,
-            //        CameraMetadata.CONTROL_AF_TRIGGER_START);
-            //rebuildPreviewBuilderOneShot();
-            reset3Aparams();
-            mPreviewRequestBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER,
-                    CameraMetadata.CONTROL_AF_TRIGGER_START);
-            rebuildPreviewBuilderOneShot();
-            mPreviewRequestBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER,
-                    CameraMetadata.CONTROL_AF_TRIGGER_CANCEL);
-            rebuildPreviewBuilderOneShot();
-            paramController.setupPreview();
-            /*mPreviewRequestBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER,
-                    CameraMetadata.CONTROL_AF_TRIGGER_CANCEL);
-            mCaptureSession.capture(mPreviewRequestBuilder.build(), mCaptureCallback,
-                    mBackgroundHandler);
-            mPreviewRequestBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER,
-                    CameraMetadata.CONTROL_AF_TRIGGER_START);
-            mCaptureSession.capture(mPreviewRequestBuilder.build(), mCaptureCallback,
-                    mBackgroundHandler);*/
-            // After this, the camera will go back to the normal state of preview.
-            mState = STATE_PREVIEW;
-            rebuildPreviewBuilder();
-            //mCaptureSession.setRepeatingRequest(mPreviewRequest, mCaptureCallback,
-            //        mBackgroundHandler);
-        }catch(Exception e){
-            Log.d(TAG, "unlockFocus:"+e);
-        }
-    }
-    public CaptureRequest.Builder getDebugCaptureRequestBuilder(){
-        final CaptureRequest.Builder captureBuilder;
-        try {
-            captureBuilder = mCameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
-            if (mTargetFormat != mPreviewTargetFormat)
-                captureBuilder.addTarget(mImageReaderRaw.getSurface());
-            else
-                captureBuilder.addTarget(mImageReaderPreview.getSurface());
-            return captureBuilder;
-        } catch (CameraAccessException e) {
-            Log.e(TAG, Log.getStackTraceString(e));
-        }
-        return null;
-    }
-    private void debugCapture(CaptureRequest.Builder builder){
-        try {
-            if (null == mCameraDevice) {
-                return;
-            }
-            captures = new ArrayList<>();
-
-            int frameCount = 1;
-            cameraEventsListener.onFrameCountSet(frameCount);
-
-            captures.add(builder.build());
-
-
-            Log.d(TAG, "FrameCount:" + frameCount);
-
-            Log.d(TAG, "CaptureStarted!");
-
-            final long[] baseFrameNumber = {0};
-            final int[] maxFrameCount = {frameCount};
-
-            cameraEventsListener.onCaptureStillPictureStarted("CaptureStarted!");
-            mMeasuredFrameCnt = 0;
-            applyAeMeteringRegions(builder);
-            mImageSaver.implementation = new DebugSender(cameraEventsListener);
-
-            cameraEventsListener.onBurstPrepared(null);
-            this.CaptureCallback = new CameraCaptureSession.CaptureCallback() {
-
-                @Override
-                public void onCaptureStarted(@NonNull CameraCaptureSession session,
-                                             @NonNull CaptureRequest request,
-                                             long timestamp,
-                                             long frameNumber) {
-
-                    if (baseFrameNumber[0] == 0) {
-                        baseFrameNumber[0] = frameNumber - 1L;
-                        Log.v("BurstCounter", "CaptureStarted with FirstFrameNumber:" + frameNumber);
-                    } else {
-                        Log.v("BurstCounter", "CaptureStarted:" + frameNumber);
-                    }
-                    cameraEventsListener.onFrameCaptureStarted(null);
-                }
-
-                @Override
-                public void onCaptureProgressed(@NonNull CameraCaptureSession session, @NonNull CaptureRequest request,
-                                                @NonNull CaptureResult partialResult) {
-                    //mCaptureResult = partialResult;
-                }
-
-                @Override
-                public void onCaptureCompleted(@NonNull CameraCaptureSession session,
-                                               @NonNull CaptureRequest request,
-                                               @NonNull TotalCaptureResult result) {
-
-                    int frameCount = (int) (result.getFrameNumber() - baseFrameNumber[0]);
-                    Log.v("BurstCounter", "CaptureCompleted! FrameCount:" + frameCount);
-                    long frametime = 100;
-                    Object time = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
-                    if(time != null) frametime = (long)time;
-                    cameraEventsListener.onFrameCaptureCompleted(
-                            new TimerFrameCountViewModel.FrameCntTime(frameCount, maxFrameCount[0], frametime));
-                    mCaptureResult = result;
-                }
-
-                @Override
-                public void onCaptureSequenceCompleted(@NonNull CameraCaptureSession session,
-                                                       int sequenceId,
-                                                       long lastFrameNumber) {
-
-                    int finalFrameCount = (int) (lastFrameNumber - baseFrameNumber[0]);
-                    Log.v("BurstCounter", "CaptureSequenceCompleted! FrameCount:" + finalFrameCount);
-                    Log.v("BurstCounter", "CaptureSequenceCompleted! LastFrameNumber:" + lastFrameNumber);
-                    Log.d(TAG, "SequenceCompleted");
-                    mBackgroundHandler.postDelayed(() -> {
-                        while(mImageSaver.implementation.IMAGE_BUFFER.size() > PhotonCamera.getSettings().getActiveFrameCount()/2) {
-                            try {
-                                Thread.sleep(1);
-                            } catch (InterruptedException ignored) {}
-                        }
-                        cameraEventsListener.onCaptureSequenceCompleted(null);
-                    }, 100);
-                    mMeasuredFrameCnt = finalFrameCount;
-                    burst = false;
-                    //Surface texture related
-                    activity.runOnUiThread(() -> UpdateCameraCharacteristics(physicalID));
-                    if (!isDualSession)
-                        unlockFocus();
-                    else
-                        createCameraPreviewSession(false);
-                    taskResults.removeIf(Future::isDone); //remove already completed results
-                    Future<?> result = processExecutor.submit(() -> mImageSaver.runRaw(mCameraCharacteristics, mCaptureResult, mCaptureRequest, new ArrayList<>(BurstShakiness), cameraRotation, mExposures));
-                    taskResults.add(result);
-                }
-            };
-            burst = true;
-            Camera2ApiAutoFix.ApplyBurst();
-            if (isDualSession)
-                createCameraPreviewSession(true);
-            else {
-                mCaptureSession.captureBurst(captures, CaptureCallback, mBackgroundHandler);
-            }
-
-        } catch (CameraAccessException e) {
-            Log.e(TAG, Log.getStackTraceString(e));
-        }
-    }
-
-    public void runDebug(CaptureRequest.Builder builder){
-        activity.runOnUiThread(() -> debugCapture(builder));
-    }
-
-    public boolean isZslMode() {
-        return PhotonCamera.getSettings().selectedMode == CameraMode.MOTION
-                && !IsoExpoSelector.HDR
-                && !isDualSession;
-    }
-
-    /**
-     * True when continuous ZSL buffering must be replaced by an on-press burst:
-     * the preview is selected above this sensor's capture cap, and the raw
-     * stream cannot be fed at the preview rate without breaking captures.
-     */
-    private boolean isZslOnDemand() {
-        return isZslMode()
-                && isCaptureSessionFpsCapActive()
-                && getSelectedFpsRange().getUpper() > getActiveCaptureSessionFps();
-    }
-
-    /** True when the raw stream feeds the continuous ZSL ring buffer. */
-    private boolean isZslStreamingEnabled() {
-        return isZslMode() && !isZslOnDemand();
-    }
-
-    /** Includes queued and encoding shots, even when the shutter is available. */
-    public boolean isZslCapturing() {
-        return zslQueue.hasWork();
-    }
-
-    public boolean isZslShutterBlocked() {
-        if (!zslQueue.hasWork()) return false;
-        return zslQueue.isBlocked() || !isZslMode() || (zslCapture.awaitingRefill() && isZslStreamingEnabled());
-    }
-
-    private void notifyZslQueueChanged() {
-        mMainHandler.post(() -> {
-            CameraEventsListener listener = cameraEventsListener;
-            if (listener != null) listener.onZslQueueChanged();
-        });
-    }
-
-    private void reportZslError(RuntimeException e) {
-        Log.e(TAG, "ZSL processing", e);
-        mMainHandler.post(() -> {
-            CameraEventsListener listener = cameraEventsListener;
-            if (listener != null) listener.onProcessingError(PhotonCamera.getStringStatic(R.string.zsl_processing_failed));
-        });
-    }
-
-    private void triggerZslCapture() {
-        if ((isProcessing && !zslQueue.hasWork()) || !zslQueue.tryBeginCapture()) {
-            notifyZslQueueChanged();
-            return;
-        }
-        zslCaptureTimeMs = System.currentTimeMillis();
-        burst = false;
-        cameraRotation = getCaptureRotation();
-
-        if (isZslOnDemand()) {
-            startZslOnDemandBurst();
-        } else {
-            zslCapture.capturePreview(mPreviewCaptureResult, mPreviewCaptureRequest);
-        }
-    }
-
-    private void cancelZslCapture() {
-        burst = false;
-        zslQueue.cancelCapture();
-    }
-
-    /**
-     * On-demand ZSL: the raw stream is not part of the repeating preview
-     * request (the preview runs above this sensor's capture cap), so the
-     * frames are captured on press at the capped rate instead. Hardware AE
-     * runs on the capture requests; each frame's exposure and the last result
-     * are recorded to feed the ZSL pipeline.
-     */
-    private void startZslOnDemandBurst() {
-        if (mCameraDevice == null || mCaptureSession == null || mImageReaderRaw == null) {
-            Log.w(TAG, "on-demand ZSL: camera not ready");
-            cancelZslCapture();
-            return;
-        }
-        int frameCount = Math.max(1, FrameNumberSelector.getZslFrames());
-        zslCapture.clear();
-        final Range<Integer> fpsRange = getCappedFpsRange();
-        final List<CaptureRequest> requests = new ArrayList<>(frameCount);
-        try {
-            for (int i = 0; i < frameCount; i++) {
-                requests.add(buildZslOnDemandRequest(fpsRange));
-            }
-        } catch (Exception e) {
-            Log.e(TAG, "on-demand ZSL: request build failed", e);
-            cancelZslCapture();
-            return;
-        }
-        burst = true;
-        Log.d(TAG, "on-demand ZSL burst: " + frameCount + " frames at " + fpsRange);
-        zslCapture.captureOnDemand(mCaptureSession, requests, mBackgroundHandler);
-    }
-
-    /**
-     * Raw burst request for the on-demand ZSL path: inherits the live AF/AE
-     * state, OIS, zoom and ISZ from the preview builder (like
-     * {@link #captureSingleRawForMetering}) and pins the capped frame rate.
-     * Uses the still-capture template because HALs honor a per-request AE
-     * range there (the same template the working photo-mode still path uses),
-     * while preview-template requests can keep the sensor at the preview rate.
-     */
-    private CaptureRequest buildZslOnDemandRequest(Range<Integer> fpsRange) throws CameraAccessException {
-        CaptureRequest.Builder builder = mCameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
-        builder.addTarget(mImageReaderRaw.getSurface());
-        if (mPreviewRequestBuilder != null) {
-            Integer afMode = mPreviewRequestBuilder.get(CaptureRequest.CONTROL_AF_MODE);
-            if (afMode != null) builder.set(CaptureRequest.CONTROL_AF_MODE, afMode);
-            MeteringRectangle[] afRegions = mPreviewRequestBuilder.get(CaptureRequest.CONTROL_AF_REGIONS);
-            if (afRegions != null) builder.set(CaptureRequest.CONTROL_AF_REGIONS, afRegions);
-            MeteringRectangle[] aeRegions = mPreviewRequestBuilder.get(CaptureRequest.CONTROL_AE_REGIONS);
-            if (aeRegions != null) builder.set(CaptureRequest.CONTROL_AE_REGIONS, aeRegions);
-            Integer aeMode = mPreviewRequestBuilder.get(CaptureRequest.CONTROL_AE_MODE);
-            if (aeMode != null) builder.set(CaptureRequest.CONTROL_AE_MODE, aeMode);
-        }
-        if (fpsRange != null) {
-            builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange);
-        }
-        applyOisMode(builder, false);
-        applyZoom(builder);
-        applyIszIfActive(builder, physicalID);
-        return builder.build();
-    }
-
-    private void processBufferedBurst(List<Image> images, CaptureResult result, CaptureRequest request,
-                                      boolean fromPreview) {
-        burst = false;
-        CaptureResult captureResult = result != null ? result : mPreviewCaptureResult;
-        CaptureRequest captureRequest = request != null ? request : mPreviewCaptureRequest;
-        ZslShot shot = new ZslShot(cameraEventsListener, mCameraCharacteristics, captureResult,
-                captureRequest, cameraRotation, zslCaptureTimeMs);
-        zslQueue.submit(processExecutor, shot, images, raw -> {
-            int limit = fromPreview ? FrameNumberSelector.getZslFrames() : images.size();
-            raw.copyImages(images, limit, zoomController);
-            ZslExposure.bind(raw, captureResult);
-            onBufferedBurstPrepared(raw, captureResult);
-        });
-    }
-
-    private void onBufferedBurstPrepared(RawBurst raw, CaptureResult captureResult) {
-        int actualCount = raw.frames.size();
-        if (PhotonCamera.DEBUG) {
-            long packedCount = raw.frames.stream().filter(frame -> frame.packedBits > 0).count();
-            Log.d(TAG, "ZSL arrival pack: " + packedCount + "/" + actualCount);
-        }
-        mCaptureResult = captureResult;
-        mMeasuredFrameCnt = actualCount;
-
-        cameraEventsListener.onFrameCountSet(actualCount);
-        cameraEventsListener.onCaptureStillPictureStarted("ZSLCaptureStarted!");
-        cameraEventsListener.onBurstPrepared(null);
-        for (int i = 0; i < actualCount; i++) {
-            double frametime = ExposureIndex.time2sec(raw.frames.get(i).pair.exposure);
-            cameraEventsListener.onFrameCaptureStarted(null);
-            cameraEventsListener.onFrameCaptureCompleted(
-                    new TimerFrameCountViewModel.FrameCntTime(i, actualCount, frametime));
-        }
-        cameraEventsListener.onCaptureSequenceCompleted(null);
-
-        Handler handler = mBackgroundHandler;
-        if (handler != null) handler.post(this::unlockFocus);
-    }
-
-    private void captureStillPicture() {
-        try {
-            if (null == mCameraDevice) {
-                return;
-            }
-            SensorConfigInjector.applyToSensor(getTunablePhysicalId(), this); updateRawViewfinderMode();
-            if (isZslMode()) {
-                triggerZslCapture();
-                return;
-            }
-            mStillCapturePending = true;
-            // This is the CaptureRequest.Builder that we use to take a picture.
-            final CaptureRequest.Builder captureBuilder;
-            if(PhotonCamera.getSettings().selectedMode.equals(CameraMode.RAWVIDEO)) {
-                captureBuilder = mCameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
-                captureBuilder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, getSelectedFpsRange());
-            } else {
-                captureBuilder = mCameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
-            }
-            com.particlesdevs.photoncamera.control.Gyro.enableOisReporting(captureBuilder, mCameraCharacteristics);
-            if (isCaptureSessionFpsCapActive()) {
-                // Per-sensor capture cap: preview stays at the selected rate,
-                // stills are explicitly limited to the cap.
-                try {
-                    captureBuilder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, getCappedFpsRange());
-                } catch (Exception e) {
-                    Log.w(TAG, "still capture fps cap rejected", e);
-                }
-            }
-            float focus = mFocus;
-            double frametime = ExposureIndex.time2sec(IsoExpoSelector.GenerateExpoPair(-1, this).exposure);
-            //this.mCaptureSession.stopRepeating();
-            if(isDualSession) {
-                if (mTargetFormat != mPreviewTargetFormat)
-                    captureBuilder.addTarget(mImageReaderRaw.getSurface());
-                else
-                    captureBuilder.addTarget(mImageReaderPreview.getSurface());
-            } else {
-                captureBuilder.addTarget(mImageReaderRaw.getSurface());
-                CameraMode selectedMode = PhotonCamera.getSettings().selectedMode;
-                if (mHalStreamInSession && (frametime > 0.06 && !isDualSession || selectedMode == CameraMode.RAWVIDEO || selectedMode == CameraMode.UNLIMITED || (!IsoExpoSelector.HDR))) {
-                    captureBuilder.addTarget(surface);
-                }
-            }
-            cameraRotation = getCaptureRotation();
-
-            //captureBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER,CaptureRequest.CONTROL_AF_TRIGGER_CANCEL);
-            //setCaptureAEMode(captureBuilder);
-            if (mFlashed) captureBuilder.set(FLASH_MODE, FLASH_MODE_TORCH);
-            Log.d(TAG, "Focus:" + focus);
-            captureBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_CANCEL);
-
-            applyOisMode(captureBuilder, true);
-
-            if (paramController != null && paramController.WB != 0) {
-                int wbVal = paramController.WB;
-                if (wbVal >= 2000) {
-                    RggbChannelVector gains;
-                    ColorSpaceTransform transform;
-
-                    if (paramController.isSpotWb && paramController.spotGains != null) {
-                        gains = paramController.spotGains;
-                        transform = (paramController.spotTransform != null)
-                                ? paramController.spotTransform
-                                : ColorTemperatureConverter.createColorTransform(wbVal, mCameraCharacteristics);
-
-                        Log.d("WB_RESULT_DEBUG", "captureStillPicture Spot WB Set: Kelvin=" + wbVal
-                                + " | Tint=" + paramController.spotTintStr
-                                + " | Measured Gains=" + gains
-                                + " | Transform=" + transform);
-                    } else {
-                        gains = ColorTemperatureConverter.kelvinToRggb(wbVal, mCameraCharacteristics);
-                        transform = ColorTemperatureConverter.createColorTransform(wbVal, mCameraCharacteristics);
-
-                        Log.d("WB_RESULT_DEBUG", "captureStillPicture Manual WB Set: Kelvin=" + wbVal
-                                + " | Gains=" + gains
-                                + " | Transform=" + transform);
-                    }
-
-                    captureBuilder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF);
-                    captureBuilder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX);
-                    captureBuilder.set(CaptureRequest.COLOR_CORRECTION_GAINS, gains);
-                    if (transform != null) {
-                        captureBuilder.set(CaptureRequest.COLOR_CORRECTION_TRANSFORM, transform);
-                    }
-                }
-            }
-
-            for (int i = 0; i < 3; i++) {
-                Log.d(TAG, "Temperature:" + mPreviewTemp[i]);
-            }
-            Log.d(TAG, "CaptureBuilderStarted!");
-            //setAutoFlash(captureBuilder);
-            captureBuilder.set(CaptureRequest.JPEG_ORIENTATION, cameraRotation);
-            applyZoom(captureBuilder, false);
-            if (mTouchFocus != null && mTouchFocus.isTouchFocus) {
-                captureBuilder.set(CaptureRequest.CONTROL_AE_REGIONS, mPreviewRequestBuilder.get(CaptureRequest.CONTROL_AE_REGIONS));
-                captureBuilder.set(CaptureRequest.CONTROL_AF_REGIONS, mPreviewRequestBuilder.get(CaptureRequest.CONTROL_AF_REGIONS));
-            } else {
-                applyAeMeteringRegions(captureBuilder);
-            }
-            VendorTagUtils.builderSessionApply(captureBuilder, true, useMaximumResolutionKey,
-                    physicalID, adrcDisabled != 0);
-            applyIszIfActive(captureBuilder, physicalID);
-            try {
-                captureBuilder.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON);
-            } catch (Exception e) {
-                Log.d(TAG, "Failed to set LENS_SHADING_MAP_MODE_ON:" + Log.getStackTraceString(e));
-            }
-
-            captures = new ArrayList<>();
-            BurstShakiness = new ArrayList<>();
-            mExposures = new HashMap<>();
-            SaverImplementation.IMAGE_BUFFER.clear();
-
-            int frameCount = FrameNumberSelector.getFrames();
-            //if (frameCount == 1) frameCount++;
-            cameraEventsListener.onFrameCountSet(frameCount);
-            Log.d(TAG, "HDR:" + IsoExpoSelector.HDR);
-            Object mode = mPreviewRequestBuilder.get(CONTROL_AF_MODE);
-            if(mode != null && (int) mode != CaptureRequest.CONTROL_AF_MODE_AUTO || PreferenceKeys.getAfMode() == CaptureRequest.CONTROL_AF_MODE_AUTO && !PhotonCamera.getSettings().selectedMode.equals(CameraMode.RAWVIDEO)) {
-                captureBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO);
-                captureBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL);
-            }
-            //captureBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_EDOF);
-            //if ((!(focus == 0.0 && Build.BRAND.equalsIgnoreCase("samsung")))) {
-                MeteringRectangle rectaf = new MeteringRectangle(0, 0, 0, 0, 0);
-                //captureBuilder.set(CaptureRequest.CONTROL_AF_MODE, CONTROL_AF_MODE_OFF);
-                //captureBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CONTROL_AF_TRIGGER_CANCEL);
-                //captureBuilder.set(CaptureRequest.LENS_FOCUS_DISTANCE, focus);
-                /*if(!mTouchFocus.isTouchFocus)
-                    captureBuilder.set(CaptureRequest.CONTROL_AF_REGIONS, new MeteringRectangle[]{rectaf});
-                else {
-                    captureBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO);
-                    captureBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL);
-                    //captureBuilder.set(CaptureRequest.LENS_FOCUS_DISTANCE, mFocus);
-                }
-                if (paramController.FOCUS != -1){
-                    captureBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF);
-                    captureBuilder.set(CaptureRequest.LENS_FOCUS_DISTANCE, paramController.FOCUS);
-                }*/
-            //}
-            /*
-            if(!isDualSession){
-                captureBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CONTROL_AF_TRIGGER_IDLE);
-                captureBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF);
-                captureBuilder.set(CaptureRequest.LENS_FOCUS_DISTANCE, focus);
-            }*/
-
-
-
-            /*mPreviewRequestBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF);
-            if (focus != 0.0)
-                mPreviewRequestBuilder.set(CaptureRequest.LENS_FOCUS_DISTANCE, focus);
-            rebuildPreviewBuilder();*/
-
-            IsoExpoSelector.useTripod = PhotonCamera.getGyro().getTripod();
-            if (frameCount == -1) {
-                for (int i = 0; i < 1; i++) {
-                    if(!PhotonCamera.getSettings().selectedMode.equals(CameraMode.RAWVIDEO))
-                        IsoExpoSelector.setExpo(captureBuilder, i, this);
-                    else {
-                        captureBuilder.set(CaptureRequest.CONTROL_AF_MODE, mPreviewAFMode);
-                        captureBuilder.set(CaptureRequest.CONTROL_AE_MODE, mPreviewAEMode);
-                    }
-                    captures.add(captureBuilder.build());
-                }
-            } else {
-                for (int i = 0; i < frameCount; i++) {
-                    IsoExpoSelector.setExpo(captureBuilder, i, this);
-                    captures.add(captureBuilder.build());
-                    mCaptureRequest = captureBuilder.build();
-                }
-                PhotonCamera.getGyro().PrepareGyroBurst(BurstShakiness);
-            }
-
-            //img
-            Log.d(TAG, "FrameCount:" + frameCount);
-            mImageSaver = new ImageSaver(cameraEventsListener);
-            mImageSaver.setFrameCount(frameCount);
-//            final int[] burstcount = {0, 0, frameCount};
-            /*if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                mImageReaderRaw.discardFreeBuffers();
-            }*/
-            Log.d(TAG, "CaptureStarted!");
-
-            final long[] baseFrameNumber = {-1};
-            final int[] maxFrameCount = {frameCount};
-
-            cameraEventsListener.onCaptureStillPictureStarted("CaptureStarted!");
-            mMeasuredFrameCnt = 0;
-
-            cameraEventsListener.onBurstPrepared(null);
-            this.CaptureCallback = new CameraCaptureSession.CaptureCallback() {
-
-                @Override
-                public void onCaptureStarted(@NonNull CameraCaptureSession session,
-                                             @NonNull CaptureRequest request,
-                                             long timestamp,
-                                             long frameNumber) {
-
-                    if (baseFrameNumber[0] < 0) {
-                        baseFrameNumber[0] = frameNumber;
-                        Log.v("BurstCounter", "CaptureStarted with FirstFrameNumber:" + frameNumber);
-                    } else {
-                        Log.v("BurstCounter", "CaptureStarted:" + frameNumber);
-                    }
-                    cameraEventsListener.onFrameCaptureStarted(null);
-                    if (maxFrameCount[0] != -1) {
-                        Long exposure = request.get(CaptureRequest.SENSOR_EXPOSURE_TIME);
-                        PhotonCamera.getGyro().CaptureGyroBurst(timestamp, exposure == null ? 0 : exposure);
-                    }
-                }
-
-                @Override
-                public void onCaptureProgressed(@NonNull CameraCaptureSession session, @NonNull CaptureRequest request,
-                                                @NonNull CaptureResult partialResult) {
-                    int frameCount = (int) (partialResult.getFrameNumber() - baseFrameNumber[0]);
-                    Log.v("BurstCounter", "CaptureProgressed! FrameCount:" + frameCount);
-                    if (mCaptureResult == null) {
-                        mCaptureResult = partialResult;
-                    }
-                }
-
-                @Override
-                public void onCaptureCompleted(@NonNull CameraCaptureSession session,
-                                               @NonNull CaptureRequest request,
-                                               @NonNull TotalCaptureResult result) {
-
-                    int frameCount = (int) (result.getFrameNumber() - baseFrameNumber[0]);
-                    Log.v("BurstCounter", "CaptureCompleted! FrameCount:" + frameCount);
-                    Object time = result.get(CaptureResult.SENSOR_TIMESTAMP);
-                    Log.d(TAG, "Timestamp:" + time);
-                    if (paramController != null && paramController.WB != 0) {
-                        RggbChannelVector stillGains = result.get(CaptureResult.COLOR_CORRECTION_GAINS);
-                        ColorSpaceTransform stillTransform = result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM);
-                        Integer stillAwb = result.get(CaptureResult.CONTROL_AWB_MODE);
-                        Rational[] stillNeutralPoint = result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
-
-                        Log.d("WB_RESULT_DEBUG", "Still Picture HAL Result: AWB=" + stillAwb
-                                + " | GAINS=" + stillGains
-                                + " | TRANSFORM=" + stillTransform
-                                + " | NEUTRAL_POINT=" + Arrays.toString(stillNeutralPoint));
-                    }
-                    if (time != null) {
-                        // get exposure multiply ISO and exposure time
-                        Object isoKey = result.get(CaptureResult.SENSOR_SENSITIVITY);
-                        int iso = 100;
-                        if (isoKey != null) {
-                            iso = (int) isoKey;
-                        }
-                        Object timeKey = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
-                        double exposureTime = ExposureIndex.time2sec((long) timeKey);
-                        mExposures.put((long) time, exposureTime * iso);
-                    }
-                    cameraEventsListener.onFrameCaptureCompleted(
-                            new TimerFrameCountViewModel.FrameCntTime(frameCount, maxFrameCount[0], frametime));
-
-                    if (onUnlimited && !unlimitedStarted) {
-                        mImageSaver.processStart(mCameraCharacteristics, result, request, cameraRotation);
-                        unlimitedStarted = true;
-                    }
-                    // Per-frame results feed the RAW video frame metadata.
-                    if (onUnlimited) mImageSaver.videoCaptureResult(result);
-                    //if(frameCount == 0)
-                        mCaptureResult = result;
-                    if (maxFrameCount[0] != -1)
-                        PhotonCamera.getGyro().recordCaptureResult(result, mCameraCharacteristics);
-                }
-
-                @Override
-                public void onCaptureSequenceCompleted(@NonNull CameraCaptureSession session,
-                                                       int sequenceId,
-                                                       long lastFrameNumber) {
-
-                    int finalFrameCount = (int) (lastFrameNumber - baseFrameNumber[0]) + 1;
-                    Log.v("BurstCounter", "CaptureSequenceCompleted! FrameCount:" + finalFrameCount);
-                    Log.d("DefaultSaver", "CaptureSequenceCompleted! FrameCount:" + finalFrameCount);
-                    Log.v("BurstCounter", "CaptureSequenceCompleted! LastFrameNumber:" + lastFrameNumber);
-                    Log.d(TAG, "SequenceCompleted");
-                    mMeasuredFrameCnt = finalFrameCount;
-                    cameraEventsListener.onCaptureSequenceCompleted(null);
-                    mStillCapturePending = false;
-                    burst = false;
-                    CameraMode mode = PhotonCamera.getSettings().selectedMode;
-                    if (mode != CameraMode.UNLIMITED && mode != CameraMode.RAWVIDEO) {
-                        processExecutor.execute(() -> processStillBurst(finalFrameCount));                    }
                 }
             };
             //mCaptureSession.setRepeatingBurst(captures, CaptureCallback, null);
@@ -8520,9 +6509,6 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     }
     public void resumeCamera() {
         isCameraResumed = true;
-        // Settings toggles (e.g. disable-front-mirror) must take effect on
-        // return even when the camera session survived backgrounding.
-        try { updatePreviewMirror(); } catch (Throwable ignored) {}
         // Fresh start after backgrounding: drop any switch queued before pause.
         lensSwitchScheduler.cancel();
         cycleStartScheduled = false;
