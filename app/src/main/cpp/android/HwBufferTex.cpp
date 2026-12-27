@@ -215,7 +215,7 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
     // scratch below assumes the serial caller in KomputeBurst.collect()
     // (same contract as `unpacked`).
     const int nThreads = std::min(8, std::max(1, omp_get_num_procs()));
-    static std::vector<uint16_t> unpacked;
+    thread_local static std::vector<uint16_t> unpacked;
     unpacked.resize(pixels);
     if (fp16) {
         const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src);
@@ -230,6 +230,16 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
         const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src);
         std::memcpy(unpacked.data(), s16, pixels * sizeof(uint16_t));
     }
+    const int mw = w / 2, mh = h / 2;
+    const int px = phase & 1, py = (phase >> 1) & 1;
+    auto macroColor = [&](int mx, int my) {
+        int fx = (mx & 1) ^ px, fy = (my & 1) ^ py;
+        return (fx + fy == 1) ? 1 : (fx == 0 ? 0 : 2);
+    };
+    // Macro block-mean plane, filled by the prefilter pass below (fused:
+    // same 2x2 blocks, reads the just-replaced samples).
+    thread_local static std::vector<float> Mblk;
+    Mblk.resize(mw * mh);
     // Hot/dead-pixel prefilter within each 2x2 same-color block: replace a
     // sample deviating from the median of its 3 block neighbors by > 8 sigma
     // (sigma from intra-block diff MAD) with that median. Prevents single
@@ -263,6 +273,8 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
                     if (std::abs(float(*blk[i]) - med) > thresh)
                         *blk[i] = static_cast<uint16_t>(med + 0.5f);
                 }
+                Mblk[by * mw + bx] = 0.25f * (float(unpacked[p00]) + float(unpacked[p00 + 1]) +
+                                              float(unpacked[p00 + w]) + float(unpacked[p00 + w + 1]));
             }
         }
     }
@@ -270,22 +282,6 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
     // coarse RGB from macro block-mean planes bilinearly upsampled; detail =
     // per-sample residuals (quad - coarse) interpolated over each channel's
     // sample lattice. Output Bayer samples from the reconstructed RGB.
-    const int mw = w / 2, mh = h / 2;
-    const int px = phase & 1, py = (phase >> 1) & 1;
-    auto macroColor = [&](int mx, int my) {
-        int fx = (mx & 1) ^ px, fy = (my & 1) ^ py;
-        return (fx + fy == 1) ? 1 : (fx == 0 ? 0 : 2);
-    };
-    static std::vector<float> Mblk;
-    Mblk.resize(mw * mh);
-    #pragma omp parallel for schedule(static) num_threads(nThreads)
-    for (int my = 0; my < mh; my++) {
-        for (int mx = 0; mx < mw; mx++) {
-            int p00 = (2 * my) * w + 2 * mx;
-            Mblk[my * mw + mx] = 0.25f * (float(unpacked[p00]) + float(unpacked[p00 + 1]) +
-                                          float(unpacked[p00 + w]) + float(unpacked[p00 + w + 1]));
-        }
-    }
     const int gw = mw / 2, gh = mh / 2;
     // Separable axis tables: the per-axis index/weight pairs used by
     // upsampleSub/interpResid depend only on x (offset ox) or y (oy), never
@@ -346,7 +342,7 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
         float bot = at(iv + 1, iu) * (1 - fu) + at(iv + 1, iu + 1) * fu;
         return top * (1 - fv) + bot * fv;
     };
-    static std::vector<float> subR, subB, subG1, subG2;
+    thread_local static std::vector<float> subR, subB, subG1, subG2;
     subR.resize(gw * gh); subB.resize(gw * gh);
     subG1.resize(gw * gh); subG2.resize(gw * gh);
     #pragma omp parallel for schedule(static) num_threads(nThreads)
@@ -363,7 +359,7 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
     // three full-res planes is redundant. Static scratch is reused across
     // frames (every element is written before read), avoiding per-frame
     // mmap + zero-fill of ~800MB at 50MP.
-    static std::vector<float> coarseR, coarseG, coarseB, resid;
+    thread_local static std::vector<float> coarseR, coarseG, coarseB, resid;
     coarseR.resize(pixels); coarseG.resize(pixels);
     coarseB.resize(pixels); resid.resize(pixels);
     #pragma omp parallel for schedule(static) num_threads(nThreads)
