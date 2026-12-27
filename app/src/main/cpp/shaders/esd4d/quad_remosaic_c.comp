@@ -3,13 +3,14 @@
 #include "workgroup.glsl"
 // GPU port of the CPU remosaic final stage: interpolate residuals over each
 // channel's sample lattice, soft-clip detail (noise-sigma + local gradient
-// limit), add to coarse planes, write the Bayer mosaic (u16 words).
-// One thread per macro cell computes its 2x2 outputs.
-layout(std430,binding=0) readonly buffer CoarseR {uint coarseR[];};
+// limit), add to coarse values, write the Bayer mosaic (u16 words).
+// R/B coarse are recomputed from the Means lattice (no planes stored);
+// G coarse stays a plane for the clip gradient. One thread per macro
+// cell computes its 2x2 outputs.
+layout(std430,binding=0) readonly buffer Means {uint means[];};
 layout(std430,binding=1) readonly buffer CoarseG {uint coarseG[];};
-layout(std430,binding=2) readonly buffer CoarseB {uint coarseB[];};
-layout(std430,binding=3) readonly buffer Resid {uint resid[];};
-layout(std430,binding=4) buffer Output {uint outWords[];};
+layout(std430,binding=2) readonly buffer Resid {uint resid[];};
+layout(std430,binding=3) buffer Output {uint outWords[];};
 layout(push_constant) uniform Params {
     ivec2 rawSize;
     ivec2 phaseXY;
@@ -17,21 +18,34 @@ layout(push_constant) uniform Params {
     float residSigma;
 };
 
-float halfR(int idx) {
-    uint hw = (coarseR[idx >> 1] >> (16u * uint(idx & 1))) & 0xFFFFu;
-    return unpackHalf2x16(hw).x;
-}
 float halfG(int idx) {
     uint hw = (coarseG[idx >> 1] >> (16u * uint(idx & 1))) & 0xFFFFu;
-    return unpackHalf2x16(hw).x;
-}
-float halfB(int idx) {
-    uint hw = (coarseB[idx >> 1] >> (16u * uint(idx & 1))) & 0xFFFFu;
     return unpackHalf2x16(hw).x;
 }
 float halfResid(int idx) {
     uint hw = (resid[idx >> 1] >> (16u * uint(idx & 1))) & 0xFFFFu;
     return unpackHalf2x16(hw).x;
+}
+
+float meanAt(int x, int y) {
+    ivec2 m = rawSize / 2;
+    int mx = clamp(x, 0, m.x - 1);
+    int my = clamp(y, 0, m.y - 1);
+    return unpackHalf2x16(means[my * m.x + mx]).x;
+}
+
+// Bilinear upsample of one channel's mean sublattice (B parity).
+float upsampleSub(int ox, int oy, vec2 pos) {
+    ivec2 g = rawSize / 4;
+    float u = (pos.x - (float(ox) * 2.0 + 0.5)) * 0.25;
+    float v = (pos.y - (float(oy) * 2.0 + 0.5)) * 0.25;
+    int iu = clamp(int(floor(u)), 0, max(g.x - 2, 0));
+    int iv = clamp(int(floor(v)), 0, max(g.y - 2, 0));
+    float fu = clamp(u - float(iu), 0.0, 1.0);
+    float fv = clamp(v - float(iv), 0.0, 1.0);
+    float top = meanAt(2 * iu + ox, 2 * iv + oy) * (1.0 - fu) + meanAt(2 * iu + ox + 2, 2 * iv + oy) * fu;
+    float bot = meanAt(2 * iu + ox, 2 * iv + oy + 2) * (1.0 - fu) + meanAt(2 * iu + ox + 2, 2 * iv + oy + 2) * fu;
+    return top * (1.0 - fv) + bot * fv;
 }
 
 float sampleCoord(float t, int o) {
@@ -94,9 +108,9 @@ void main() {
             int ch = macroColor(pos2.x, pos2.y);
             float v;
             if (ch == 0) {
-                v = halfR(idx) + clipDetail(gains.x * interpResid(px, py, pos), pos2);
+                v = upsampleSub(px, py, pos) + clipDetail(gains.x * interpResid(px, py, pos), pos2);
             } else if (ch == 2) {
-                v = halfB(idx) + clipDetail(gains.z * interpResid(px ^ 1, py ^ 1, pos), pos2);
+                v = upsampleSub(px ^ 1, py ^ 1, pos) + clipDetail(gains.z * interpResid(px ^ 1, py ^ 1, pos), pos2);
             } else {
                 v = halfG(idx) + clipDetail(gains.y * 0.5 * (interpResid(px ^ 1, py, pos) + interpResid(px, py ^ 1, pos)), pos2);
             }

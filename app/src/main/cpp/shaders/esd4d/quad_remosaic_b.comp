@@ -4,14 +4,13 @@
 // GPU port of the CPU remosaic middle stage: coarse planes (bilinear
 // upsample of the macro block-mean lattice) + per-sample residuals,
 // stored as fp16 planes. One dispatch computes the three coarse
-// values in-register and writes all four planes (resid included).
-// One thread per macro cell.
+// values in-register, writes only the CoarseG plane + residuals
+// (stage C recomputes R/B coarse from Means; G stays a plane because
+// C's soft-clip gradient reads its neighbours). One thread per macro.
 layout(std430,binding=0) readonly buffer Means {uint means[];};
 layout(std430,binding=1) readonly buffer Unpacked {uint unpackedWords[];};
-layout(std430,binding=2) buffer CoarseR {uint coarseR[];};
-layout(std430,binding=3) buffer CoarseG {uint coarseG[];};
-layout(std430,binding=4) buffer CoarseB {uint coarseB[];};
-layout(std430,binding=5) buffer Resid {uint resid[];};
+layout(std430,binding=2) buffer CoarseG {uint coarseG[];};
+layout(std430,binding=3) buffer Resid {uint resid[];};
 layout(push_constant) uniform Params {
     ivec2 rawSize;
     ivec2 phaseXY;
@@ -47,20 +46,10 @@ int macroColor(int mx, int my) {
     return (fx + fy == 1) ? 1 : (fx == 0 ? 0 : 2);
 }
 
-void storeR(int idx, float v) {
-    uint hw = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
-    if ((idx & 1) == 0) coarseR[idx >> 1] = (coarseR[idx >> 1] & 0xFFFF0000u) | hw;
-    else coarseR[idx >> 1] = (coarseR[idx >> 1] & 0x0000FFFFu) | (hw << 16);
-}
 void storeG(int idx, float v) {
     uint hw = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
     if ((idx & 1) == 0) coarseG[idx >> 1] = (coarseG[idx >> 1] & 0xFFFF0000u) | hw;
     else coarseG[idx >> 1] = (coarseG[idx >> 1] & 0x0000FFFFu) | (hw << 16);
-}
-void storeB(int idx, float v) {
-    uint hw = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
-    if ((idx & 1) == 0) coarseB[idx >> 1] = (coarseB[idx >> 1] & 0xFFFF0000u) | hw;
-    else coarseB[idx >> 1] = (coarseB[idx >> 1] & 0x0000FFFFu) | (hw << 16);
 }
 void storeResid(int idx, float v) {
     uint hw = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
@@ -81,9 +70,7 @@ void main() {
             float cR = upsampleSub(px, py, pos);
             float cB = upsampleSub(px ^ 1, py ^ 1, pos);
             float cG = 0.5 * (upsampleSub(px ^ 1, py, pos) + upsampleSub(px, py ^ 1, pos));
-            storeR(idx, cR);
             storeG(idx, cG);
-            storeB(idx, cB);
             int ch = macroColor(p.x, p.y);
             float c0 = ch == 0 ? cR : (ch == 1 ? cG : cB);
             storeResid(idx, float(unpackedAt(idx)) - c0);
