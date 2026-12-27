@@ -10,6 +10,8 @@
 #include <dlfcn.h>
 #include "../packedRaw.hpp"
 #include <vector>
+#include <memory>
+#include <mutex>
 #include <cstring>
 #include <cmath>
 #include <omp.h>
@@ -201,6 +203,37 @@ static inline float halfToFloatH(uint16_t h) {
     return v;
 }
 
+// Per-call scratch for nativeRemosaicQuad, pooled and reused across calls.
+// Plain statics were shared by all callers (unsafe once collect() remosaics
+// frames in parallel); thread_local is WRONG here because OpenMP workers
+// would each see their own empty instance. A checked-out instance is
+// shared by the caller's OpenMP team via reference capture.
+struct RemosaicScratch {
+    std::vector<uint16_t> unpacked;
+    std::vector<float> Mblk, subR, subB, subG1, subG2, coarseR, coarseG, coarseB, resid;
+};
+static std::mutex gRemosaicScratchMutex;
+static std::vector<std::unique_ptr<RemosaicScratch>> gRemosaicScratchPool;
+struct RemosaicScratchGuard {
+    RemosaicScratch* s = nullptr;
+    RemosaicScratchGuard() {
+        std::lock_guard<std::mutex> lock(gRemosaicScratchMutex);
+        if (!gRemosaicScratchPool.empty()) {
+            s = gRemosaicScratchPool.back().release();
+            gRemosaicScratchPool.pop_back();
+        } else {
+            s = new RemosaicScratch();
+        }
+    }
+    ~RemosaicScratchGuard() {
+        if (!s) return;
+        std::lock_guard<std::mutex> lock(gRemosaicScratchMutex);
+        gRemosaicScratchPool.emplace_back(s);
+    }
+    RemosaicScratchGuard(const RemosaicScratchGuard&) = delete;
+    RemosaicScratchGuard& operator=(const RemosaicScratchGuard&) = delete;
+};
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemosaicQuad(
         JNIEnv* env, jclass /*clazz*/, jobject inBuffer, jint bits, jboolean fp16,
@@ -215,7 +248,9 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
     // scratch below assumes the serial caller in KomputeBurst.collect()
     // (same contract as `unpacked`).
     const int nThreads = std::min(8, std::max(1, omp_get_num_procs()));
-    thread_local static std::vector<uint16_t> unpacked;
+    RemosaicScratchGuard scratchGuard;
+    RemosaicScratch& scratch = *scratchGuard.s;
+    auto& unpacked = scratch.unpacked;
     unpacked.resize(pixels);
     if (fp16) {
         const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src);
@@ -238,7 +273,7 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
     };
     // Macro block-mean plane, filled by the prefilter pass below (fused:
     // same 2x2 blocks, reads the just-replaced samples).
-    thread_local static std::vector<float> Mblk;
+    auto& Mblk = scratch.Mblk;
     Mblk.resize(mw * mh);
     // Hot/dead-pixel prefilter within each 2x2 same-color block: replace a
     // sample deviating from the median of its 3 block neighbors by > 8 sigma
@@ -342,7 +377,10 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
         float bot = at(iv + 1, iu) * (1 - fu) + at(iv + 1, iu + 1) * fu;
         return top * (1 - fv) + bot * fv;
     };
-    thread_local static std::vector<float> subR, subB, subG1, subG2;
+    auto& subR = scratch.subR;
+    auto& subB = scratch.subB;
+    auto& subG1 = scratch.subG1;
+    auto& subG2 = scratch.subG2;
     subR.resize(gw * gh); subB.resize(gw * gh);
     subG1.resize(gw * gh); subG2.resize(gw * gh);
     #pragma omp parallel for schedule(static) num_threads(nThreads)
@@ -359,7 +397,10 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
     // three full-res planes is redundant. Static scratch is reused across
     // frames (every element is written before read), avoiding per-frame
     // mmap + zero-fill of ~800MB at 50MP.
-    thread_local static std::vector<float> coarseR, coarseG, coarseB, resid;
+    auto& coarseR = scratch.coarseR;
+    auto& coarseG = scratch.coarseG;
+    auto& coarseB = scratch.coarseB;
+    auto& resid = scratch.resid;
     coarseR.resize(pixels); coarseG.resize(pixels);
     coarseB.resize(pixels); resid.resize(pixels);
     #pragma omp parallel for schedule(static) num_threads(nThreads)
