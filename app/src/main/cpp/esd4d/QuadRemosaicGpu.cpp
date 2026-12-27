@@ -104,7 +104,7 @@ float residSigmaOf(const uint32_t* words, int w, int h) {
 // tensors is not retained at app level. All access under remosaicMutex().
 struct TensorCache {
     size_t inWords = 0, planeWords = 0, meanWords = 0;
-    std::shared_ptr<kp::TensorT<uint32_t>> input, unpacked, means, coarseR, coarseG, coarseB, resid, outT;
+    std::shared_ptr<kp::TensorT<uint32_t>> input, unpacked, means, coarseG, resid, outT;
 };
 TensorCache& tensorCache() {
     static TensorCache cache;
@@ -140,9 +140,7 @@ bool remosaicQuadGpu(gpu::ComputeContext& context, const uint8_t* src, size_t sr
         std::memcpy(input->data(), src, srcBytes);
         if (tcache.planeWords != pixels / 2) {
             tcache.unpacked = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
-            tcache.coarseR = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
             tcache.coarseG = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
-            tcache.coarseB = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
             tcache.resid = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
             tcache.outT = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
             tcache.planeWords = pixels / 2;
@@ -153,9 +151,7 @@ bool remosaicQuadGpu(gpu::ComputeContext& context, const uint8_t* src, size_t sr
         }
         auto unpacked = tcache.unpacked;
         auto means = tcache.means;
-        auto coarseR = tcache.coarseR;
         auto coarseG = tcache.coarseG;
-        auto coarseB = tcache.coarseB;
         auto resid = tcache.resid;
         auto outT = tcache.outT;
         static TensorPass passA, passB, passC;
@@ -182,10 +178,9 @@ bool remosaicQuadGpu(gpu::ComputeContext& context, const uint8_t* src, size_t sr
             prog.setVar(ShaderB::rawSize, {w, h});
             prog.setVar(ShaderB::phaseXY, phaseXY);
             prog.bindInputs(ShaderB::Means(means), ShaderB::Unpacked(unpacked))
-                .writeTo(ShaderB::CoarseR(coarseR), ShaderB::CoarseG(coarseG),
-                         ShaderB::CoarseB(coarseB), ShaderB::Resid(resid));
+                .writeTo(ShaderB::CoarseG(coarseG), ShaderB::Resid(resid));
         }
-        seq->record<kp::OpMemoryBarrier>(Buffers{coarseR, coarseG, coarseB, resid},
+        seq->record<kp::OpMemoryBarrier>(Buffers{coarseG, resid},
                                          Access::eShaderWrite, Access::eShaderRead,
                                          Stage::eComputeShader, Stage::eHost)->eval();
         const float residSigma = residSigmaOf(resid->data(), w, h);
@@ -197,8 +192,7 @@ bool remosaicQuadGpu(gpu::ComputeContext& context, const uint8_t* src, size_t sr
             prog.setVar(ShaderC::phaseXY, {phase & 1, (phase >> 1) & 1});
             prog.setVar(ShaderC::gains, {gainR, gainG, gainB});
             prog.setVar(ShaderC::residSigma, residSigma);
-            prog.bindInputs(ShaderC::CoarseR(coarseR), ShaderC::CoarseG(coarseG), ShaderC::CoarseB(coarseB),
-                            ShaderC::Resid(resid))
+            prog.bindInputs(ShaderC::Means(means), ShaderC::CoarseG(coarseG), ShaderC::Resid(resid))
                 .writeTo(ShaderC::Output(outT));
         }
         seq2->record<kp::OpMemoryBarrier>(Buffers{outT}, Access::eShaderWrite, Access::eHostRead,
