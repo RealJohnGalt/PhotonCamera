@@ -176,44 +176,14 @@ bool remosaicQuadGpu(gpu::ComputeContext& context, const uint8_t* src, size_t sr
         {
             using ShaderB = shaders::quad_remosaic_b;
             const std::array<int, 2> phaseXY{phase & 1, (phase >> 1) & 1};
-            for (uint32_t mode = 0; mode < 3; mode++) {
-                auto prog = passB.useProgram(gpu, *seq, assets::quad_remosaic_b, mw, mh);
-                prog.setVar(ShaderB::rawSize, {w, h});
-                prog.setVar(ShaderB::phaseXY, phaseXY);
-                prog.setVar(ShaderB::planeMode, mode);
-                // Every port bound exactly once: inputs are the planes other
-                // than this pass's output.
-                if (mode == 0) {
-                    prog.bindInputs(ShaderB::Means(means), ShaderB::Unpacked(unpacked),
-                                    ShaderB::CoarseG(coarseG), ShaderB::CoarseB(coarseB),
-                                    ShaderB::Resid(resid))
-                        .writeTo(ShaderB::CoarseR(coarseR));
-                } else if (mode == 1) {
-                    prog.bindInputs(ShaderB::Means(means), ShaderB::Unpacked(unpacked),
-                                    ShaderB::CoarseR(coarseR), ShaderB::CoarseB(coarseB),
-                                    ShaderB::Resid(resid))
-                        .writeTo(ShaderB::CoarseG(coarseG));
-                } else if (mode == 2) {
-                    prog.bindInputs(ShaderB::Means(means), ShaderB::Unpacked(unpacked),
-                                    ShaderB::CoarseR(coarseR), ShaderB::CoarseG(coarseG),
-                                    ShaderB::Resid(resid))
-                        .writeTo(ShaderB::CoarseB(coarseB));
-                }
-            }
-            // Resid mode reads the coarse planes written above.
-            seq->record<kp::OpMemoryBarrier>(Buffers{coarseR, coarseG, coarseB},
-                                             Access::eShaderWrite, Access::eShaderRead,
-                                             Stage::eComputeShader, Stage::eComputeShader);
-            {
-                auto prog = passB.useProgram(gpu, *seq, assets::quad_remosaic_b, mw, mh);
-                prog.setVar(ShaderB::rawSize, {w, h});
-                prog.setVar(ShaderB::phaseXY, phaseXY);
-                prog.setVar(ShaderB::planeMode, 3u);
-                prog.bindInputs(ShaderB::Means(means), ShaderB::Unpacked(unpacked),
-                                ShaderB::CoarseR(coarseR), ShaderB::CoarseG(coarseG),
-                                ShaderB::CoarseB(coarseB))
-                    .writeTo(ShaderB::Resid(resid));
-            }
+            // Single dispatch writes all four planes (multi-output
+            // TensorPass); resid uses the in-register coarse values.
+            auto prog = passB.useProgram(gpu, *seq, assets::quad_remosaic_b, mw, mh);
+            prog.setVar(ShaderB::rawSize, {w, h});
+            prog.setVar(ShaderB::phaseXY, phaseXY);
+            prog.bindInputs(ShaderB::Means(means), ShaderB::Unpacked(unpacked))
+                .writeTo(ShaderB::CoarseR(coarseR), ShaderB::CoarseG(coarseG),
+                         ShaderB::CoarseB(coarseB), ShaderB::Resid(resid));
         }
         seq->record<kp::OpMemoryBarrier>(Buffers{coarseR, coarseG, coarseB, resid},
                                          Access::eShaderWrite, Access::eShaderRead,
