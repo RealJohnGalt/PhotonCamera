@@ -403,6 +403,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     // retries burn their budget blindly (device can stay vanished for
     // seconds after close, outlasting the whole poll ladder).
     private volatile boolean mCameraWanted = false;
+    private volatile long mLastRecoveryKickMs = 0;
     /**
      * True only while the camera fragment is foregrounded (between
      * {@link #resumeCamera()} and the next {@link #closeCamera()}). Open
@@ -815,7 +816,12 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             runOnMain(() -> runLensSwitchCycle(superseding));
             return;
         }
-        disconnectRecoveries.set(0);
+        // NOTE: disconnectRecoveries intentionally NOT reset here. A device
+        // that opens then immediately errors (provider flap after close)
+        // would otherwise regenerate its full recovery budget forever and
+        // storm close/open cycles that keep the provider wedged. The
+        // budget resets on successful preview configure only (plus the
+        // pause/resume lifecycle resets).
         mCameraDevice = cameraDevice;
         mImageSaver = new ImageSaver(cameraEventsListener);
         createCameraPreviewSession(false);
@@ -1987,8 +1993,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 lensSwitchScheduler.cancel();
                 return;
             }
+            long closeStartMs = SystemClock.elapsedRealtime();
             closeCameraResourcesLocked();
             stopBackgroundThread();
+            Log.d(TAG, "runLensSwitchCycle(): close phase took "
+                    + (SystemClock.elapsedRealtime() - closeStartMs) + "ms");
             lastCameraCloseMs = SystemClock.elapsedRealtime();
             cameraEventsListener.onCameraRestarted();
         } catch (Exception e) {
@@ -2329,6 +2338,14 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         } catch (Exception ignored) {
             return;
         }
+        // Availability flaps while the provider restarts (device listed
+        // available before it is actually openable): debounced, budgeted
+        // kicks only — an unguarded kick per flap storms close/open cycles
+        // that keep the provider wedged.
+        long now = SystemClock.elapsedRealtime();
+        if (now - mLastRecoveryKickMs < 3000) return;
+        if (disconnectRecoveries.get() > MAX_DEVICE_RECOVERIES) return;
+        mLastRecoveryKickMs = now;
         Log.d(TAG, "onCameraAvailable(" + cameraId + "): kicking recovery cycle");
         enqueueLensSwitch(cameraId, true);
     }
