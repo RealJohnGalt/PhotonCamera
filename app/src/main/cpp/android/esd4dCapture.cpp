@@ -134,6 +134,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_particlesdevs_photoncamera_processing
             if (bits == 10) {
                 // Zero-copy: borrow the caller's buffer. Java keeps it alive
                 // until the burst has been processed (merge() finally-close).
+                frame.packedBits = bits;
                 frame.packedSpan = data;
                 frame.packedSpanBytes = bytes;
             } else {

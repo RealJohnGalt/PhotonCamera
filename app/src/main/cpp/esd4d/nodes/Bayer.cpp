@@ -3,6 +3,7 @@
 //
 
 #include "Bayer.hpp"
+#include <android/log.h>
 #include "RawTasks.hpp"
 #include "halfConvert.h"
 #include "normalizeRaw.hpp"
@@ -176,8 +177,13 @@ Geometry geometryFor(const Sensor& s) {
 std::size_t checkedPackedSamples(const Sensor& s, const std::uint8_t* data, std::size_t bytes, unsigned bits) {
     geometryFor(s);
     const auto count = std::size_t(s.width) * s.height;
-    if (bits < 1 || bits > 16 || !data || bytes < (std::uint64_t(count) * bits + 7) / 8)
+    if (bits < 1 || bits > 16 || !data || bytes < (std::uint64_t(count) * bits + 7) / 8) {
+        __android_log_print(ANDROID_LOG_ERROR, "ESD4D",
+            "checkedPackedSamples reject: sensor=%dx%d bits=%u bytes=%zu data=%p need=%llu",
+            s.width, s.height, bits, bytes, (const void*)data,
+            (unsigned long long)((std::uint64_t(count) * bits + 7) / 8));
         throw std::invalid_argument("Invalid packed RAW plane");
+    }
     return count;
 }
 
