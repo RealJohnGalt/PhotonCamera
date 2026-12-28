@@ -391,6 +391,14 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     public void onDrawFrame(GL10 unused) {
         if (!mGLInit)
             return;
+        {
+            long nowNs = System.nanoTime();
+            if (mVfLastDrawNs > 0) {
+                mVfIntervalAccumNs += nowNs - mVfLastDrawNs;
+                mVfIntervalCount++;
+            }
+            mVfLastDrawNs = nowNs;
+        }
         // Hard bound on snapshot hold: a stuck animator must never pin the
         // frozen layer over the live finder (embossed ghost layer).
         if ((mSnapshotAlpha > 0.5f && System.currentTimeMillis() - mSnapshotSetMs > 900)
@@ -552,9 +560,17 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         if (hwRendered && mLastHwPassNs > 0) {
             mPerfAccumNs += mLastHwPassNs + pyrNs + blurNs;
             if (++mPerfCount >= 30) {
-                adaptRenderScale((mPerfAccumNs / 1e6) / mPerfCount);
+                double cpuAvgMs = (mPerfAccumNs / 1e6) / mPerfCount;
+                mVfIntervalAvgMs = mVfIntervalCount > 0
+                        ? mVfIntervalAccumNs / (double) mVfIntervalCount / 1e6 : 0;
+                // Feed/GPU-bound slowdown the CPU signal cannot see: force
+                // the slow path when frames actually arrive slowly.
+                double effectiveAvgMs = mVfIntervalAvgMs > 26.0 ? 23.0 : cpuAvgMs;
+                adaptRenderScale(effectiveAvgMs);
                 mPerfAccumNs = 0;
                 mPerfCount = 0;
+                mVfIntervalAccumNs = 0;
+                mVfIntervalCount = 0;
             }
         }
 
@@ -1166,6 +1182,11 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private int mRawHwTexFmt = -1;
     private long mPerfAccumNs;
     private int mPerfCount;
+    // Governor frame-interval signal: CPU submission time alone misses
+    // GPU/feed-bound slowdowns (quad measured 28ms intervals at ~1ms CPU).
+    private long mVfLastDrawNs, mVfIntervalAccumNs;
+    private int mVfIntervalCount;
+    private double mVfIntervalAvgMs;
     private int mShadingTex;
     private volatile float[] mPendingShading;
     private volatile int mPendingShadingCols, mPendingShadingRows;
@@ -2572,7 +2593,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
                 // (half-res start) before giving up more finder resolution.
                 if (mRawHwRenderScale <= 0.75f) mLlfHalfStart = true;
             }
-        } else if (avgMs < 11.0) {
+        } else if (avgMs < 11.0 && mVfIntervalAvgMs < 22.0) {
             mRawHwSlowWindows = 0;
             if (++mRawHwFastWindows >= 10 && mRawHwRenderScale < ceil) {
                 mRawHwRenderScale = Math.min(ceil, mRawHwRenderScale * 1.25f);
