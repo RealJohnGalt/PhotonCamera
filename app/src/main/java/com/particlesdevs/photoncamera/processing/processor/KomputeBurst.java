@@ -165,11 +165,7 @@ public final class KomputeBurst {
         boolean quad = Parameters.isQuadSensorMode(params.effectiveSensorMode);
         // Parallel remosaic pre-pass for multi-frame quad bursts (see
         // remosaicFramesParallel): null when not applicable.
-        // Packed12 frames (arrival-packed binned quad) are rejected by the
-        // GPU remosaic (bits=10 only), so route them straight to the
-        // parallel CPU pre-pass instead of a serial GPU attempt + fallback.
-        java.nio.ByteBuffer[] preRem = (quad && (sGpuRemosaicState < 0 || ref.packedBits == 12))
-                ? remosaicFramesParallel(ref) : null;
+        java.nio.ByteBuffer[] preRem = (quad && sGpuRemosaicState < 0) ? remosaicFramesParallel(ref) : null;
         // Pipelined GPU remosaic: a producer thread remosaics frame i+1
         // while this thread add()s frame i (the JNI remosaic is
         // synchronous, so without this the two costs serialize). GPU
