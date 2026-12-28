@@ -205,6 +205,9 @@ SdrReadback renderPostReadback(gpu::ComputeContext& context, Size image, const u
         }
     }
     if (p.timings) p.timings->mark("finalSubmitAndReadback");
+    // The gainMap output readback is deferred (see finishGather); drain
+    // every outstanding chunk before timestamps and host data are read.
+    s.awaitChunks();
     stamps.collect();
     return {oriented, std::shared_ptr<const uint32_t>(host, host->data()), p.tenBitOutput};
 }

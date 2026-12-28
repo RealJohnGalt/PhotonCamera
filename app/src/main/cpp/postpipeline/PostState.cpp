@@ -166,7 +166,13 @@ void PostState::finishGather(const HistogramSamples& samples) {
                                          Access::eHostRead, Stage::eTransfer, Stage::eHost);
     if (samples.source == HistogramSource::gainMap) {
         // The base uses every pixel. Copy it once, alongside scene samples, and retain it for delivery.
-        outputReadback = readbackSdr(displayOutput, false);
+        // Deferred: RenderGainMap (the next node) records while this copy
+        // executes; run() awaits all chunks before the host data is read.
+        auto hostOut = gpu.tensorT<uint32_t>(size_t(displayOutput.size.x) * displayOutput.size.y,
+                                             MemoryType::eHostRead);
+        sequence->record(std::make_shared<CopyTextureToHost>(displayOutput.memory, hostOut));
+        outputReadback = std::move(hostOut);
+        submitDeferred();
     } else {
         submitBatch(false);
     }
