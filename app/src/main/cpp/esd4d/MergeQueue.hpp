@@ -74,6 +74,11 @@ class MergeQueue {
     void finishPhased(float sensorS, float sensorO, CaptureTimings* wall, CaptureTimings* device);
     std::vector<float> effectiveCounts();
     PackedStaging readAccumulator(CaptureTimings* timings = nullptr);
+    // Fused post handoff: select (and if needed pack-convert) the final
+    // accumulator image without host readback; the returned image must
+    // not be touched by the queue afterwards.
+    MergeImage takeAccumulatorImage(CaptureTimings* timings = nullptr);
+    MergeImage kernelMapImage() const { return kernelMap; }
     std::array<PackedStaging, 3> inspect(const Recording&);
     std::vector<std::uint16_t> normalizedBayer(CaptureTimings*, std::vector<std::uint16_t> output = {});
     void normalizedBayerInto(CaptureTimings*, std::uint16_t* dst);
@@ -108,6 +113,7 @@ class MergeQueue {
     // The reference already contributes one long exposure.
     std::uint32_t longCount = 2, shortCount = 1;
 
+    MergeImage selectAccumulator(kp::Sequence& sequence, CaptureTimings* timings);
     std::uint32_t* inputData(CaptureTimings* = nullptr);
     void uploadMotion(kp::Sequence&, Slot&, const Warp&);
     MergeImage recordInputUpload(kp::Sequence&, Slot&, const Warp*);

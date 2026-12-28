@@ -5,6 +5,7 @@
 #include "framework/kompute/GpuTimings.hpp"
 #include "PostGraph.hpp"
 #include "Burst.hpp"
+#include "unpack_bayer.hpp"
 #include <algorithm>
 #include <cmath>
 
@@ -121,7 +122,7 @@ SdrReadback renderPostReadback(gpu::ComputeContext& context, Size image, const u
     const auto linearSettings = p.linearSettings();
     const bool rgbInput = linearSettings.demosaicing == Demosaicing::mergedRgb;
     const size_t channels = rgbInput ? 3 : 1;
-    if (!merged || sampleCount % channels) throw std::invalid_argument("Incomplete post pixel");
+    if ((!merged && !p.fusedInput) || sampleCount % channels) throw std::invalid_argument("Incomplete post pixel");
     const auto window = validateInput(image, sampleCount / channels, linearSettings);
     Size capture = image;
     Size offset = p.bayer.offset;
@@ -148,7 +149,9 @@ SdrReadback renderPostReadback(gpu::ComputeContext& context, Size image, const u
     validateSdrOutput(limits, oriented);
 
     const CaptureStages captureStages{p, work, cropped, ultraHdrGainMap, gainMapScale};
-    auto freshKernelMap = preparePostKernelMap(context, image, merged, linearSettings, captureStages);
+    // Fused handoff supplies the merge kernel map on GPU; no fresh inference.
+    auto freshKernelMap = p.fusedKernelMap ? RgbaImage{}
+                                            : preparePostKernelMap(context, image, merged, linearSettings, captureStages);
 
     // Time only the post graph: its allocations, dispatches and output readback.
     if (p.timings) p.timings->start();
@@ -169,6 +172,10 @@ SdrReadback renderPostReadback(gpu::ComputeContext& context, Size image, const u
     s.freshKernelOrigin = {-offset.x, -offset.y};
     s.kernelOrigin = {shiftX - offset.x, shiftY - offset.y};
     s.kernelSigma = p.kernelSigma;
+    if (p.fusedKernelMap) {
+        auto* km = static_cast<kp::Image*>(p.fusedKernelMap.get());
+        s.kernelTexture = {p.fusedKernelMap, {int(km->getX()), int(km->getY())}};
+    }
     s.rgb = s.destination = s.rgba(image);
     if (rgbInput) {
         std::vector<uint32_t> input(sampleCount / 3 * 2);
@@ -177,6 +184,23 @@ SdrReadback renderPostReadback(gpu::ComputeContext& context, Size image, const u
             input[2 * i + 1] = merged[3 * i + 2] | 0x3c000000u;
         }
         s.rgb = {s.uploadHalf(input.data(), image, 4), image};
+    } else if (p.fusedInput) {
+        // Fused handoff: unpack packed quads on GPU instead of uploading
+        // the host-materialized merged Bayer.
+        Plane<Format::rgba16f> fusedPlane{
+            std::static_pointer_cast<kp::Image>(p.fusedInput),
+            {p.fusedHalfWidth + p.fusedShiftX, p.fusedHalfHeight + p.fusedShiftY}};
+        auto unpacked = Plane<Format::r16f>{
+            std::static_pointer_cast<kp::Image>(gpu::pooledHalfImage(gpu, image.x, image.y, 1)), image};
+        auto prog = s.passes.useProgram<shaders::unpack_bayer>(image);
+        prog.setVar(shaders::unpack_bayer::uHalfSize, Size{p.fusedHalfWidth, p.fusedHalfHeight});
+        prog.setVar(shaders::unpack_bayer::uShift, Size{p.fusedShiftX, p.fusedShiftY});
+        prog.bindInputs(shaders::unpack_bayer::PackedBayer(fusedPlane))
+            .writeTo(shaders::unpack_bayer::OutputImage(unpacked));
+        s.sequence->record<kp::OpMemoryBarrier>(Resources{unpacked.memory},
+            vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eShaderRead,
+            vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eComputeShader);
+        s.mergedBayer = unpacked;
     } else {
         s.mergedBayer = {s.uploadHalf(merged, image, 1), image};
     }

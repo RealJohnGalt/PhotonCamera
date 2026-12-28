@@ -368,10 +368,16 @@ public class HdrxProcessor extends ProcessorBase {
         //WrapperAl.packImages();
         Log.d(TAG, "Packed");
         Log.d(TAG, "Stage[frame-select] elapsed:" + (System.currentTimeMillis() - frameSelectT) + " ms");
+        int saveMode = ImageFormatConfig.resolve(saveRAW, PhotonCamera.getSettings().isHeicSave());
+        boolean useHeic = ImageFormatConfig.usesHeic(saveMode);
         KomputeBurst nativeBurst = null;
         if (images.size() > 1) {
             long mergeStartNs = SystemClock.elapsedRealtimeNanos();
-            nativeBurst = KomputeBurst.merge(images, processingParameters);
+            // Fused merge->post handoff; skipHost only when no RAW save
+            // needs the host Bayer buffer. Falls back internally to the
+            // host merge when unavailable.
+            nativeBurst = KomputeBurst.mergeFused(images, processingParameters,
+                    !ImageFormatConfig.savesRaw(saveMode));
             output = nativeBurst.bayer;
             processingParameters.mergeTimeNs = SystemClock.elapsedRealtimeNanos() - mergeStartNs;
             Log.d(TAG, "Vulkan ESD4D merged " + images.size()
@@ -410,8 +416,6 @@ public class HdrxProcessor extends ProcessorBase {
             images.get(0).buffer = null;
         }
         Log.d(TAG, "HDRX Alignment elapsed:" + (SystemClock.elapsedRealtime() - processingStartMs) + " ms");
-        int saveMode = ImageFormatConfig.resolve(saveRAW, PhotonCamera.getSettings().isHeicSave());
-        boolean useHeic = ImageFormatConfig.usesHeic(saveMode);
         if (useHeic && !HeicSupport.isHeicEncodeSupported()) {
             Log.e(TAG, "HEIC save mode on unsupported device; JPEG fallback");
             useHeic = false;
@@ -447,22 +451,41 @@ public class HdrxProcessor extends ProcessorBase {
             // uint16 buffer is normalized here with the sensor levels.
             // Startup owns Vulkan compilation. Keep its wait outside the post-processing metric.
             PhotonCamera.awaitVulkanPipelines();
-            if (!outputF16) {
-                ByteBuffer f16 = Allocator.createF16(output, width, height,
-                        processingParameters.whiteLevel, processingParameters.blackLevel);
-                Allocator.free(output);
-                output = f16;
-            }
-
-            if (nativeBurst != null) nativeBurst.handOffKernels(pipeline);
-
             long postStartNs = System.nanoTime();
-            pipeline.runCapture(output, processingParameters, rendered);
+            boolean fusedOk = false;
+            if (nativeBurst != null && nativeBurst.fusedHandle != 0) {
+                try {
+                    pipeline.runCaptureFused(nativeBurst.fusedHandle, processingParameters, rendered);
+                    fusedOk = true;
+                } catch (Exception e) {
+                    Log.w(TAG, "Fused post failed, retrying two-step", e);
+                    nativeBurst.releaseFusedHandle();
+                    nativeBurst.mergeHostRetry();
+                    output = nativeBurst.bayer;
+                    outputF16 = nativeBurst.outputIsF16;
+                } finally {
+                    nativeBurst.releaseFusedHandle();
+                }
+            }
+            if (!fusedOk) {
+                if (!outputF16) {
+                    ByteBuffer f16 = Allocator.createF16(output, width, height,
+                            processingParameters.whiteLevel, processingParameters.blackLevel);
+                    Allocator.free(output);
+                    output = f16;
+                }
+                if (nativeBurst != null) nativeBurst.handOffKernels(pipeline);
+                pipeline.runCapture(output, processingParameters, rendered);
+            }
             Allocator.logStage(TAG, "post-render");
             Allocator.logProc(TAG, "post-render");
         } finally {
             if (output != null) Allocator.free(output);
-            if (nativeBurst != null) nativeBurst.releaseKernels();
+            if (nativeBurst != null) {
+                nativeBurst.releaseFusedHandle();
+                nativeBurst.releaseKernels();
+                nativeBurst.closeFrames();
+            }
         }
         Allocator.logStage(TAG, "post-raw-free");
         Allocator.logProc(TAG, "post-raw-free");

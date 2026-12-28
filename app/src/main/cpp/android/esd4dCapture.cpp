@@ -178,9 +178,10 @@ extern "C" JNIEXPORT void JNICALL Java_com_particlesdevs_photoncamera_processing
     }
 }
 
-extern "C" JNIEXPORT jstring JNICALL Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_mergeWithTunables(
-    JNIEnv* env, jobject self, jint w, jint h, jint cfa, jint white, jfloatArray black, jdouble s, jdouble o,
-    jboolean binned, jdoubleArray tunables, jstring cache, jobject assets, jobject replay) {
+static jstring mergeImpl(JNIEnv* env, jobject self, jint w, jint h, jint cfa, jint white, jfloatArray black,
+                         jdouble s, jdouble o, jboolean binned, jdoubleArray tunables, jstring cache,
+                         jobject assets, jobject replay, bool fused, bool skipHost, long* handleOut) {
+    if (handleOut) *handleOut = 0;
     try {
         photon::CaptureTimings timing, gpu, alignmentWorker;
         Capture shot;
@@ -198,6 +199,8 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_particlesdevs_photoncamera_process
             int64_t(geometry.kernelWidth) * geometry.kernelHeight * 8 > INT32_MAX)
             throw std::invalid_argument("Burst exceeds Java buffer size");
         opt.binned = binned;
+        opt.fusedPostInput = fused;
+        opt.fusedSkipHost = skipHost;
         opt.sensorNoise = {s, o};
         readTunables(env, tunables, opt.tunables);
         opt.pipelineCacheDirectory = directory(env, cache);
@@ -265,14 +268,20 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_particlesdevs_photoncamera_process
         {
             // Pre-allocate the Java Bayer buffer so the merge can unpack
             // directly into it, skipping the result-vector memcpy below.
-            const size_t directBytes =
-                size_t(2 * geometry.rawHalfWidth) * (2 * geometry.rawHalfHeight) * sizeof(uint16_t);
-            jobject directBuffer = env->CallObjectMethod(self, bayer, static_cast<jint>(directBytes));
-            checkJava(env);
+            // Fused mode skips this (GPU image retained for post instead);
+            // the host vector path below still fills the Java buffer when
+            // not skipping host materialization.
+            jobject directBuffer = nullptr;
             uint16_t* directDst = nullptr;
-            if (directBuffer) {
-                directDst = static_cast<uint16_t*>(buffer(env, directBuffer, directBytes));
-                opt.normalizedBayerDst = directDst;
+            if (!fused) {
+                const size_t directBytes =
+                    size_t(2 * geometry.rawHalfWidth) * (2 * geometry.rawHalfHeight) * sizeof(uint16_t);
+                directBuffer = env->CallObjectMethod(self, bayer, static_cast<jint>(directBytes));
+                checkJava(env);
+                if (directBuffer) {
+                    directDst = static_cast<uint16_t*>(buffer(env, directBuffer, directBytes));
+                    opt.normalizedBayerDst = directDst;
+                }
             }
             auto result = processBurst(opt, std::move(shot.frames), std::move(ctx));
 #ifdef PHOTON_BURST_REPLAY
@@ -280,30 +289,57 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_particlesdevs_photoncamera_process
                 reportDefects(env, replay, result.hotPixelSites, hotPixelStats);
 #endif
             timing.mark("burstTeardown");
-            jobject output = directBuffer;
-            void* bayerAddress = directDst;
-            if (!directDst) {
-                const size_t bytes = result.normalizedBayer.size() * 2;
-                output = env->CallObjectMethod(self, bayer, static_cast<jint>(bytes));
-                checkJava(env);
-                bayerAddress = buffer(env, output, bytes);
-                std::memcpy(bayerAddress, result.normalizedBayer.data(), bytes);
-            }
-            if (result.denoiseSupport) photon::attachKernelSupport(bayerAddress, std::move(result.denoiseSupport));
-            timing.mark("copyBayerOutput");
-            if (!result.kernelMap.empty()) {
-                if (result.kernelMap.size() != size_t(geometry.kernelWidth) * geometry.kernelHeight * 2)
-                    throw std::runtime_error("Invalid burst kernel map size");
-                auto map = env->CallObjectMethod(self, kernels, geometry.kernelWidth, geometry.kernelHeight,
-                                                 static_cast<jdouble>(result.kernelSigma));
-                checkJava(env);
-                const size_t mapBytes = result.kernelMap.size() * sizeof(uint32_t);
-                std::memcpy(buffer(env, map, mapBytes), result.kernelMap.data(), mapBytes);
+            if (!skipHost) {
+                jobject output = directBuffer;
+                void* bayerAddress = directDst;
+                if (!directDst) {
+                    const size_t bytes = result.normalizedBayer.size() * 2;
+                    output = env->CallObjectMethod(self, bayer, static_cast<jint>(bytes));
+                    checkJava(env);
+                    bayerAddress = buffer(env, output, bytes);
+                    std::memcpy(bayerAddress, result.normalizedBayer.data(), bytes);
+                }
+                if (result.denoiseSupport) {
+                    // Fused mode still needs the support in the holder for
+                    // post; keep a shared copy before handing one to Java.
+                    auto supportKeep = result.denoiseSupport;
+                    photon::attachKernelSupport(bayerAddress, std::move(result.denoiseSupport));
+                    if (fused) result.denoiseSupport = supportKeep;
+                }
+                timing.mark("copyBayerOutput");
+                if (!result.kernelMap.empty()) {
+                    if (result.kernelMap.size() != size_t(geometry.kernelWidth) * geometry.kernelHeight * 2)
+                        throw std::runtime_error("Invalid burst kernel map size");
+                    auto map = env->CallObjectMethod(self, kernels, geometry.kernelWidth, geometry.kernelHeight,
+                                                     static_cast<jdouble>(result.kernelSigma));
+                    checkJava(env);
+                    const size_t mapBytes = result.kernelMap.size() * sizeof(uint32_t);
+                    std::memcpy(buffer(env, map, mapBytes), result.kernelMap.data(), mapBytes);
+                }
             }
             if (opt.tunables.enableAdaptiveNoise)
                 env->CallVoidMethod(self, noise, result.appliedNoise.s, result.appliedNoise.o);
             checkJava(env);
             timing.mark("copyKernelOutput");
+            timing.mark("releaseNativeOutput");
+            auto summary = timing.summary();
+            if (opt.hotPixelStats) {
+                const auto& counts = hotPixelStats.correctedPerFrame;
+                summary += "\n HotPixels: detection=" + std::to_string(opt.tunables.enableHotPixelDetection) +
+                           " candidates=" + std::to_string(hotPixelStats.candidates) +
+                           " checked=" + std::to_string(hotPixelStats.verifiedCandidates) +
+                           " overfull=" + std::to_string(hotPixelStats.rejectedOverfull) +
+                           " correctedRef=" + std::to_string(counts.empty() ? 0 : counts.front()) +
+                           " sensorS=" + std::to_string(opt.sensorNoise.s) + " sensorO=" + std::to_string(opt.sensorNoise.o);
+            }
+            const auto gpuStages = gpu.summary();
+            if (!gpuStages.empty()) summary += "\n VulkanMergeGpuMs=" + gpuStages;
+            const auto worker = alignmentWorker.summary();
+            if (!worker.empty()) summary += "\n HalideWorkerOverlapMs=" + worker;
+            if (fused) {
+                if (handleOut) *handleOut = photon::esd4d::registerFusedResult(std::move(result), summary);
+                return env->NewStringUTF(summary.c_str());
+            }
             // Freeing the result vectors (normalized Bayer + kernel map)
             // costs ~100 ms in allocator teardown on this thread; the data
             // is already copied out, so destroy it on a detached thread
@@ -312,27 +348,40 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_particlesdevs_photoncamera_process
                 std::thread([owned = std::move(result)]() mutable {}).detach();
             } catch (...) {
             }
+            return env->NewStringUTF(summary.c_str());
         }
-        timing.mark("releaseNativeOutput");
-        auto summary = timing.summary();
-        if (opt.hotPixelStats) {
-            const auto& counts = hotPixelStats.correctedPerFrame;
-            summary += "\n HotPixels: detection=" + std::to_string(opt.tunables.enableHotPixelDetection) +
-                       " candidates=" + std::to_string(hotPixelStats.candidates) +
-                       " checked=" + std::to_string(hotPixelStats.verifiedCandidates) +
-                       " overfull=" + std::to_string(hotPixelStats.rejectedOverfull) +
-                       " correctedRef=" + std::to_string(counts.empty() ? 0 : counts.front()) +
-                       " sensorS=" + std::to_string(opt.sensorNoise.s) + " sensorO=" + std::to_string(opt.sensorNoise.o);
-        }
-        const auto gpuStages = gpu.summary();
-        if (!gpuStages.empty()) summary += "\n VulkanMergeGpuMs=" + gpuStages;
-        const auto worker = alignmentWorker.summary();
-        if (!worker.empty()) summary += "\n HalideWorkerOverlapMs=" + worker;
-        return env->NewStringUTF(summary.c_str());
     } catch (const std::exception& e) {
         report(env, e);
         return nullptr;
     }
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_mergeWithTunables(
+    JNIEnv* env, jobject self, jint w, jint h, jint cfa, jint white, jfloatArray black, jdouble s, jdouble o,
+    jboolean binned, jdoubleArray tunables, jstring cache, jobject assets, jobject replay) {
+    long unused = 0;
+    return mergeImpl(env, self, w, h, cfa, white, black, s, o, binned, tunables, cache, assets, replay,
+                     false, false, &unused);
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_mergeFused(
+    JNIEnv* env, jobject self, jint w, jint h, jint cfa, jint white, jfloatArray black, jdouble s, jdouble o,
+    jboolean binned, jdoubleArray tunables, jstring cache, jobject assets, jobject replay, jboolean skipHost) {
+    long handle = 0;
+    jstring stages = mergeImpl(env, self, w, h, cfa, white, black, s, o, binned, tunables, cache, assets,
+                               replay, true, skipHost, &handle);
+    if (stages) env->DeleteLocalRef(stages);
+    return handle;
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_fusedStages(
+    JNIEnv* env, jclass, jlong handle) {
+    return env->NewStringUTF(photon::esd4d::fusedResultStages(handle).c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_releaseFused(
+    JNIEnv* env, jclass, jlong handle) {
+    photon::esd4d::releaseFusedResult(handle);
 }
 
 // GPU compute quad remosaic (zero-copy on unified memory): unpack +

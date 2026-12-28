@@ -1,4 +1,5 @@
 #include "KernelSupportOwner.hpp"
+#include "esd4d/Burst.hpp"
 #include "framework/DenoiseSupport.hpp"
 #include "halfConvert.h"
 #include "NativeFrame.hpp"
@@ -192,7 +193,7 @@ SdrImage readTexture(JNIEnv* env, jobject assets, jbyteArray filename) {
 
 static void render(
     JNIEnv *env, jobject self, jobject raw, jobject kernels, jobject assets, jbyteArray watermark, jbyteArray lut, jobject output,
-    jbyteArray dng = nullptr, jobject archive = nullptr) {
+    jbyteArray dng = nullptr, jobject archive = nullptr, jlong fusedHandle = 0) {
     try {
         Shot shot{env, self, env->GetObjectClass(self)};
         Size size{shot.integer("width"), shot.integer("height")};
@@ -200,8 +201,32 @@ static void render(
         const uint16_t* input = nullptr;
         auto p = captureSettings(shot, false);
         const auto replayDisplay = p.tone.intermediateToSRGB;
+        // Fused merge->post handoff: take ownership of the retained burst
+        // result; its GPU images replace the host merged/kernel buffers.
+        std::optional<photon::esd4d::BurstResult> fused;
+        if (fusedHandle != 0) {
+            fused = photon::esd4d::takeFusedResult(fusedHandle);
+            if (!fused || !fused->fusedBayerImage)
+                throw std::invalid_argument("Fused burst unavailable");
+            if (size.x != 2 * fused->geometry.rawHalfWidth ||
+                size.y != 2 * fused->geometry.rawHalfHeight)
+                throw std::invalid_argument("Fused burst size mismatch");
+            p.fusedInput = fused->fusedBayerImage;
+            p.fusedKernelMap = fused->fusedKernelMapImage;
+            p.fusedShiftX = fused->geometry.shiftX;
+            p.fusedShiftY = fused->geometry.shiftY;
+            p.fusedHalfWidth = fused->geometry.rawHalfWidth;
+            p.fusedHalfHeight = fused->geometry.rawHalfHeight;
+            p.denoiseSupport = fused->denoiseSupport;
+            p.kernelSigma = fused->kernelSigma;
+        }
         DngInput decoded;
-        if (archive) {
+        if (fused) {
+            // GPU-resident input; size already validated against geometry.
+            // Report the nominal byte count so downstream sample-count
+            // validation matches the non-fused path.
+            bytes = int64_t(size.x) * size.y * 2;
+        } else if (archive) {
             auto cache = stringValue(env, static_cast<jstring>(shot.reference("cache", "Ljava/lang/String;")));
             auto mergeSettings = static_cast<jdoubleArray>(shot.reference("replayMergeSettings", "[D"));
             decoded = mergeArchive(env, archive, assets, cache, p, mergeSettings);
@@ -322,8 +347,8 @@ static void render(
 extern "C" JNIEXPORT void JNICALL
 Java_com_particlesdevs_photoncamera_processing_postpipeline_NativePost_render(
     JNIEnv* env, jobject self, jobject raw, jobject kernels, jobject assets,
-    jbyteArray watermark, jbyteArray lut, jobject output) {
-    render(env, self, raw, kernels, assets, watermark, lut, output);
+    jbyteArray watermark, jbyteArray lut, jobject output, jlong fusedHandle) {
+    render(env, self, raw, kernels, assets, watermark, lut, output, nullptr, nullptr, fusedHandle);
 }
 
 extern "C" JNIEXPORT void JNICALL

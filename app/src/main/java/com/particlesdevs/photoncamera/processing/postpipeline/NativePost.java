@@ -203,12 +203,16 @@ final class NativePost {
                                   byte[] watermark, byte[] lut, NativeFrame frame) throws java.io.IOException;
 
     void run(ByteBuffer raw, ShortBuffer kernels, NativeFrame frame) {
+        run(raw, kernels, frame, 0);
+    }
+
+    void run(ByteBuffer raw, ShortBuffer kernels, NativeFrame frame, long fusedHandle) {
         File watermark = new File(FileManager.sPHOTON_TUNING_DIR, "watermark.png");
         File lut = TunablePngPreference.getSelectedPngFile(PhotonCamera.getAppContext(), "pref_tunable_initial_postlut", null);
         if (kernels == null) ImageNoiseEstimator.ensureLoaded();
         render(raw, kernels, PhotonCamera.getAppContext().getAssets(),
                 PreferenceKeys.isShowWatermarkOn() ? (watermark.exists() ? pathBytes(watermark) : new byte[0]) : null,
-                lut == null ? null : pathBytes(lut), frame);
+                lut == null ? null : pathBytes(lut), frame, fusedHandle);
     }
 
     private static byte[] pathBytes(File file) {
@@ -216,5 +220,5 @@ final class NativePost {
     }
 
     private native void render(ByteBuffer raw, ShortBuffer kernels, android.content.res.AssetManager assets,
-                               byte[] watermark, byte[] lut, NativeFrame frame);
+                               byte[] watermark, byte[] lut, NativeFrame frame, long fusedHandle);
 }

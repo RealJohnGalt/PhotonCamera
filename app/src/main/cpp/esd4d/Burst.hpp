@@ -10,6 +10,11 @@
 #include <functional>
 #include <filesystem>
 #include <optional>
+#include <string>
+
+namespace kp {
+class Image;
+}
 
 namespace photon::esd4d {
 struct BurstFrame {
@@ -89,6 +94,12 @@ struct BurstOptions {
     // Optional caller-owned destination for the unpacked normalized Bayer
     // output (avoids a fresh vector + copy when the caller preallocated).
     std::uint16_t* normalizedBayerDst = nullptr;
+    // Fused post handoff: retain the GPU accumulator + kernel-map images in
+    // the result instead of only materializing host copies, so post can
+    // consume them without a round-trip. fusedSkipHost also skips the host
+    // normalized-Bayer computation (caller must not need it).
+    bool fusedPostInput = false;
+    bool fusedSkipHost = false;
     // Caller scopes this directory to the physical camera and source resolution.
     // Empty for anonymous captures; never mix their history with a real sensor.
     std::filesystem::path hotPixelDirectory;
@@ -105,6 +116,10 @@ bool usesHalideAlignment(const BurstOptions&, std::size_t frameCount);
 
 struct BurstResult {
     std::vector<std::uint16_t> normalizedBayer;
+    // GPU-resident fused handoff (packed-quad accumulator + kernel map),
+    // populated only when BurstOptions::fusedPostInput is set.
+    std::shared_ptr<kp::Image> fusedBayerImage;
+    std::shared_ptr<kp::Image> fusedKernelMapImage;
     PackedQuads kernelMap;
     std::shared_ptr<DenoiseSupport> denoiseSupport;
     Geometry geometry;
@@ -118,4 +133,12 @@ struct BurstResult {
 BurstResult processBurst(const BurstOptions&, std::vector<BurstFrame> frames);
 BurstResult processBurst(const BurstOptions&, std::vector<BurstFrame> frames,
                          std::shared_ptr<gpu::ComputeContext> context);
+
+// Fused merge->post handoff registry: a completed burst's GPU images are
+// retained under a handle until post takes or releases them. Handles are
+// process-local and must be released if post never runs.
+long registerFusedResult(BurstResult&& result, std::string stages);
+std::optional<BurstResult> takeFusedResult(long handle);
+std::string fusedResultStages(long handle);
+void releaseFusedResult(long handle);
 } // namespace photon::esd4d

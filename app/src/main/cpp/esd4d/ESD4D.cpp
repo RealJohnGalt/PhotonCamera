@@ -40,6 +40,9 @@ struct Esd4dPipelineSettings {
 #ifndef PHOTON_DISCOVER_TUNABLES
 #include "BurstPipeline.hpp"
 #include "framework/kompute/ComputeContext.hpp"
+#include <map>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -89,6 +92,54 @@ BurstResult processBurst(const BurstOptions& options, std::vector<BurstFrame> fr
         // Destruction falls back to this thread via the captured locals.
     }
     return std::move(state.result);
+}
+
+namespace {
+struct FusedHolder {
+    BurstResult result;
+    std::string stages;
+};
+std::mutex fusedMutex;
+std::map<long, FusedHolder> fusedResults;
+long nextFusedHandle = 1;
+} // namespace
+
+long registerFusedResult(BurstResult&& result, std::string stages) {
+    std::lock_guard lock(fusedMutex);
+    const long handle = nextFusedHandle++;
+    fusedResults.emplace(handle, FusedHolder{std::move(result), std::move(stages)});
+    return handle;
+}
+
+std::optional<BurstResult> takeFusedResult(long handle) {
+    std::lock_guard lock(fusedMutex);
+    auto it = fusedResults.find(handle);
+    if (it == fusedResults.end()) return std::nullopt;
+    auto result = std::move(it->second.result);
+    fusedResults.erase(it);
+    return result;
+}
+
+std::string fusedResultStages(long handle) {
+    std::lock_guard lock(fusedMutex);
+    auto it = fusedResults.find(handle);
+    return it == fusedResults.end() ? std::string() : it->second.stages;
+}
+
+void releaseFusedResult(long handle) {
+    std::optional<FusedHolder> holder;
+    {
+        std::lock_guard lock(fusedMutex);
+        auto it = fusedResults.find(handle);
+        if (it == fusedResults.end()) return;
+        holder.emplace(std::move(it->second));
+        fusedResults.erase(it);
+    }
+    // Freeing the result vectors costs tens of ms; do it off the caller's path.
+    try {
+        std::thread([holder = std::move(*holder)]() mutable {}).detach();
+    } catch (...) {
+    }
 }
 
 } // namespace photon::esd4d

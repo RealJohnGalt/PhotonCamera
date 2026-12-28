@@ -28,6 +28,9 @@ public final class KomputeBurst {
     private final ArrayList<ImageFrame> frames;
     private final Parameters params;
     ByteBuffer bayer;
+    long fusedHandle;
+    private boolean fusedRequested;
+    private boolean fusedSkipHost;
     private ByteBuffer kernels;
     private final java.util.ArrayList<ByteBuffer> remosaicBuffers = new java.util.ArrayList<>();
     // Bounded pool for parallel per-frame remosaic in collect(): the native
@@ -63,6 +66,46 @@ public final class KomputeBurst {
         }
     }
 
+    // Fused merge->post handoff: when the native fused merge succeeds, the
+    // merged planes stay GPU-resident under fusedHandle for post to consume
+    // directly. Frames deliberately stay open here so a post failure can
+    // retry the host merge; the caller must closeFrames() when done.
+    // skipHost asks native to skip materializing the host Bayer buffer
+    // (only valid when no RAW save needs it).
+    static KomputeBurst mergeFused(ArrayList<ImageFrame> frames, Parameters params, boolean skipHost) {
+        KomputeBurst shot = new KomputeBurst(frames, params);
+        shot.fusedRequested = true;
+        shot.fusedSkipHost = skipHost;
+        try {
+            shot.run(null);
+            return shot;
+        } catch (LinkageError e) {
+            throw new IllegalStateException("Native ESD4D is unavailable", e);
+        } finally {
+            if (shot.fusedHandle == 0) {
+                for (ImageFrame frame : frames) if (frame.buffer != null) frame.close();
+            }
+        }
+    }
+
+    void closeFrames() {
+        for (ImageFrame frame : frames) if (frame.buffer != null) frame.close();
+    }
+
+    void releaseFusedHandle() {
+        if (fusedHandle != 0) {
+            releaseFused(fusedHandle);
+            fusedHandle = 0;
+        }
+    }
+
+    /** Re-run the merge on the host path (fused post failed); frames must still be open. */
+    void mergeHostRetry() {
+        fusedRequested = false;
+        fusedHandle = 0;
+        run(null);
+    }
+
     private void run(Object replayDiagnostics) {
         long prepareStart = android.os.SystemClock.elapsedRealtimeNanos();
         int pixels = Math.multiplyExact(params.rawSize.x, params.rawSize.y);
@@ -85,10 +128,27 @@ public final class KomputeBurst {
             long mergeStartNs = System.nanoTime();
             int mergeW = params.rawSize.x;
             int mergeH = params.rawSize.y;
-            String nativeStages = mergeWithTunables(mergeW, mergeH, params.cfaPattern, params.whiteLevel, params.blackLevel,
-                    s/3, o/3, params.binned,
-                    tuning,
-                    PhotonCamera.getAppContext().getCacheDir().getAbsolutePath(), PhotonCamera.getAppContext().getAssets(), replayDiagnostics);
+            String nativeStages;
+            if (fusedRequested && replayDiagnostics == null) {
+                long handle = mergeFused(mergeW, mergeH, params.cfaPattern, params.whiteLevel, params.blackLevel,
+                        s/3, o/3, params.binned,
+                        tuning,
+                        PhotonCamera.getAppContext().getCacheDir().getAbsolutePath(), PhotonCamera.getAppContext().getAssets(), replayDiagnostics, fusedSkipHost);
+                if (handle != 0) {
+                    fusedHandle = handle;
+                    nativeStages = fusedStages(handle);
+                } else {
+                    nativeStages = mergeWithTunables(mergeW, mergeH, params.cfaPattern, params.whiteLevel, params.blackLevel,
+                            s/3, o/3, params.binned,
+                            tuning,
+                            PhotonCamera.getAppContext().getCacheDir().getAbsolutePath(), PhotonCamera.getAppContext().getAssets(), replayDiagnostics);
+                }
+            } else {
+                nativeStages = mergeWithTunables(mergeW, mergeH, params.cfaPattern, params.whiteLevel, params.blackLevel,
+                        s/3, o/3, params.binned,
+                        tuning,
+                        PhotonCamera.getAppContext().getCacheDir().getAbsolutePath(), PhotonCamera.getAppContext().getAssets(), replayDiagnostics);
+            }
             for (java.nio.ByteBuffer rem : remosaicBuffers) Allocator.free(rem);
             remosaicBuffers.clear();
 
@@ -107,6 +167,10 @@ public final class KomputeBurst {
 
     private native String mergeWithTunables(int w, int h, int cfa, int white, float[] black, double s, double o,
             boolean binned, double[] tunables, String cache, AssetManager assets, Object replayDiagnostics);
+    private native long mergeFused(int w, int h, int cfa, int white, float[] black, double s, double o,
+            boolean binned, double[] tunables, String cache, AssetManager assets, Object replayDiagnostics, boolean skipHost);
+    private static native String fusedStages(long handle);
+    private static native void releaseFused(long handle);
     private static native void nativeRemosaicQuad(java.nio.ByteBuffer in, int bits, boolean fp16,
             java.nio.ByteBuffer out, int w, int h, int phase, float gainR, float gainG, float gainB);
 

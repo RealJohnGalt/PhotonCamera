@@ -326,14 +326,27 @@ void MergeFrames::run(BurstState& state) {
         queue->finishPhased(float(noise.s), float(noise.o), options.timings, options.mergeGpuTimings);
         state.mark("phasedSelect");
     }
-    if (options.normalizedBayerDst) {
+    if (options.fusedPostInput && !options.normalizedBayerDst) {
+        // Fused post handoff: retain the GPU accumulator + kernel map for
+        // post; the host normalized Bayer is still materialized unless the
+        // caller opted out (fusedSkipHost, HEIC/JPEG-only saves).
+        state.result.fusedBayerImage = queue->takeAccumulatorImage(options.timings);
+        state.result.fusedKernelMapImage = queue->kernelMapImage();
+        state.mark("fusedHandoff");
+        if (!options.fusedSkipHost) {
+            state.result.normalizedBayer = queue->normalizedBayer(options.timings, std::move(output));
+        }
+    }
+    else if (options.normalizedBayerDst) {
         queue->normalizedBayerInto(options.timings, options.normalizedBayerDst);
         // Recycle contract: still take the output plane (discarded here).
         (void)alignment.takeOutputPlane();
+        state.mark("unpackOutput");
     }
-    else
+    else {
         state.result.normalizedBayer = queue->normalizedBayer(options.timings, std::move(output));
-    state.mark("unpackOutput");
+        state.mark("unpackOutput");
+    }
     if (track) {
         auto info = std::make_shared<DenoiseSupport>();
         info->width = geometry.rawHalfWidth + geometry.shiftX;

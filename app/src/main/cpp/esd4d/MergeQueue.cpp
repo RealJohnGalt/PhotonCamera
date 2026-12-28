@@ -317,21 +317,33 @@ void MergeQueue::submit(Recording& frame) {
     ++frames;
 }
 
-PackedStaging MergeQueue::readAccumulator(CaptureTimings* timings) {
+MergeImage MergeQueue::selectAccumulator(kp::Sequence& sequence, CaptureTimings* timings) {
     wait();
     if (timings) timings->mark("finalQueueWait");
-    auto sequence = gpu.sequence();
     auto image = accumulator[frames % accumulator.size()];
     // Phased selection already emits packed half, except for a one-frame burst
     // (no selection). Never expose FP32 bit patterns through the packed ABI.
     if (extendedPrecision && image != aligned) {
-        betweenDispatches(*sequence, {image, aligned});
-        convertAccumulator(gpu, *sequence, assets::pack_accumulator, image, aligned);
+        betweenDispatches(sequence, {image, aligned});
+        convertAccumulator(gpu, sequence, assets::pack_accumulator, image, aligned);
         image = aligned;
     }
+    return image;
+}
+
+PackedStaging MergeQueue::readAccumulator(CaptureTimings* timings) {
+    auto sequence = gpu.sequence();
+    auto image = selectAccumulator(*sequence, timings);
     auto staging = stageRead<uint32_t>(gpu, *sequence, image);
     sequence->eval();
     return staging;
+}
+
+MergeImage MergeQueue::takeAccumulatorImage(CaptureTimings* timings) {
+    auto sequence = gpu.sequence();
+    auto image = selectAccumulator(*sequence, timings);
+    sequence->eval();
+    return image;
 }
 
 std::array<PackedStaging, 3> MergeQueue::inspect(const Recording& frame) {

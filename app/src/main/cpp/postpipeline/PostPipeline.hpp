@@ -14,6 +14,8 @@
 #include <memory>
 #include <unordered_map>
 
+namespace kp { class Image; }
+
 namespace photon::esd4d { struct BurstResult; }
 
 namespace photon::post {
@@ -127,6 +129,13 @@ struct PostPipelineSettings {
     KernelDenoiseV3 kernelDenoise;
     settings::KernelNetPrep kernelNet;
     settings::UpscaleCrop upscale;
+    // Fused merge->post handoff: GPU-resident packed-quad accumulator and
+    // kernel map from a completed burst (see BurstResult). When set, the
+    // merged input is unpacked on GPU instead of uploaded from host.
+    std::shared_ptr<kp::Image> fusedInput;
+    std::shared_ptr<kp::Image> fusedKernelMap;
+    int fusedShiftX = 0, fusedShiftY = 0;
+    int fusedHalfWidth = 0, fusedHalfHeight = 0;
 };
 // Supply normalized binary16 samples. mergedRgb takes interleaved R,G,B triples.
 SdrImage renderPostPipeline(gpu::ComputeContext&, Size image, const std::vector<uint16_t>& merged,

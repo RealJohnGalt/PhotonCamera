@@ -26,13 +26,22 @@ public final class PostPipeline implements AutoCloseable {
 
     /** Borrows the normalized FP16 input until the synchronous render returns. */
     public void runCapture(ByteBuffer input, Parameters parameters, NativeFrame frame) {
+        runCaptureImpl(input, 0, parameters, frame);
+    }
+
+    /** Fused merge->post handoff: consumes the retained GPU burst result. */
+    public void runCaptureFused(long fusedHandle, Parameters parameters, NativeFrame frame) {
+        runCaptureImpl(null, fusedHandle, parameters, frame);
+    }
+
+    private void runCaptureImpl(ByteBuffer input, long fusedHandle, Parameters parameters, NativeFrame frame) {
         java.util.Objects.requireNonNull(frame, "frame");
         PhotonCamera.awaitVulkanPipelines();
         boolean zoomed = PhotonCamera.getCaptureController() != null
                 && PhotonCamera.getCaptureController().zoomController.isZoomed();
         try {
             NativePost shot = new NativePost(this, parameters, PhotonCamera.getSettings().aspect169 && !zoomed);
-            shot.run(input, kernelParams, frame);
+            shot.run(input, kernelParams, frame, fusedHandle);
             parameters.postProcessingTimeNs = shot.postProcessingNs;
             parameters.postStages = shot.wallStages;
             parameters.postGpuStages = shot.gpuStages;
