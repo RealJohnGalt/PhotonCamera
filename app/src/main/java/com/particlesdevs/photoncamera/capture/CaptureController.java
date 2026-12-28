@@ -1365,6 +1365,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     private final float[] mRawVfAwpRing = new float[10];
     private int mRawVfAwpRingPos, mRawVfAwpRingCount;
     private int mRawVfHistIso = -1;
+    private final java.util.concurrent.atomic.AtomicBoolean mRawVfAnalysisBusy =
+            new java.util.concurrent.atomic.AtomicBoolean();
+    private final short[][] mRawVfCloneRing = new short[3][];
+    private final short[][] mRawVfCloneRingMax = new short[3][];
+    private int mRawVfCloneIdx;
 
     private void resetRawVfHistograms() {
         mRawVfHistSmooth = null;
@@ -1376,9 +1381,29 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
 
     /** GL-thread callback (5 Hz): compute the exposure curve off-thread, EMA-smooth, upload. */
     private void onRawVfLinearFrame(short[] halfRgba, short[] maxpoolRgba, int w, int h) {
-        final short[] copy = halfRgba.clone();
-        final short[] copyMax = maxpoolRgba != null ? maxpoolRgba.clone() : null;
         if (mBackgroundHandler == null) return;
+        // Bound analysis work: never queue a second frame while one is
+        // still processing (tone lag stays ~1 frame instead of growing a
+        // stale backlog on the background handler), and copy into rotating
+        // preallocated buffers instead of two fresh clones on the renderer
+        // thread per frame. The busy flag also makes ring-slot reuse safe:
+        // a slot is only rewritten after its previous processing finished.
+        if (!mRawVfAnalysisBusy.compareAndSet(false, true)) return;
+        int slot = mRawVfCloneIdx;
+        mRawVfCloneIdx = (mRawVfCloneIdx + 1) % mRawVfCloneRing.length;
+        if (mRawVfCloneRing[slot] == null || mRawVfCloneRing[slot].length != halfRgba.length)
+            mRawVfCloneRing[slot] = new short[halfRgba.length];
+        final short[] copy = mRawVfCloneRing[slot];
+        System.arraycopy(halfRgba, 0, copy, 0, halfRgba.length);
+        final short[] copyMax;
+        if (maxpoolRgba != null) {
+            if (mRawVfCloneRingMax[slot] == null || mRawVfCloneRingMax[slot].length != maxpoolRgba.length)
+                mRawVfCloneRingMax[slot] = new short[maxpoolRgba.length];
+            copyMax = mRawVfCloneRingMax[slot];
+            System.arraycopy(maxpoolRgba, 0, copyMax, 0, maxpoolRgba.length);
+        } else {
+            copyMax = null;
+        }
         mBackgroundHandler.post(() -> {
             try {
                 RawVfToneSettings t = mRawVfTone != null ? mRawVfTone : RawVfToneSettings.read();
@@ -1463,6 +1488,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 }
             } catch (Exception e) {
                 Log.w(TAG, "RawVf exposure curve failed", e);
+            } finally {
+                mRawVfAnalysisBusy.set(false);
             }
         });
     }
