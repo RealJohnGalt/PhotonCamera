@@ -168,6 +168,9 @@ public final class KomputeBurst {
         // remosaicFramesParallel): null when not applicable.
         java.nio.ByteBuffer[] preRem = (quad && sGpuRemosaicState < 0) ? remosaicFramesParallel(ref) : null;
         int frameIndex = 0;
+        // Quad adds are deferred until after the GPU pipeline flush below
+        // (see the add() site at the loop tail).
+        float[][] pendingHomographies = quad ? new float[frames.size()][] : null;
         for (ImageFrame frame : frames) {
             float[] h = useGyro && frame != ref ? GyroAlignment.between(ref, frame, params) : null;
             java.nio.ByteBuffer srcBuf = frame.buffer;
@@ -216,9 +219,17 @@ public final class KomputeBurst {
                 srcFp16 = false;
                 srcBinned = false;
             }
-            add(burst, srcBuf, srcBits, srcFp16, frame.pair.layerMpy,
-                    frame.pair.iso, frame.pair.exposure, frameCropX, frameCropY, srcBinned,
-                    frameHomography);
+            if (quad) {
+                // Native add() copies u16 pixels synchronously, but the GPU
+                // remosaic pipeline writes dst asynchronously (the last
+                // frames complete only at the release/flush below). Defer
+                // the add until after that flush or it snapshots zeros.
+                pendingHomographies[frameIndex] = frameHomography;
+            } else {
+                add(burst, srcBuf, srcBits, srcFp16, frame.pair.layerMpy,
+                        frame.pair.iso, frame.pair.exposure, frameCropX, frameCropY, srcBinned,
+                        frameHomography);
+            }
             frameIndex++;
         }
         // GPU remosaic tensors are burst-scoped: free them now (~700MB at
@@ -229,6 +240,15 @@ public final class KomputeBurst {
             try {
                 nativeReleaseRemosaicQuadTensors();
             } catch (Throwable ignored) {
+            }
+            // Pipeline flush complete: dst buffers now hold the remosaic
+            // output, safe for native add() to copy. remosaicBuffers is in
+            // frame order (exactly one append per frame above).
+            for (int i = 0; i < frames.size(); i++) {
+                ImageFrame frame = frames.get(i);
+                add(burst, remosaicBuffers.get(i), 0, false, frame.pair.layerMpy,
+                        frame.pair.iso, frame.pair.exposure, frame.cropOriginX, frame.cropOriginY, false,
+                        pendingHomographies[i]);
             }
         }
     }
