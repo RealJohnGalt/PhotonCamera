@@ -5500,7 +5500,16 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         if (isZslOnDemand()) {
             startZslOnDemandBurst();
         } else {
-            zslCapture.capturePreview(mPreviewCaptureResult, mPreviewCaptureRequest);
+            // Drain raw Image objects from the ring buffer (no copy yet).
+            // The listener feeds mZslRingBuffer directly (upstream's
+            // ZslCapture deque is not fed by our listener), so drain here
+            // instead of zslCapture.capturePreview.
+            List<Image> rawImages;
+            synchronized (mZslBufferLock) {
+                rawImages = new ArrayList<>(mZslRingBuffer);
+                mZslRingBuffer.clear();
+            }
+            processBufferedBurst(rawImages, mPreviewCaptureResult, mPreviewCaptureRequest, true);
         }
     }
 
