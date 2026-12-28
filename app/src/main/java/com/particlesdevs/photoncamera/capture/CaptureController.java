@@ -1274,7 +1274,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             String key = rawVfKey(mTargetFormat, w, h);
             long now = SystemClock.elapsedRealtime();
             boolean newLens = mRawVfParams == null || !key.equals(mRawVfParamsKey);
-            if (!newLens && now - mRawVfParamsRefreshMs < 150) return;
+            if (!newLens && now - mRawVfParamsRefreshMs < 250) return;
             // Steady state: skip the (solver-heavy) refresh entirely when the
             // color inputs are unchanged since the last snapshot.
             long sig = rawVfParamsSignature(res);
@@ -1302,25 +1302,31 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         }
     }
 
-    /** Cheap hash of the FillDynamicParameters color inputs (neutral/gains/levels/sensitivity). */
+    /**
+     * Cheap hash of the FillDynamicParameters color inputs, quantized so
+     * per-frame AWB/AE jitter (last-bit changes) does not invalidate the
+     * snapshot and force the solver-heavy refresh every throttle window
+     * (measured ~28ms per refresh at ~7Hz during pans). Buckets: neutral
+     * point to 1/64, gains to 1/32, ISO to 50, black level to 1/256,
+     * white level to 16 — well below visible VF color thresholds.
+     */
     private long rawVfParamsSignature(CaptureResult res) {
         long h = 1469598103934665603L;
         try {
             android.util.Rational[] nn = res.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT);
             if (nn != null) {
                 for (android.util.Rational r : nn) {
-                    h = mix64(h, r == null ? 0 : r.getNumerator());
-                    h = mix64(h, r == null ? 0 : r.getDenominator());
+                    h = mix64(h, r == null ? 0 : Math.round(r.doubleValue() * 64.0));
                 }
             }
             Integer sens = res.get(CaptureResult.SENSOR_SENSITIVITY);
-            h = mix64(h, sens == null ? 0 : sens);
+            h = mix64(h, sens == null ? 0 : sens / 50);
             float[] dyn = res.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL);
             if (dyn != null) {
-                for (float f : dyn) h = mix64(h, Float.floatToRawIntBits(f));
+                for (float f : dyn) h = mix64(h, Math.round(f * 256.0f));
             }
             Integer dynW = res.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL);
-            h = mix64(h, dynW == null ? 0 : dynW);
+            h = mix64(h, dynW == null ? 0 : dynW / 16);
             Integer awb = res.get(CaptureResult.CONTROL_AWB_MODE);
             h = mix64(h, awb == null ? -1 : awb);
             RggbChannelVector gains = res.get(CaptureResult.COLOR_CORRECTION_GAINS);
@@ -1328,10 +1334,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 gains = mPreviewCaptureRequest.get(CaptureRequest.COLOR_CORRECTION_GAINS);
             }
             if (gains != null) {
-                h = mix64(h, Float.floatToRawIntBits(gains.getRed()));
-                h = mix64(h, Float.floatToRawIntBits(gains.getGreenEven()));
-                h = mix64(h, Float.floatToRawIntBits(gains.getGreenOdd()));
-                h = mix64(h, Float.floatToRawIntBits(gains.getBlue()));
+                h = mix64(h, Math.round(gains.getRed() * 32.0f));
+                h = mix64(h, Math.round(gains.getGreenEven() * 32.0f));
+                h = mix64(h, Math.round(gains.getGreenOdd() * 32.0f));
+                h = mix64(h, Math.round(gains.getBlue() * 32.0f));
             }
         } catch (Exception ignored) {}
         return h;
@@ -5733,6 +5739,26 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         }
     }
 
+    /**
+     * Pack an unpacked (u16) burst frame at arrival so the queue retains
+     * packed spans instead: quad frames arrive binned-decoded as u16
+     * (~100MB retained each measured), which made add() copy+allocate per
+     * frame and thrashed merge allocation. Native frames are already
+     * packed by the ImageFrame ctor and no-op here. Fail-safe: packing
+     * keeps the u16 buffer on any mismatch.
+     */
+    private void packZslBurstFrame(ImageFrame frame) {
+        int whiteLevel = 0;
+        try {
+            if (mCameraCharacteristics != null) {
+                Integer wl = mCameraCharacteristics.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL);
+                if (wl != null) whiteLevel = wl;
+            }
+        } catch (Exception ignored) {
+        }
+        ImageFrame.packBurstAtArrival(frame, whiteLevel, PhotonCamera.DEBUG);
+    }
+
     private ImageFrame copyZslFrame(Image img, ZoomController.CropRegion cropRegion,
                                     boolean doZoomCrop, boolean doBinning2, int take) {
         int rowStride = img.getPlanes()[0].getRowStride();
@@ -5754,6 +5780,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             }
             frame.timestamp = img.getTimestamp();
             img.close();
+            if (take > 1) packZslBurstFrame(frame);
             return frame;
         }
         if (PhotonCamera.getSettings().aspect169 && width > height) {
@@ -5775,6 +5802,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             frame.height /= 2;
         }
         img.close();
+        if (take > 1) packZslBurstFrame(frame);
         return frame;
     }
 
