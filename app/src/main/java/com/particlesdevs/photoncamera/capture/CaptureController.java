@@ -5443,26 +5443,6 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         return isZslMode() && !isZslOnDemand();
     }
 
-    /**
-     * Round 3 (ZSL): pack a shutter-copied burst frame immediately, so the
-     * copy loop's native peak drops from 8x24 MB to ~8x15.7 MB and ApplyHdrX
-     * finds nothing left to pack. Fail-safe: HdrxProcessor's loop still
-     * handles leftovers, and a failed pack keeps the 16-bit buffer. Only
-     * called when the burst holds >1 frame (single frames keep the 16-bit
-     * contract; the HdrxProcessor guard covers freak null-collapses).
-     */
-    private void packZslBurstFrame(ImageFrame frame) {
-        int whiteLevel = 0;
-        try {
-            if (mCameraCharacteristics != null) {
-                Integer wl = mCameraCharacteristics.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL);
-                if (wl != null) whiteLevel = wl;
-            }
-        } catch (Exception ignored) {
-        }
-        ImageFrame.packBurstAtArrival(frame, whiteLevel, PhotonCamera.DEBUG);
-    }
-
     /** Includes queued and encoding shots, even when the shutter is available. */
     public boolean isZslCapturing() {
         return zslQueue.hasWork();
@@ -5709,7 +5689,6 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             }
             frame.timestamp = img.getTimestamp();
             img.close();
-            if (take > 1) packZslBurstFrame(frame);
             return frame;
         }
         if (PhotonCamera.getSettings().aspect169 && width > height) {
@@ -5731,7 +5710,6 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             frame.height /= 2;
         }
         img.close();
-        if (take > 1) packZslBurstFrame(frame);
         return frame;
     }
 
