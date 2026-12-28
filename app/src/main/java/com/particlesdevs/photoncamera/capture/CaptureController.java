@@ -4184,6 +4184,15 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                     if (null == mCameraDevice || sessionToken != openToken.get()
                             || recorderSurface != mVideoRecorderSurface) {
                         cameraCaptureSession.close();
+                        if (sessionToken == openToken.get()) {
+                            // Current cycle's session died on a surface-identity
+                            // mismatch (e.g. a mode switch nulled the recorder
+                            // surface mid-configure): notify so the scheduler
+                            // settles/retries instead of staying active forever
+                            // and swallowing every later switch. Stale-token
+                            // closes stay silent (a newer cycle owns settling).
+                            onPreviewConfigureFailed(sessionToken);
+                        }
                         return;
                     }
                     mConfigureRetryCount = 0;
