@@ -299,7 +299,7 @@ void checkLocalLaplacian(photon::gpu::ComputeContext& context) {
         auto& gpu = context.device();
         auto seq = gpu.sequence();
         const auto linear = shot.linearSettings();
-        PostState state{gpu, *seq, size, linear, {}, {}, {}};
+        PostState state{gpu, seq, size, linear, {}, {}, {}};
         state.rgb = state.uploadRgba(input);
         state.destination = state.rgba(size);
         PostGraph graph;
