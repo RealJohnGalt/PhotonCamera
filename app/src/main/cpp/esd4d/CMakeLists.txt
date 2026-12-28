@@ -82,7 +82,7 @@ file(CONFIGURE OUTPUT "${generated_dir}/Esd4dFeatures.hpp" CONTENT "#pragma once
 file(GENERATE OUTPUT "${generated_dir}/BurstNodeCatalog.inc" CONTENT "${node_factories}")
 file(CONFIGURE OUTPUT "${generated_dir}/Esd4dNodes.hpp" CONTENT "${node_declarations}" @ONLY)
 execute_process(COMMAND "${ESD4D_PYTHON}" "${tuning_dir}/generate.py" "${tunables_header}"
-    "${generated_dir}/Esd4dBindings.inc" -I "${generated_dir}"
+    "${generated_dir}/Esd4dBindings.inc" -I "${generated_dir}" -I "${CMAKE_CURRENT_SOURCE_DIR}"
     --metadata "${generated_dir}/Esd4dMetadata.inc" --clang "${ESD4D_CLANG}"
     COMMAND_ERROR_IS_FATAL ANY)
 add_subdirectory(../framework/kompute "${CMAKE_CURRENT_BINARY_DIR}/framework/kompute")

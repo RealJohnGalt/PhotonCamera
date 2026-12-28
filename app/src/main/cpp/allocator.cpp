@@ -825,3 +825,69 @@ Java_com_particlesdevs_photoncamera_util_Allocator_rgbaToP010Tile(
         }
     });
 }
+
+extern "C"
+JNIEXPORT jobject JNICALL
+Java_com_particlesdevs_photoncamera_util_Allocator_decodeCameraRows(JNIEnv* env, jclass, jobject origin,
+        jint width, jint height, jint stride, jint offset, jint bits, jboolean bin, jint cfa) {
+    if (!origin || !photon::isCameraRaw(bits) || width <= 0 || (width & 3) || height <= 0 ||
+        (bin && height < 4) || int64_t(width) * height > INT32_MAX / 2) return nullptr;
+    const int rowBytes = width / 4 * (bits / 2);
+    if (stride < rowBytes || offset < 0 || offset % stride > stride - rowBytes) return nullptr;
+    const auto* src = static_cast<const uint8_t*>(env->GetDirectBufferAddress(origin));
+    if (!src || offset + int64_t(height - 1) * stride + rowBytes > env->GetDirectBufferCapacity(origin))
+        return nullptr;
+    int size = width * height * 2;
+    auto* decoded = static_cast<uint16_t*>(malloc(size));
+    if (!decoded) return nullptr;
+    for (int y = 0; y < height; ++y)
+        photon::unpackSensorSamples(src + offset + size_t(y) * stride, decoded + size_t(y) * width, width, bits);
+    if (bin) {
+        size = (width / 2) * (height / 2) * 2;
+        auto* sums = static_cast<uint16_t*>(malloc(size));
+        if (sums) applyBayerBinning(decoded, sums, width, height, width / 2, height / 2, cfa);
+        free(decoded);
+        if (!sums) return nullptr;
+        decoded = sums;
+    }
+    jobject buffer = env->NewDirectByteBuffer(decoded, size);
+    if (!buffer) free(decoded);
+    else memoryCount += size;
+    return buffer;
+}
+
+extern "C"
+JNIEXPORT jobject JNICALL
+Java_com_particlesdevs_photoncamera_util_Allocator_packCameraRows(JNIEnv* env, jclass, jobject origin,
+        jint width, jint height, jint stride, jint offset, jint bits, jboolean verify) {
+    if (!origin || (bits != 10 && bits != 12) || width <= 0 || (width & 3) || height <= 0 || offset < 0 ||
+        stride < int64_t(width) * 2 || (stride & 1) || offset % stride > stride - width * 2 ||
+        int64_t(width) * height > INT32_MAX / (bits / 2) * 4) return nullptr;
+    const auto* src = static_cast<const uint8_t*>(env->GetDirectBufferAddress(origin));
+    if (!src || offset + int64_t(height - 1) * stride + width * 2 > env->GetDirectBufferCapacity(origin) ||
+        (uintptr_t(src + offset) & 1)) return nullptr;
+    const int rowBytes = width / 4 * (bits / 2);
+    const int size = rowBytes * height;
+    auto* dst = static_cast<uint8_t*>(malloc(size));
+    if (!dst) return nullptr;
+    for (int y = 0; y < height; ++y) {
+        const auto* row = reinterpret_cast<const uint16_t*>(src + offset + size_t(y) * stride);
+        auto* packed = dst + size_t(y) * rowBytes;
+        if (!photon::packCameraRaw(row, packed, width, bits)) {
+            free(dst);
+            return nullptr;
+        }
+        if (verify) {
+            for (int x = 0; x < width; ++x) {
+                if (photon::packedSensorSample(packed, x, bits) != row[x]) {
+                    free(dst);
+                    return nullptr;
+                }
+            }
+        }
+    }
+    jobject buffer = env->NewDirectByteBuffer(dst, size);
+    if (!buffer) free(dst);
+    else memoryCount += size;
+    return buffer;
+}
