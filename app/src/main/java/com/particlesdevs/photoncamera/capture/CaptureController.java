@@ -5767,7 +5767,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         int height = img.getHeight();
         int bufCapacity = Math.multiplyExact(rowStride, height);
         int offset = 0;
-        ImageFrame frame;
+        ImageFrame frame = null;
         if (doZoomCrop) {
             frame = ImageFrame.fromCrop(
                     img.getPlanes()[0].getBuffer(), img.getFormat(),
@@ -5790,8 +5790,19 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             offset = rowStride * offsetH;
             bufCapacity = rowStride * height;
         }
-        frame = new ImageFrame(img.getPlanes()[0].getBuffer(), img.getFormat(), width, rowStride, offset, bufCapacity,
-                ImageFrame.cfaPatternFromSensor(), doBinning2);
+        // Quad bursts: retain tight packed10 (skips the binned uint16
+        // decode; merge remosaic consumes packed10 on GPU). Falls back
+        // to the generic decode path on any mismatch.
+        if (take > 1 && !doBinning2
+                && com.particlesdevs.photoncamera.processing.render.Parameters.isQuadSensorMode(
+                        effectiveCfaModeForPreview())) {
+            frame = ImageFrame.fromPacked10(img.getPlanes()[0].getBuffer(), img.getFormat(),
+                    width, height, rowStride, offset);
+        }
+        if (frame == null) {
+            frame = new ImageFrame(img.getPlanes()[0].getBuffer(), img.getFormat(), width, rowStride, offset, bufCapacity,
+                    ImageFrame.cfaPatternFromSensor(), doBinning2);
+        }
         frame.sourceWidth = img.getWidth();
         frame.sourceHeight = img.getHeight();
         frame.timestamp = img.getTimestamp();

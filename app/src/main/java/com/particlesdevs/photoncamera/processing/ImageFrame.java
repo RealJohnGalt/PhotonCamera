@@ -237,6 +237,41 @@ public class ImageFrame {
         return frame;
     }
 
+    private ImageFrame() {
+    }
+
+    /**
+     * Tight packed10 frame straight from the HAL buffer, skipping the
+     * decode-to-uint16 pass (quad burst frames: the merge remosaic
+     * consumes packed10 directly on GPU). Supports RAW10 planes (tight
+     * row copy) and RAW_SENSOR planes (native row pack); null on any
+     * mismatch so callers fall back to the generic decode path.
+     * Width must be a multiple of 4 (packed10 group).
+     */
+    public static ImageFrame fromPacked10(ByteBuffer in, int format, int width, int height,
+                                          int rowStride, int shift) {
+        if (in == null || width <= 0 || height <= 0 || (width & 3) != 0) return null;
+        ByteBuffer buffer;
+        if (format == ImageFormat.RAW10) {
+            int rowBytes = width / 4 * 5;
+            if (rowStride < rowBytes) return null;
+            buffer = Allocator.allocateAndCopyCrop(rowBytes, height, in, rowStride, shift);
+        } else if (format == ImageFormat.RAW_SENSOR) {
+            buffer = Allocator.packCameraRows(in, width, height, rowStride, shift, 10, PhotonCamera.DEBUG);
+        } else {
+            return null;
+        }
+        if (buffer == null) return null;
+        ImageFrame frame = new ImageFrame();
+        frame.sourceFormat = format;
+        frame.binned = false;
+        frame.width = width;
+        frame.height = height;
+        frame.buffer = buffer;
+        frame.packedBits = 10;
+        return frame;
+    }
+
     // Beyond 12 bits the small saving is not worth another pass over uint16.
     // This applies to four-tap sums too, not to already packed RAW14 input.
     private static int burstPackingBits(int whiteLevel, boolean binned) {
