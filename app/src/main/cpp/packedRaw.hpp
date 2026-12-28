@@ -128,17 +128,18 @@ inline void unpackScalar(const uint8_t* packed, uint16_t* out, int pixels, unsig
 
 #if defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)
 inline uint16x8x2_t unpackRaw10x16(const uint8_t* group) {
-    // Two overlapping loads cover exactly 20 bytes. Gather each high byte
-    // beside its group's shared low byte, already in a little-endian u16 lane.
-    // Shift just the low bytes so the selected pair lands in bits 7:6.
-    const uint8x16_t first = {4,0, 4,1, 4,2, 4,3, 9,5, 9,6, 9,7, 9,8};
-    const int8x16_t shifts = {6,0, 4,0, 2,0, 0,0, 6,0, 4,0, 2,0, 0,0};
-    auto eight = [&](uint8x16_t bytes, uint8x16_t index) {
-        const auto pairs = vshlq_u8(vqtbl1q_u8(bytes, index), shifts);
-        return vshrq_n_u16(vreinterpretq_u16_u8(pairs), 6);
-    };
-    return {{eight(vld1q_u8(group), first),
-             eight(vld1q_u8(group + 4), vaddq_u8(first, vdupq_n_u8(6)))}};
+    // Two overlapping loads cover exactly 20 bytes. Each lookup gathers
+    // eight byte pairs into lanes, with one 10-bit sample inside each lane.
+    // (Upstream's gather variant above it scrambles lanes on this gralloc
+    // layout; this tbl version is the proven one from fixup6.)
+    const uint8x16_t firstPairs = {0,1, 1,2, 2,3, 3,4, 5,6, 6,7, 7,8, 8,9};
+    const uint8x16_t lastPairs = {6,7, 7,8, 8,9, 9,10, 11,12, 12,13, 13,14, 14,15};
+    const int16x8_t shifts = {0,-2,-4,-6, 0,-2,-4,-6};
+    const uint16x8_t mask = vdupq_n_u16(1023);
+    uint16x8_t first = vreinterpretq_u16_u8(vqtbl1q_u8(vld1q_u8(group), firstPairs));
+    uint16x8_t last = vreinterpretq_u16_u8(vqtbl1q_u8(vld1q_u8(group + 4), lastPairs));
+    return {{vandq_u16(vshlq_u16(first, shifts), mask),
+             vandq_u16(vshlq_u16(last, shifts), mask)}};
 }
 
 template<unsigned bits>
