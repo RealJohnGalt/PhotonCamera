@@ -4955,7 +4955,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 while ((stale = mImageReaderRaw.acquireNextImage()) != null) stale.close();
             } catch (Exception ignored) {}
         }
-        if (isZslStreamingEnabled()) {
+        // RAW VF drives the finder from the RAW reader: when HAL surface
+        // targeting is skipped above, the reader surface must be targeted
+        // or the repeating request has no targets at all (configure then
+        // throws "Each request must have at least one Surface target").
+        if (isZslStreamingEnabled() || rawVf) {
             mPreviewRequestBuilder.addTarget(mImageReaderRaw.getSurface());
         }
         mInitialMeteringAF = mPreviewRequestBuilder.get(CONTROL_AF_REGIONS);
