@@ -2760,6 +2760,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         int usage = format == RAW_FORMAT
                 ? rawReaderUsage(format, size.getWidth(), size.getHeight(), preferred)
                 : preferred;
+        Log.d(TAG, "rawReader fmt=" + format + " flagged=" + flagged
+                + " preferred=0x" + Integer.toHexString(preferred)
+                + " usage=0x" + Integer.toHexString(usage)
+                + " size=" + size.getWidth() + "x" + size.getHeight());
         return createReaderWithRetry(size.getWidth(), size.getHeight(), format, maxImages, usage);
     }
 
