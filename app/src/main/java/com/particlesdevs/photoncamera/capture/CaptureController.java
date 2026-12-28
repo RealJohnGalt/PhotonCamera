@@ -5912,6 +5912,13 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             rawImages = rawImages.subList(skip, rawImages.size());
         }
         int take = rawImages.size();
+        if (take > 0) {
+            Image first = rawImages.get(0);
+            Log.d(TAG, "prepareZslShot fmt=" + first.getFormat() + " " + first.getWidth() + "x"
+                    + first.getHeight() + " stride=" + first.getPlanes()[0].getRowStride() + "/"
+                    + first.getPlanes()[0].getPixelStride() + " fromPreview=" + exposuresFromPreview
+                    + " frames=" + take);
+        }
         boolean doZoomCrop = zoomController.isZoomed();
         boolean doBinning2 = PhotonCamera.getSettings().binning;
         ZoomController.CropRegion cropRegion = null;
