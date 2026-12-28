@@ -212,7 +212,7 @@ bool remosaicQuadGpu(gpu::ComputeContext& context, const uint8_t* src, size_t sr
             return false;
         const size_t pixels = size_t(w) * size_t(h);
         const unsigned mw = unsigned(w / 2), mh = unsigned(h / 2);
-        const int slot = nextSlotIndex()++ & 1;
+        const int slot = 0; // TEMP-BISECT: single slot
         // A slot's tensors may only be overwritten once its previous frame
         // has been fully copied out.
         while (!pendingFrames().empty() && pendingFrames().front().slot == slot)
@@ -266,6 +266,7 @@ bool remosaicQuadGpu(gpu::ComputeContext& context, const uint8_t* src, size_t sr
         // oldest frame's composite and copy out the one before it. The
         // copy runs on CPU while this frame's A/B executes on the GPU.
         while (pendingFrames().size() > 1) advanceOldest(gpu);
+        flushPending(gpu); // TEMP-BISECT: synchronous completion per call
         return true;
     } catch (const std::exception&) {
         // Best-effort: complete already-submitted frames so their caller
