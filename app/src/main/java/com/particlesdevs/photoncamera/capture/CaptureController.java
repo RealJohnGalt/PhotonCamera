@@ -961,7 +961,13 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         boolean quad = com.particlesdevs.photoncamera.processing.render.Parameters.isQuadSensorMode(eff);
         boolean rawActive = isRawViewfinderActive();
         // HAL quad correction only matters when the HAL surface is presented.
-        mTextureView.setQuadColorFix(quad && !rawActive, quad ? quadColorFixMatrix(eff) : null);
+        // The quad correction is only for the Photo HAL fallback, where the
+        // preview stream really is full-res quad CFA. VIDEO/RAWVIDEO HAL
+        // previews are binned Bayer, so the Photo quad toggle must not
+        // tint them.
+        boolean quadFix = quad && !rawActive && !isVideoMode()
+                && PhotonCamera.getSettings().selectedMode != CameraMode.RAWVIDEO;
+        mTextureView.setQuadColorFix(quadFix, quad ? quadColorFixMatrix(eff) : null);
         int[] phaseBin = rawActive ? resolveRawVfPhaseBin(eff) : null;
         // This reset pushes default gains; invalidate the feed's config key
         // so the next feed re-pushes WB/CCM/black instead of trusting the
