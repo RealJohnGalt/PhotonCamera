@@ -12,8 +12,11 @@
             android:layout_width="match_parent"
             android:layout_height="match_parent" />
 
+    <!-- Fixed height: a wrap_content dialog with a match_parent backdrop
+         image measures to the full screen height. Sized to the content
+         (padding + spinner + label). -->
     <FrameLayout android:id="@+id/pending_dialog"
-            android:layout_width="136dp" android:layout_height="wrap_content"
+            android:layout_width="136dp" android:layout_height="112dp"
             android:layout_gravity="center"
             android:background="@drawable/pending_dialog_background"
             android:clipToOutline="true">
