@@ -91,6 +91,10 @@ struct PostState {
     void upload(const Resources& buffers) const;
     SampledR16f uploadLinearR16f(const std::vector<uint16_t>& texels, Size size) const;
     void submitBatch(bool resumeStage);
+    // Submits the recorded chunk without draining: the next segment keeps
+    // recording while the GPU works, and the next submitBatch() still
+    // awaits every outstanding chunk before any host data is read.
+    void submitDeferred();
     void download(const Resources& buffers, bool resumeStage = true);
     std::shared_ptr<kp::TensorT<uint32_t>> readbackSdr(const Sdr& plane, bool resumeStage = true);
     std::shared_ptr<kp::TensorT<uint32_t>> readbackSdr10(const Sdr10& plane, bool resumeStage = true);

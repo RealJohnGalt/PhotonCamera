@@ -227,6 +227,13 @@ void PostState::download(const Resources& buffers, bool resumeStage) {
     submitBatch(resumeStage);
 }
 
+void PostState::submitDeferred() {
+    submitChunk();
+    sequence->clear();
+    // Keep the pass cache: the submitted chunk still references its
+    // programs, and the next sync submitBatch() clears at the drain.
+}
+
 void PostState::submitBatch(bool resumeStage) {
     const char* stage = gpuTimings ? gpuTimings->stage() : nullptr;
     submitChunk();

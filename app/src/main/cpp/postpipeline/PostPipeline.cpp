@@ -107,7 +107,10 @@ struct FinishDemosaic {
     void run(PostState& s) const {
         // Recorded passes still own the Bayer input, CFA and tile scratch until the fence.
         s.cfa = {};
-        if (submit) s.submitBatch(false);
+        // Deferred: following stages consume no host data until the next
+        // histogram/download sync, so let recording overlap GPU execution
+        // instead of draining the queue here.
+        if (submit) s.submitDeferred();
     }
 };
 } // namespace
