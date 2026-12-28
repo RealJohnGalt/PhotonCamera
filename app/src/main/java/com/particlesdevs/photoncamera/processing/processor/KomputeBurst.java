@@ -166,6 +166,70 @@ public final class KomputeBurst {
         // Parallel remosaic pre-pass for multi-frame quad bursts (see
         // remosaicFramesParallel): null when not applicable.
         java.nio.ByteBuffer[] preRem = (quad && sGpuRemosaicState < 0) ? remosaicFramesParallel(ref) : null;
+        // Pipelined GPU remosaic: a producer thread remosaics frame i+1
+        // while this thread add()s frame i (the JNI remosaic is
+        // synchronous, so without this the two costs serialize). GPU
+        // submission stays serialized by the native remosaic mutex.
+        final java.util.concurrent.ArrayBlockingQueue<java.nio.ByteBuffer> remQueue =
+                (quad && preRem == null && frames.size() > 1)
+                        ? new java.util.concurrent.ArrayBlockingQueue<>(2) : null;
+        final java.nio.ByteBuffer remPoison = java.nio.ByteBuffer.allocate(0);
+        final java.util.concurrent.atomic.AtomicReference<Throwable> remError =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        Thread remProducer = null;
+        if (remQueue != null) {
+            remProducer = new Thread(() -> {
+                try {
+                    for (ImageFrame f : frames) {
+                        java.nio.ByteBuffer rem = Allocator.allocate(
+                                Math.multiplyExact(f.width, f.height) * 2);
+                        boolean gpuOk = false;
+                        if (sGpuRemosaicState >= 0) {
+                            try {
+                                gpuOk = nativeRemosaicQuadGpu(f.buffer, f.packedBits, f.fp16, rem,
+                                        f.width, f.height,
+                                        Parameters.quadPhaseForCrop(params.effectiveSensorMode,
+                                                f.cropOriginX, f.cropOriginY),
+                                        params.quadDetailGainR, params.quadDetailGainG,
+                                        params.quadDetailGainB,
+                                        PhotonCamera.getAppContext().getCacheDir().getAbsolutePath());
+                            } catch (Throwable t) {
+                                gpuOk = false;
+                            }
+                            if (gpuOk) {
+                                sGpuRemosaicState = 1;
+                            } else {
+                                sGpuRemosaicState = -1;
+                                nativeRemosaicQuad(f.buffer, f.packedBits, f.fp16, rem,
+                                        f.width, f.height,
+                                        Parameters.quadPhaseForCrop(params.effectiveSensorMode,
+                                                f.cropOriginX, f.cropOriginY),
+                                        params.quadDetailGainR, params.quadDetailGainG,
+                                        params.quadDetailGainB);
+                            }
+                        } else {
+                            nativeRemosaicQuad(f.buffer, f.packedBits, f.fp16, rem,
+                                    f.width, f.height,
+                                    Parameters.quadPhaseForCrop(params.effectiveSensorMode,
+                                            f.cropOriginX, f.cropOriginY),
+                                    params.quadDetailGainR, params.quadDetailGainG,
+                                    params.quadDetailGainB);
+                        }
+                        remQueue.put(rem);
+                    }
+                } catch (Throwable t) {
+                    remError.set(t);
+                } finally {
+                    try {
+                        remQueue.put(remPoison);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }, "remosaic-producer");
+            remProducer.setDaemon(true);
+            remProducer.start();
+        }
         int frameIndex = 0;
         for (ImageFrame frame : frames) {
             float[] h = useGyro && frame != ref ? GyroAlignment.between(ref, frame, params) : null;
@@ -183,7 +247,17 @@ public final class KomputeBurst {
                 // (parallel pre-pass or inline) is the fallback.
                 java.nio.ByteBuffer rem;
                 boolean gpuOk = false;
-                if (sGpuRemosaicState >= 0) {
+                if (remQueue != null) {
+                    try {
+                        rem = remQueue.take();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException("remosaic producer interrupted", e);
+                    }
+                    if (rem == remPoison) {
+                        throw new IllegalStateException("remosaic producer failed", remError.get());
+                    }
+                } else if (sGpuRemosaicState >= 0) {
                     rem = Allocator.allocate(Math.multiplyExact(frame.width, frame.height) * 2);
                     try {
                         gpuOk = nativeRemosaicQuadGpu(srcBuf, srcBits, srcFp16, rem, frame.width, frame.height,
@@ -219,6 +293,24 @@ public final class KomputeBurst {
                     frame.pair.iso, frame.pair.exposure, frameCropX, frameCropY, srcBinned,
                     frameHomography);
             frameIndex++;
+        }
+        if (remProducer != null) {
+            // Drain any undelivered buffers so the producer can finish,
+            // then join it before the native tensor-cache release below.
+            try {
+                boolean done = false;
+                while (!done) {
+                    java.nio.ByteBuffer r = remQueue.poll(100, java.util.concurrent.TimeUnit.MILLISECONDS);
+                    if (r == remPoison || (r == null && !remProducer.isAlive())) done = true;
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            try {
+                remProducer.join();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
         }
         // GPU remosaic tensors are burst-scoped: free them now (~700MB at
         // 50MP) so nothing is retained between shots; the next burst
