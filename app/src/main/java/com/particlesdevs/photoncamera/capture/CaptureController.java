@@ -1289,12 +1289,23 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             return;
         mBackgroundThread.quitSafely();
         try {
-            mBackgroundThread.join();
+            // Bounded join: an unbounded join here hangs the caller (mode
+            // switches run this on the main thread) forever if a queued
+            // callback is stuck, e.g. a native GL import in the RAW VF feed
+            // path during teardown. On timeout keep the thread/handler refs
+            // (startBackgroundThread reuses them coherently): a wedged
+            // thread degrades to slow switches instead of a permanent hang.
+            mBackgroundThread.join(2000);
+            if (mBackgroundThread.isAlive()) {
+                Log.e(TAG, "stopBackgroundThread(): timeout after 2000ms, keeping stuck thread");
+                return;
+            }
             mBackgroundThread = null;
             mBackgroundHandler = null;
             Log.d(TAG, "stopBackgroundThread() called from \"" + Thread.currentThread().getName() + "\" Thread");
         } catch (InterruptedException e) {
             Log.e(TAG, Log.getStackTraceString(e));
+            Thread.currentThread().interrupt();
         }
     }
 
