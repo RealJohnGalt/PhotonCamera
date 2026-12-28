@@ -66,10 +66,9 @@ void ABLC::run(PostState& s) {
         // Consume the samples like takeHistogramSamples, without awaiting.
         const auto samples = s.histogramSamples;
         s.histogramSamples = {};
-        auto binsBuf = std::static_pointer_cast<kp::TensorT<uint32_t>>(
-                gpu::pooledTensorWords(s.gpu, size_t(3 * bins)));
-        auto wordsTensor = std::static_pointer_cast<kp::TensorT<uint32_t>>(samples.deviceWords);
         blackPlane = {std::static_pointer_cast<kp::Image>(gpu::pooledHalfImage(s.gpu, 3, 1, 4)), {3, 1}};
+        auto binsBuf = std::static_pointer_cast<kp::TensorT<uint32_t>>(
+                binHistogramGpu(s, samples, bins, {g * (bins - 1), g * (bins - 1), g * (bins - 1)}, offset));
         auto barrier = [&](const std::shared_ptr<kp::Memory>& buf, vk::AccessFlagBits srcA,
                            vk::AccessFlagBits dstA, vk::PipelineStageFlagBits srcS,
                            vk::PipelineStageFlagBits dstS) {
@@ -78,25 +77,6 @@ void ABLC::run(PostState& s) {
         constexpr auto cs = vk::PipelineStageFlagBits::eComputeShader;
         constexpr auto sw = vk::AccessFlagBits::eShaderWrite;
         constexpr auto sr = vk::AccessFlagBits::eShaderRead;
-        // Clear bins.
-        auto clearProg = s.passes.useProgram<shaders::histogram_bin>(Size{3 * bins, 1});
-        clearProg.setVar(shaders::histogram_bin::uMode, 0);
-        clearProg.setVar(shaders::histogram_bin::uBins, bins);
-        clearProg.bindInputs(shaders::histogram_bin::Samples({wordsTensor, samples.size}))
-                 .writeTo(shaders::histogram_bin::Bins({binsBuf, {3 * bins, 1}}));
-        barrier(binsBuf, sw, sw, cs, cs);
-        // Bin gathered samples (same quantize as the Halide path).
-        auto binProg = s.passes.useProgram<shaders::histogram_bin>(samples.size);
-        binProg.setVar(shaders::histogram_bin::uMode, 1);
-        binProg.setVar(shaders::histogram_bin::uBins, bins);
-        binProg.setVar(shaders::histogram_bin::uScale, std::array<float, 3>{g * (bins - 1), g * (bins - 1), g * (bins - 1)});
-        binProg.setVar(shaders::histogram_bin::uOffset, offset);
-        binProg.setVar(shaders::histogram_bin::uExtentX, samples.size.x);
-        binProg.setVar(shaders::histogram_bin::uExtentY, samples.size.y);
-        binProg.setVar(shaders::histogram_bin::uRowWords, samples.rowBytes / 4);
-        binProg.bindInputs(shaders::histogram_bin::Samples({wordsTensor, samples.size}))
-               .writeTo(shaders::histogram_bin::Bins({binsBuf, {3 * bins, 1}}));
-        barrier(binsBuf, sw, sr, cs, cs);
         // Black-level search (replicates the CPU math below in-shader).
         auto analyzeProg = s.passes.useProgram<shaders::ablc_analyze>(Size{256, 1});
         analyzeProg.setVar(shaders::ablc_analyze::uNoiseTerm, float((4 - 2.326) * noise * gain));

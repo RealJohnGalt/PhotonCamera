@@ -39,7 +39,6 @@ class ModernInitial final : public ToneNode {
 template <class Shader> void ModernInitial::render(PostState& s) {
     typename Shader::Parameters p;
     colorTransform(p, s);
-    p.adaptiveWhitePoint = s.adaptiveWhitePoint;
     p.SATURATION = s.settings.demosaicing == Demosaicing::monochrome ? 0 : tone.saturation;
     p.CONTRAST = tone.contrast;
     p.SHADOWS = tone.shadows;
@@ -51,7 +50,8 @@ template <class Shader> void ModernInitial::render(PostState& s) {
         program.setVars(p);
         program
             .bindInputs(Shader::InputBuffer(s.rgb), Shader::GainMap(s.gainMap), profile...,
-                        Shader::ExposureCurve(s.exposureCurve))
+                        Shader::ExposureCurve(s.exposureCurve),
+                        Shader::AdaptiveWhitePoint(s.adaptiveWhitePointPlane))
             .writeTo(out);
     };
     if constexpr (Shader::Variant::USE_HSV)

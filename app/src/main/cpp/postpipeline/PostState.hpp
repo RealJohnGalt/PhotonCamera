@@ -61,7 +61,9 @@ struct PostState {
     Rgba resolveKernelMap();
     Rgba resolveFreshKernelMap();
     Size captureSize = image;
-    Scalar sceneLuma{}, exposureCurve{};
+    Scalar sceneLuma{};
+    Plane<Format::rgba16f> exposureCurve{};
+    Plane<Format::rgba16f> adaptiveWhitePointPlane{};
     Rgba gainMap{};
     float sharpenScale = 1.f;
     float adaptiveWhitePoint = 1, rawClipLevel = 1;

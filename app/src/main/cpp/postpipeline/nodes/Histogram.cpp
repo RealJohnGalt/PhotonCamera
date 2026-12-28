@@ -1,4 +1,6 @@
 #include "Histogram.hpp"
+#include "framework/kompute/ComputeContext.hpp"
+#include "histogram_bin.hpp"
 #include "photon_histogram.hpp"
 #include <stdexcept>
 
@@ -27,6 +29,39 @@ std::vector<uint32_t> sdrHistogram(PostState& frame, int bins) {
                                       bins, counts.data()) != 0)
         throw std::runtime_error("Halide RGBA8 histogram failed");
     return counts;
+}
+
+std::shared_ptr<kp::Memory> binHistogramGpu(PostState& frame, const HistogramSamples& samples,
+                                            int bins, const std::array<float, 3>& scale, float offset) {
+    auto binsBuf = std::static_pointer_cast<kp::TensorT<uint32_t>>(
+            gpu::pooledTensorWords(frame.gpu, size_t(3 * bins)));
+    auto wordsTensor = std::static_pointer_cast<kp::TensorT<uint32_t>>(samples.deviceWords);
+    auto barrier = [&](const std::shared_ptr<kp::Memory>& buf, vk::AccessFlagBits srcA,
+                       vk::AccessFlagBits dstA, vk::PipelineStageFlagBits srcS,
+                       vk::PipelineStageFlagBits dstS) {
+        frame.sequence->record<kp::OpMemoryBarrier>(Resources{buf}, srcA, dstA, srcS, dstS);
+    };
+    constexpr auto cs = vk::PipelineStageFlagBits::eComputeShader;
+    constexpr auto sw = vk::AccessFlagBits::eShaderWrite;
+    constexpr auto sr = vk::AccessFlagBits::eShaderRead;
+    auto clearProg = frame.passes.useProgram<shaders::histogram_bin>(Size{3 * bins, 1});
+    clearProg.setVar(shaders::histogram_bin::uMode, 0);
+    clearProg.setVar(shaders::histogram_bin::uBins, bins);
+    clearProg.bindInputs(shaders::histogram_bin::Samples({wordsTensor, samples.size}))
+             .writeTo(shaders::histogram_bin::Bins({binsBuf, {3 * bins, 1}}));
+    barrier(binsBuf, sw, sw, cs, cs);
+    auto binProg = frame.passes.useProgram<shaders::histogram_bin>(samples.size);
+    binProg.setVar(shaders::histogram_bin::uMode, 1);
+    binProg.setVar(shaders::histogram_bin::uBins, bins);
+    binProg.setVar(shaders::histogram_bin::uScale, scale);
+    binProg.setVar(shaders::histogram_bin::uOffset, offset);
+    binProg.setVar(shaders::histogram_bin::uExtentX, samples.size.x);
+    binProg.setVar(shaders::histogram_bin::uExtentY, samples.size.y);
+    binProg.setVar(shaders::histogram_bin::uRowWords, samples.rowBytes / 4);
+    binProg.bindInputs(shaders::histogram_bin::Samples({wordsTensor, samples.size}))
+           .writeTo(shaders::histogram_bin::Bins({binsBuf, {3 * bins, 1}}));
+    barrier(binsBuf, sw, sr, cs, cs);
+    return binsBuf;
 }
 
 std::array<uint32_t, 512> gainmapHistogram(PostState& frame) {

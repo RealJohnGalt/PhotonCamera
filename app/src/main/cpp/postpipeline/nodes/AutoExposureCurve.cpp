@@ -71,6 +71,7 @@ struct AutoExposureCurve {
 #ifndef PHOTON_DISCOVER_TUNABLES
 #include "PostNodes.hpp"
 #include "Histogram.hpp"
+#include "ae_analyze.hpp"
 #include "halfConvert.h"
 #include <algorithm>
 #include <numeric>
@@ -135,6 +136,47 @@ void AutoExposureCurve::run(PostState& s) {
     extent[1] = std::max(extent[1],
                          float(std::pow((std::cbrt(double(extent[0])) + std::cbrt(double(extent[2]))) * .5, 3)));
     for (int c = 0; c < 3; ++c) inverse[c] = 1 / extent[c];
+    if (n == 256 && s.histogramSamples.source == HistogramSource::rgb &&
+        s.histogramSamples.deviceWords) {
+        // GPU path: bin + curve search in-sequence, no host sync. The
+        // analyze kernel replicates measure()/estimate() below exactly.
+        const auto samples = s.histogramSamples;
+        s.histogramSamples = {};
+        auto binsBuf = std::static_pointer_cast<kp::TensorT<uint32_t>>(
+                binHistogramGpu(s, samples, n, inverse, 0.f));
+        Plane<Format::rgba16f> curvePlane{
+            std::static_pointer_cast<kp::Image>(gpu::pooledHalfImage(s.gpu, 1024, 1, 4)), {1024, 1}};
+        Plane<Format::rgba16f> awpPlane{
+            std::static_pointer_cast<kp::Image>(gpu::pooledHalfImage(s.gpu, 1, 1, 4)), {1, 1}};
+        auto prog = s.passes.useProgram<shaders::ae_analyze>(Size{256, 1});
+        prog.setVar(shaders::ae_analyze::uExtent, std::array<float, 3>{extent[0], extent[1], extent[2]});
+        prog.setVar(shaders::ae_analyze::uTarget, t.target);
+        prog.setVar(shaders::ae_analyze::uFill, t.fillCoefficient);
+        prog.setVar(shaders::ae_analyze::uGainMax, t.gainMax);
+        prog.setVar(shaders::ae_analyze::uNoiseMax, t.noiseMax);
+        prog.setVar(shaders::ae_analyze::uVariance, float(s.settings.noiseS * .5 + s.settings.noiseO));
+        prog.setVar(shaders::ae_analyze::uWhiteApply, t.whiteApply);
+        prog.setVar(shaders::ae_analyze::uEnableWP, t.enableWP ? 1.0f : 0.0f);
+        prog.setVar(shaders::ae_analyze::uGammaMix, t.applyGammaMix);
+        prog.setVar(shaders::ae_analyze::uHighlight, t.highlightCompression ? 1.0f : 0.0f);
+        prog.setVar(shaders::ae_analyze::uKneeMax, t.kneeMax);
+        prog.setVar(shaders::ae_analyze::uKneeMin, t.kneeMin);
+        prog.setVar(shaders::ae_analyze::uKneeRef, t.kneeRef);
+        prog.setVar(shaders::ae_analyze::uClipTol, t.clipTolerance);
+        prog.setVar(shaders::ae_analyze::uAdaptiveEnable, t.adaptiveWhitePointEnable ? 1.0f : 0.0f);
+        prog.setVar(shaders::ae_analyze::uInitialAwp, s.adaptiveWhitePoint);
+        prog.bindInputs(shaders::ae_analyze::Bins({binsBuf, {3 * n, 1}}))
+            .writeTo(shaders::ae_analyze::ExposureCurve(curvePlane),
+                     shaders::ae_analyze::AdaptiveWhitePoint(awpPlane));
+        constexpr auto cs = vk::PipelineStageFlagBits::eComputeShader;
+        s.sequence->record<kp::OpMemoryBarrier>(Resources{curvePlane.memory},
+            vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eShaderRead, cs, cs);
+        s.sequence->record<kp::OpMemoryBarrier>(Resources{awpPlane.memory},
+            vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eShaderRead, cs, cs);
+        s.exposureCurve = curvePlane;
+        s.adaptiveWhitePointPlane = awpPlane;
+        return;
+    }
     auto hist = rgbHistogram(s, n, inverse);
     std::vector<float> mapped(3 * n);
     auto measure = [&] {
@@ -178,7 +220,15 @@ void AutoExposureCurve::run(PostState& s) {
         curve[i] = f32ToF16(std::clamp(v, 0.f, 1.f));
     }
     Size size{int(curve.size()), 1};
-    s.exposureCurve = {s.uploadHalf(curve.data(), size, 1), size};
+    {
+        std::vector<uint16_t> curve4(curve.size() * 4, 0);
+        for (size_t i = 0; i < curve.size(); ++i) curve4[i * 4] = curve[i];
+        s.exposureCurve = {s.uploadHalf(curve4.data(), size, 4), size};
+    }
+    {
+        uint16_t awpHalf[4] = {f32ToF16(s.adaptiveWhitePoint), 0, 0, 0};
+        s.adaptiveWhitePointPlane = {s.uploadHalf(awpHalf, {1, 1}, 4), {1, 1}};
+    }
 }
 
 PHOTON_NODE(AutoExposureCurve, (const ToneSettings&));

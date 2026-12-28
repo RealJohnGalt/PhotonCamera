@@ -182,6 +182,7 @@ post_fragment(dilate "${post_shader_dir}/Bayer2Float/opposeddilate.glsl" --compu
 post_fragment(levelcorrection "${post_shader_dir}/ABLC/levelcorrection.glsl")
 post_fragment(histogram_bin "${post_shader_dir}/histogram_bin.glsl" --compute 16 8)
 post_fragment(ablc_analyze "${post_shader_dir}/ABLC/ablc_analyze.glsl" --compute 256 1)
+post_fragment(ae_analyze "${post_shader_dir}/ABLC/ae_analyze.glsl" --compute 256 1)
 set(llf "${post_shader_dir}/local_laplacian2")
 post_fragment(down_rgb "${llf}/downsample.glsl" --define INPUT_RGB=1 --scalar Output)
 post_fragment(down_luma "${llf}/downsample.glsl" --scalar InputBuffer --scalar Output)
@@ -206,8 +207,7 @@ foreach(watermark RANGE 0 1)
     post_fragment(rotate${watermark}_10 "${post_shader_dir}/RotateWatermark/addwatermark_rotate.glsl" --zero-border InputBuffer --unorm10-output --define WATERMARK=${watermark})
 endforeach()
 post_fragment(quantize10 "${post_shader_dir}/quantize10.glsl" --unorm10 InputBuffer --unorm-output)
-set(initial_args --large --define EXPOCURVE=1
-    --scalar ExposureCurve)
+set(initial_args --large --define EXPOCURVE=1)
 foreach(hsv RANGE 0 1)
     foreach(lut RANGE 0 1)
         post_fragment(initial_${hsv}${lut} "${post_shader_dir}/Initial/initial.glsl" ${initial_args}
@@ -215,7 +215,7 @@ foreach(hsv RANGE 0 1)
     endforeach()
 endforeach()
 foreach(hsv RANGE 0 1)
-    post_fragment(modern_${hsv} "${post_shader_dir}/Initial/modern.glsl" --large --define EXPOCURVE=1 --scalar ExposureCurve
+    post_fragment(modern_${hsv} "${post_shader_dir}/Initial/modern.glsl" --large --define EXPOCURVE=1
         --define USE_HSV=${hsv} --float-image HSVMap)
 endforeach()
 post_fragment(anisoupscale "${post_shader_dir}/upscalecrop/anisoupscale.glsl")

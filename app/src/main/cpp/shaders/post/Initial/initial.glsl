@@ -9,7 +9,7 @@ uniform sampler2D ExposureCurve;
 // scene white above display white on HDR scenes (1.0 = whites already at
 // display white). Dividing the input by it anchors whites at 1.0; the AE
 // estimates its curve on the same divided domain.
-uniform float adaptiveWhitePoint;
+uniform sampler2D AdaptiveWhitePoint;
 uniform sampler2D GainMap;
 uniform sampler2D HSVMap;
 uniform sampler2D PostLut;
@@ -624,7 +624,7 @@ void main() {
     // whites anchor at 1.0 before the SDR tone chain. Without it the chain's
     // clamps (applyColorSpace, the final output clamp) destroy the over-range
     // highlight detail before the exposure curve could fold it in.
-    sRGB /= adaptiveWhitePoint;
+    sRGB /= texelFetch(AdaptiveWhitePoint, ivec2(0, 0), 0).r;
     #endif
     float br = (sRGB.r+sRGB.g+sRGB.b)/3.0;
     vec4 gains = textureBicubicHardware(GainMap, (vec2(xy) + vec2(u_tileOrigin)) / u_fullSize);

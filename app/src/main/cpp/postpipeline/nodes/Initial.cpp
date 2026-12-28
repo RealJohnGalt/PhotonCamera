@@ -88,7 +88,6 @@ template <class Shader> void Initial::render(PostState& s) {
     colorTransform(p, s);
     const auto& t = tone.initial;
     p.u_fullSize = {float(s.captureSize.x), float(s.captureSize.y)};
-    p.adaptiveWhitePoint = s.adaptiveWhitePoint;
     p.SATURATION = p.SATURATION2 = s.settings.demosaicing == Demosaicing::monochrome ? 0 : tone.saturation;
     p.CONTRAST = tone.contrast;
     p.SHADOWS = tone.shadows;
@@ -128,6 +127,7 @@ template <class Shader> void Initial::render(PostState& s) {
             program.setVars(p);
             program
                 .bindInputs(Shader::InputBuffer(s.rgb), Shader::ExposureCurve(s.exposureCurve),
+                            Shader::AdaptiveWhitePoint(s.adaptiveWhitePointPlane),
                             Shader::GainMap(s.gainMap), profile...)
                 .writeTo(out);
         },

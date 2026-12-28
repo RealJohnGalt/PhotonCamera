@@ -7,7 +7,7 @@ uniform sampler2D ExposureCurve;
 // display white). Dividing the input by it anchors whites at 1.0; the AE
 // estimates its curve on the same divided domain. Clamped to >= 1.0 so an
 // unset uniform degrades to identity instead of divide-by-zero black.
-uniform float adaptiveWhitePoint;
+uniform sampler2D AdaptiveWhitePoint;
 //Color mat's
 uniform mat3 sensorToIntermediate; // Camera RGB to a wide-gamut colorspace (white balance baked in)
 uniform mat3 intermediateToSRGB; // Wide-gamut colorspace to sRGB
@@ -111,7 +111,7 @@ void main() {
     xy = mirrorCoords(xy,activeSize);
     vec3 sRGB = texelFetch(InputBuffer, xy, 0).rgb;
     #if EXPOCURVE == 1
-    sRGB /= max(adaptiveWhitePoint, 1.0);
+    sRGB /= max(texelFetch(AdaptiveWhitePoint, ivec2(0, 0), 0).r, 1.0);
     // AutoExposureCurve response baked into a 1D LUT, sampled on the final
     // display-encoded value.
     //sRGB = applyExposureCurve(sRGB);
