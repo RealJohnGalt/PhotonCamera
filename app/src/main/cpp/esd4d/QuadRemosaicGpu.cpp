@@ -99,104 +99,20 @@ float residSigmaOf(const uint32_t* words, int w, int h) {
     return std::min(samples[mid] / 0.6745f, 32.f);
 }
 
-// Burst-scoped tensor sets (two slots for frame pipelining): allocated on
-// a burst's first frames, released between bursts by
-// releaseRemosaicQuadTensorCache() so nothing is retained at app level.
-// All state is guarded by remosaicMutex(); remosaicQuadGpu calls are
-// serialized, but GPU work is pipelined across frames: frame N+1's
-// memcpy-in + A/B submission and frame N-1's memcpy-out overlap GPU
-// execution instead of draining the queue every frame.
-struct TensorSet {
+// Burst-scoped tensor cache: allocated on a burst's first frame, released
+// between bursts by releaseRemosaicQuadTensorCache() so ~700MB of host
+// tensors is not retained at app level. All access under remosaicMutex().
+struct TensorCache {
     size_t inWords = 0, planeWords = 0, meanWords = 0;
     std::shared_ptr<kp::TensorT<uint32_t>> input, unpacked, means, coarseG, resid, outT;
 };
-TensorSet& tensorSet(int slot) {
-    static TensorSet sets[2];
-    return sets[slot];
-}
-struct PendingFrame {
-    int slot = 0;
-    uint16_t* dst = nullptr;
-    int w = 0, h = 0;
-    int phase = 0;
-    float gainR = 0.f, gainG = 0.f, gainB = 0.f;
-    std::shared_ptr<kp::Sequence> seqAB, seqC;
-    bool cSubmitted = false;
-};
-std::vector<PendingFrame>& pendingFrames() {
-    static std::vector<PendingFrame> pending;
-    return pending;
-}
-int& nextSlotIndex() {
-    static int next = 0;
-    return next;
-}
-kp::Manager*& savedGpu() {
-    static kp::Manager* gpu = nullptr;
-    return gpu;
+TensorCache& tensorCache() {
+    static TensorCache cache;
+    return cache;
 }
 std::mutex& remosaicMutex() {
     static std::mutex mutex;
     return mutex;
-}
-TensorPass& passAFor(int slot) { static TensorPass passes[2]; return passes[slot]; }
-TensorPass& passBFor(int slot) { static TensorPass passes[2]; return passes[slot]; }
-TensorPass& passCFor(int slot) { static TensorPass passes[2]; return passes[slot]; }
-
-void ensureTensors(kp::Manager& gpu, TensorSet& tc, size_t inWords, size_t pixels,
-                   unsigned mw, unsigned mh) {
-    if (tc.inWords != inWords) {
-        tc.input = gpu.tensorT<uint32_t>(inWords, Memory::eHost);
-        tc.inWords = inWords;
-    }
-    if (tc.planeWords != pixels / 2) {
-        tc.unpacked = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
-        tc.coarseG = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
-        tc.resid = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
-        tc.outT = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
-        tc.planeWords = pixels / 2;
-    }
-    if (tc.meanWords != size_t(mw) * mh) {
-        tc.means = gpu.tensorT<uint32_t>(size_t(mw) * mh, Memory::eHost);
-        tc.meanWords = size_t(mw) * mh;
-    }
-}
-
-// Advance the oldest pending frame one stage: submit its C composite if
-// only A/B ran, otherwise await C and copy out to the caller's buffer.
-void advanceOldest(kp::Manager& gpu) {
-    PendingFrame& pf = pendingFrames().front();
-    TensorSet& tc = tensorSet(pf.slot);
-    if (!pf.cSubmitted) {
-        pf.seqAB->evalAwait();
-        const float sigma = residSigmaOf(tc.resid->data(), pf.w, pf.h);
-        auto seqC = gpu.sequence();
-        const unsigned mw = unsigned(pf.w / 2), mh = unsigned(pf.h / 2);
-        {
-            using ShaderC = shaders::quad_remosaic_c;
-            auto prog = passCFor(pf.slot).useProgram(gpu, *seqC, assets::quad_remosaic_c, mw, mh);
-            prog.setVar(ShaderC::rawSize, {pf.w, pf.h});
-            prog.setVar(ShaderC::phaseXY, {pf.phase & 1, (pf.phase >> 1) & 1});
-            prog.setVar(ShaderC::gains, {pf.gainR, pf.gainG, pf.gainB});
-            prog.setVar(ShaderC::residSigma, sigma);
-            prog.bindInputs(ShaderC::Means(tc.means), ShaderC::CoarseG(tc.coarseG), ShaderC::Resid(tc.resid))
-                .writeTo(ShaderC::Output(tc.outT));
-        }
-        seqC->record<kp::OpMemoryBarrier>(Buffers{tc.outT}, Access::eShaderWrite, Access::eHostRead,
-                                          Stage::eComputeShader, Stage::eHost);
-        seqC->evalAsync();
-        pf.seqC = seqC;
-        pf.seqAB.reset();
-        pf.cSubmitted = true;
-        return;
-    }
-    pf.seqC->evalAwait();
-    std::memcpy(pf.dst, tc.outT->data(), size_t(pf.w) * size_t(pf.h) * 2);
-    pendingFrames().erase(pendingFrames().begin());
-}
-
-void flushPending(kp::Manager& gpu) {
-    while (!pendingFrames().empty()) advanceOldest(gpu);
 }
 } // namespace
 
@@ -207,95 +123,92 @@ bool remosaicQuadGpu(gpu::ComputeContext& context, const uint8_t* src, size_t sr
         if (w < 4 || h < 4 || (w & 1) || (h & 1) || !src || !dst) return false;
         std::lock_guard<std::mutex> lock(remosaicMutex());
         auto& gpu = context.device();
-        savedGpu() = &gpu;
         if (gpu.getDeviceProperties().deviceType == vk::PhysicalDeviceType::eDiscreteGpu)
             return false;
         const size_t pixels = size_t(w) * size_t(h);
         const unsigned mw = unsigned(w / 2), mh = unsigned(h / 2);
-        const int slot = 0; // TEMP-BISECT: single slot
-        // A slot's tensors may only be overwritten once its previous frame
-        // has been fully copied out.
-        while (!pendingFrames().empty() && pendingFrames().front().slot == slot)
-            advanceOldest(gpu);
         const float thresh = prefilterThresh(src, w, h, packedMode);
         const size_t inWords = (srcBytes + 3) / 4;
-        TensorSet& tc = tensorSet(slot);
-        ensureTensors(gpu, tc, inWords, pixels, mw, mh);
-        std::memcpy(tc.input->data(), src, srcBytes);
+        // Burst-scoped tensor cache (see TensorCache above): reuse one set
+        // across the burst's frames; fresh allocations cost ~230ms at 50MP.
+        TensorCache& tcache = tensorCache();
+        if (tcache.inWords != inWords) {
+            tcache.input = gpu.tensorT<uint32_t>(inWords, Memory::eHost);
+            tcache.inWords = inWords;
+        }
+        auto input = tcache.input;
+        std::memcpy(input->data(), src, srcBytes);
+        if (tcache.planeWords != pixels / 2) {
+            tcache.unpacked = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
+            tcache.coarseG = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
+            tcache.resid = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
+            tcache.outT = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
+            tcache.planeWords = pixels / 2;
+        }
+        if (tcache.meanWords != size_t(mw) * mh) {
+            tcache.means = gpu.tensorT<uint32_t>(size_t(mw) * mh, Memory::eHost);
+            tcache.meanWords = size_t(mw) * mh;
+        }
+        auto unpacked = tcache.unpacked;
+        auto means = tcache.means;
+        auto coarseG = tcache.coarseG;
+        auto resid = tcache.resid;
+        auto outT = tcache.outT;
+        static TensorPass passA, passB, passC;
         auto seq = gpu.sequence();
         {
             using ShaderA = shaders::quad_remosaic_a;
-            auto prog = passAFor(slot).useProgram(gpu, *seq, assets::quad_remosaic_a, mw, mh);
+            auto prog = passA.useProgram(gpu, *seq, assets::quad_remosaic_a, mw, mh);
             prog.setVar(ShaderA::rawSize, {w, h});
             prog.setVar(ShaderA::packedMode, packedMode);
             prog.setVar(ShaderA::planeMode, 0u);
             prog.setVar(ShaderA::thresh, thresh);
-            prog.bindInputs(ShaderA::Input(tc.input), ShaderA::Means(tc.means)).writeTo(ShaderA::Unpacked(tc.unpacked));
+            prog.bindInputs(ShaderA::Input(input), ShaderA::Means(means)).writeTo(ShaderA::Unpacked(unpacked));
         }
         // Means are fused into the unpack dispatch (same thread holds the
         // filtered 2x2 block), so one barrier covers both planes before B.
-        seq->record<kp::OpMemoryBarrier>(Buffers{tc.unpacked, tc.means}, Access::eShaderWrite, Access::eShaderRead,
+        seq->record<kp::OpMemoryBarrier>(Buffers{unpacked, means}, Access::eShaderWrite, Access::eShaderRead,
                                          Stage::eComputeShader, Stage::eComputeShader);
         {
             using ShaderB = shaders::quad_remosaic_b;
             const std::array<int, 2> phaseXY{phase & 1, (phase >> 1) & 1};
-            // Single multi-output dispatch writes CoarseG + Resid; resid
-            // uses the in-register coarse values.
-            auto prog = passBFor(slot).useProgram(gpu, *seq, assets::quad_remosaic_b, mw, mh);
+            // Single dispatch writes all four planes (multi-output
+            // TensorPass); resid uses the in-register coarse values.
+            auto prog = passB.useProgram(gpu, *seq, assets::quad_remosaic_b, mw, mh);
             prog.setVar(ShaderB::rawSize, {w, h});
             prog.setVar(ShaderB::phaseXY, phaseXY);
-            prog.bindInputs(ShaderB::Means(tc.means), ShaderB::Unpacked(tc.unpacked))
-                .writeTo(ShaderB::CoarseG(tc.coarseG), ShaderB::Resid(tc.resid));
+            prog.bindInputs(ShaderB::Means(means), ShaderB::Unpacked(unpacked))
+                .writeTo(ShaderB::CoarseG(coarseG), ShaderB::Resid(resid));
         }
-        seq->record<kp::OpMemoryBarrier>(Buffers{tc.coarseG, tc.resid},
+        seq->record<kp::OpMemoryBarrier>(Buffers{coarseG, resid},
                                          Access::eShaderWrite, Access::eShaderRead,
-                                         Stage::eComputeShader, Stage::eHost);
-        seq->evalAsync();
-        PendingFrame pf;
-        pf.slot = slot;
-        pf.dst = dst;
-        pf.w = w;
-        pf.h = h;
-        pf.phase = phase;
-        pf.gainR = gainR;
-        pf.gainG = gainG;
-        pf.gainB = gainB;
-        pf.seqAB = seq;
-        pendingFrames().push_back(std::move(pf));
-        // Keep at most the current frame unsubmitted-to-C: submit the
-        // oldest frame's composite and copy out the one before it. The
-        // copy runs on CPU while this frame's A/B executes on the GPU.
-        while (pendingFrames().size() > 1) advanceOldest(gpu);
-        flushPending(gpu); // TEMP-BISECT: synchronous completion per call
+                                         Stage::eComputeShader, Stage::eHost)->eval();
+        const float residSigma = residSigmaOf(resid->data(), w, h);
+        auto seq2 = gpu.sequence();
+        {
+            using ShaderC = shaders::quad_remosaic_c;
+            auto prog = passC.useProgram(gpu, *seq2, assets::quad_remosaic_c, mw, mh);
+            prog.setVar(ShaderC::rawSize, {w, h});
+            prog.setVar(ShaderC::phaseXY, {phase & 1, (phase >> 1) & 1});
+            prog.setVar(ShaderC::gains, {gainR, gainG, gainB});
+            prog.setVar(ShaderC::residSigma, residSigma);
+            prog.bindInputs(ShaderC::Means(means), ShaderC::CoarseG(coarseG), ShaderC::Resid(resid))
+                .writeTo(ShaderC::Output(outT));
+        }
+        seq2->record<kp::OpMemoryBarrier>(Buffers{outT}, Access::eShaderWrite, Access::eHostRead,
+                                          Stage::eComputeShader, Stage::eHost)->eval();
+        std::memcpy(dst, outT->data(), pixels * 2);
         return true;
     } catch (const std::exception&) {
-        // Best-effort: complete already-submitted frames so their caller
-        // buffers are valid; the failing frame's buffer is rewritten by
-        // the caller's CPU fallback. Device-lost here is fatal regardless.
-        try {
-            std::lock_guard<std::mutex> lock2(remosaicMutex());
-            if (savedGpu()) flushPending(*savedGpu());
-        } catch (...) {
-        }
         return false;
     }
 }
 
-// Burst end: complete any pipelined frames (their Java dst buffers must
-// be filled before merge reads them), then free the tensor sets. In-flight
-// remosaic calls hold their own shared_ptr copies, so the lock makes this
-// safe under concurrent bursts; the next call reallocates. No-op when
-// nothing is pending or cached.
+// Free the burst-scoped tensor cache. In-flight remosaic calls hold their
+// own shared_ptr copies, so this is safe under concurrent bursts; the next
+// call reallocates. No-op when the cache is empty.
 void releaseRemosaicQuadTensorCache() {
     std::lock_guard<std::mutex> lock(remosaicMutex());
-    if (savedGpu()) {
-        try {
-            flushPending(*savedGpu());
-        } catch (...) {
-        }
-    }
-    tensorSet(0) = TensorSet{};
-    tensorSet(1) = TensorSet{};
-    nextSlotIndex() = 0;
+    tensorCache() = TensorCache{};
 }
 } // namespace photon::esd4d
