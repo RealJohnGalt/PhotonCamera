@@ -2730,7 +2730,18 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                         physicalID, map, vendor, size, white);
                 Log.d(TAG, "Sensor " + physicalID + " RAW stream at " + size + " (white " + white + "): "
                         + (format == RAW_FORMAT ? "RAW_SENSOR" : "RAW" + RawFormat.packedBits(format)));
-                if (format != RAW_FORMAT) return newTargetReader(size, format, maxImages);
+                if (format != RAW_FORMAT) {
+                    // Packed RAW10 buffers are not EGL-importable on this
+                    // gralloc (glEGLImageTargetTexture2D fails every frame),
+                    // which kills the RAW viewfinder feed. In RAW-VF modes
+                    // the reader must stay RAW_SENSOR (fixup6 behavior);
+                    // packed streams remain for non-VF modes.
+                    if (mode == CameraMode.PHOTO || mode == CameraMode.NIGHT || mode == CameraMode.MOTION) {
+                        Log.d(TAG, "Packed RAW not used for RAW VF at " + size + "; using RAW_SENSOR");
+                    } else {
+                        return newTargetReader(size, format, maxImages);
+                    }
+                }
             } catch (RuntimeException e) {
                 // Some frameworks advertise packed streams but reject them in ImageReader.
                 Log.w(TAG, "Packed RAW unavailable at " + size + "; using RAW_SENSOR", e);
