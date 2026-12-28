@@ -4,8 +4,12 @@ import android.app.Activity;
 import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
+import android.graphics.Bitmap;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
+import android.view.View;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.Toast;
 
 import androidx.annotation.Nullable;
@@ -26,6 +30,7 @@ import com.particlesdevs.photoncamera.gallery.ui.fragments.ImageLibraryFragment;
 import com.particlesdevs.photoncamera.gallery.ui.fragments.ImageViewerFragment;
 import com.particlesdevs.photoncamera.gallery.viewmodel.GalleryViewModel;
 import com.particlesdevs.photoncamera.settings.PreferenceKeys;
+import com.particlesdevs.photoncamera.ui.camera.PendingCaptureState;
 import com.particlesdevs.photoncamera.util.SecureCameraHelper;
 import com.particlesdevs.photoncamera.util.SystemBarsHelper;
 
@@ -35,6 +40,10 @@ import java.util.List;
 public class GalleryActivity extends BaseActivity {
     private GalleryViewModel viewModel;
     private boolean libraryVisible;
+    private FrameLayout pendingChip;
+    private ImageView pendingChipImage;
+    private boolean pendingChipWasShown;
+    private final Runnable pendingCaptureListener = this::renderPendingCaptureChip;
 
     private boolean externalUsage = false;
 
@@ -69,6 +78,10 @@ public class GalleryActivity extends BaseActivity {
                 && intent.getData() != null;
         if (!openExternalImage) viewModel.loadInitialMedia();
         setContentView(R.layout.activity_gallery);
+        pendingChip = findViewById(R.id.pending_chip_activity);
+        pendingChipImage = findViewById(R.id.pending_chip_activity_image);
+        PendingCaptureState.addListener(pendingCaptureListener);
+        renderPendingCaptureChip();
         GalleryRawReprocessor rawReprocessor = new ViewModelProvider(this).get(GalleryRawReprocessor.class);
         NavHostFragment galleryHost = (NavHostFragment) getSupportFragmentManager()
                 .findFragmentById(R.id.gallery_navigation_host);
@@ -90,6 +103,29 @@ public class GalleryActivity extends BaseActivity {
         }
     }
     
+    /** Shows the newest pending shot (snapshot + spinner) until its save lands. */
+    private void renderPendingCaptureChip() {
+        if (pendingChip == null) return;
+        boolean pending = PendingCaptureState.isPending();
+        pendingChip.setVisibility(pending ? View.VISIBLE : View.GONE);
+        if (pending) {
+            Bitmap snapshot = PendingCaptureState.getSnapshot();
+            pendingChipImage.setImageBitmap(snapshot);
+            pendingChipImage.setVisibility(snapshot != null ? View.VISIBLE : View.GONE);
+        } else if (pendingChipWasShown && viewModel != null) {
+            // The save landed while the gallery was open: refresh so the
+            // new photo appears without leaving and re-entering.
+            viewModel.setUpdatePending(true);
+        }
+        pendingChipWasShown = pending;
+    }
+
+    @Override
+    protected void onDestroy() {
+        PendingCaptureState.removeListener(pendingCaptureListener);
+        super.onDestroy();
+    }
+
     private void onRawQueueState(GalleryRawReprocessor.State state) {
         if (!state.consumeCompletion()) return;
         if (libraryVisible) {

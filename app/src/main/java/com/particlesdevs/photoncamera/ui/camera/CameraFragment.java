@@ -279,6 +279,9 @@ public class CameraFragment extends Fragment {
     private void initMembers() {
         //create the viewmodel which updates the model
         cameraFragmentViewModel = new ViewModelProvider(this).get(CameraFragmentViewModel.class);
+        // The drained shot's thumbnail taking over ends the shared pending
+        // state (gallery chip hides on the same transition).
+        cameraFragmentViewModel.setPendingThumbAppliedListener(PendingCaptureState::clear);
         DisplayMetrics dm = getResources().getDisplayMetrics();
         logDisplayProperties(dm);
         displayAspectRatio = (float) Math.max(dm.heightPixels, dm.widthPixels) / Math.min(dm.heightPixels, dm.widthPixels);
@@ -2129,10 +2132,15 @@ public class CameraFragment extends Fragment {
         });
     }
 
-    private void clearPendingShotSnapshot() {
-        PendingCaptureState.clear();
+    /**
+     * Drain signalled (finished / queue empty): the snapshot stays on the
+     * icon until the drained shot's own saved thumbnail is applied by the
+     * viewmodel, which then clears PendingCaptureState. Clearing here
+     * would flash the previous real thumbnail in between.
+     */
+    private void markPendingShotDrained() {
         if (cameraFragmentViewModel != null) {
-            cameraFragmentViewModel.endPendingSnapshot();
+            cameraFragmentViewModel.markPendingDrained();
         }
     }
 
@@ -2184,7 +2192,7 @@ public class CameraFragment extends Fragment {
             ui.activateShutterButton(true);
             if (!pending) {
                 stopNotification();
-                clearPendingShotSnapshot();
+                markPendingShotDrained();
             }
         }
 
@@ -2267,7 +2275,7 @@ public class CameraFragment extends Fragment {
             logD("onProcessingFinished: " + obj);
             // HDRX finishes before encoding. Only the queue can clear the ZSL ring.
             if (isZslCapturing()) return;
-            clearPendingShotSnapshot();
+            markPendingShotDrained();
             CameraUIView ui = mCameraUIView;
             if (ui != null) {
                 ui.setProcessingProgressBarIndeterminate(false);
@@ -2287,6 +2295,9 @@ public class CameraFragment extends Fragment {
                     logD("ImageSaved: " + savedFilePath);
 //                    showSnackBar("ImageSaved: " + savedFilePath.toString());
                 }
+                // Record before the load so the viewmodel can swap the
+                // pending snapshot straight to this file's thumbnail.
+                cameraFragmentViewModel.notePendingSaved(imageUri);
                 cameraFragmentViewModel.updateGalleryThumb(imageUri);
             } else {
                 logE("ImageSavingError");

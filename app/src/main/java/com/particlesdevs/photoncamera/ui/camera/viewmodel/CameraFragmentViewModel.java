@@ -43,6 +43,19 @@ public class CameraFragmentViewModel extends AndroidViewModel {
     private Bitmap galleryThumbBitmap;
     private Bitmap pendingSnapshotBitmap;
     private boolean pendingSnapshotActive;
+    // Drain is signalled (processing finished / ZSL queue empty) before the
+    // saved file's thumbnail has loaded — in the JPG path the finished
+    // callback even precedes the saved callback. The snapshot must stay up
+    // until that specific thumb is applied, or the previous real thumb
+    // flashes in between.
+    private boolean pendingDrained;
+    private Uri pendingSavedUri;
+    private Runnable pendingThumbAppliedListener;
+    private final Runnable pendingDrainTimeout = () -> {
+        if (pendingSnapshotActive && pendingDrained) {
+            endPendingSnapshot();
+        }
+    };
     private final ExecutorService thumbnailMetadata = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicInteger thumbnailGeneration = new AtomicInteger();
@@ -138,9 +151,24 @@ public class CameraFragmentViewModel extends AndroidViewModel {
                             // While a newer shot is pending, its snapshot
                             // (or the last shown thumb, for the frame or
                             // two before it lands) stays on the icon; this
-                            // save lands underneath for the drain swap.
+                            // save lands underneath. Once drained, the
+                            // drained shot's own thumb swaps straight from
+                            // snapshot to final (no old-thumb flash).
                             if (!pendingSnapshotActive) {
                                 cameraFragmentModel.setBitmap(resource);
+                            } else if (pendingDrained && (pendingSavedUri == null
+                                    || pendingSavedUri.equals(displayedUri))) {
+                                endPendingSnapshot();
+                            }
+                        }
+
+                        @Override
+                        public void onLoadFailed(@Nullable Drawable errorDrawable) {
+                            if (thumbnailGeneration.get() != generation) return;
+                            if (pendingSnapshotActive && pendingDrained
+                                    && (pendingSavedUri == null
+                                    || pendingSavedUri.equals(displayedUri))) {
+                                endPendingSnapshot();
                             }
                         }
 
@@ -166,30 +194,85 @@ public class CameraFragmentViewModel extends AndroidViewModel {
         galleryThumbBitmap = null;
         pendingSnapshotBitmap = null;
         pendingSnapshotActive = false;
+        pendingDrained = false;
+        pendingSavedUri = null;
+        mainHandler.removeCallbacks(pendingDrainTimeout);
         cameraFragmentModel.setBitmap(null);
+    }
+
+    /** Notified (on the main thread) when a drained shot's thumb takes over. */
+    public void setPendingThumbAppliedListener(@Nullable Runnable listener) {
+        pendingThumbAppliedListener = listener;
     }
 
     /** A new shot is pending; keep the current thumb until its snapshot lands. */
     public void beginPendingSnapshot() {
         pendingSnapshotActive = true;
         pendingSnapshotBitmap = null;
+        pendingDrained = false;
+        pendingSavedUri = null;
+        mainHandler.removeCallbacks(pendingDrainTimeout);
     }
 
     /** Shows the newest pending shot's viewfinder snapshot on the gallery icon. */
     public void showPendingSnapshot(@NonNull Bitmap bitmap) {
         pendingSnapshotActive = true;
         pendingSnapshotBitmap = bitmap;
+        pendingDrained = false;
+        pendingSavedUri = null;
+        mainHandler.removeCallbacks(pendingDrainTimeout);
         cameraFragmentModel.setBitmap(bitmap);
     }
 
-    /** The queue drained: fall back to the most recent saved thumbnail. */
+    /** Records the latest saved file for the pending shot, before its thumb load. */
+    public void notePendingSaved(@Nullable Uri uri) {
+        if (pendingSnapshotActive && uri != null) {
+            pendingSavedUri = uri;
+        }
+    }
+
+    /**
+     * Processing finished / queue empty. The snapshot stays until the
+     * drained shot's own thumbnail is applied; if it was already applied
+     * (saved callback preceded the finish callback), swap immediately.
+     * A timeout covers saves whose thumb never lands (save errors).
+     */
+    public void markPendingDrained() {
+        if (!pendingSnapshotActive) {
+            return;
+        }
+        pendingDrained = true;
+        if (pendingSavedUri != null && pendingSavedUri.equals(galleryThumbUri)
+                && galleryThumbBitmap != null) {
+            endPendingSnapshot();
+            return;
+        }
+        mainHandler.removeCallbacks(pendingDrainTimeout);
+        mainHandler.postDelayed(pendingDrainTimeout, 2000);
+    }
+
+    /**
+     * Finishes the pending snapshot now: shows the most recent real
+     * thumbnail (the drained shot's own when called from its load) and
+     * notifies the listener so the shared pending state clears.
+     */
     public void endPendingSnapshot() {
+        boolean wasActive = pendingSnapshotActive;
         pendingSnapshotActive = false;
         pendingSnapshotBitmap = null;
+        pendingDrained = false;
+        pendingSavedUri = null;
+        mainHandler.removeCallbacks(pendingDrainTimeout);
+        if (!wasActive) {
+            return;
+        }
         if (galleryThumbBitmap != null) {
             cameraFragmentModel.setBitmap(galleryThumbBitmap);
         } else {
             updateGalleryThumb(galleryThumbUri);
+        }
+        if (pendingThumbAppliedListener != null) {
+            pendingThumbAppliedListener.run();
         }
     }
 
@@ -229,6 +312,8 @@ public class CameraFragmentViewModel extends AndroidViewModel {
     @Override
     protected void onCleared() {
         thumbnailGeneration.incrementAndGet();
+        mainHandler.removeCallbacks(pendingDrainTimeout);
+        pendingThumbAppliedListener = null;
         thumbnailMetadata.shutdownNow();
         super.onCleared();
     }

@@ -311,7 +311,10 @@ public class ImageViewerFragment extends Fragment
             String caption = intent.getStringExtra(Constants.CAMERA_THUMB_CAPTION);
             intent.removeExtra(Constants.CAMERA_THUMB_URI);
             intent.removeExtra(Constants.CAMERA_THUMB_CAPTION);
-            if (launchPreviewUri != null) {
+            // While a shot is pending the passed uri is still the previous
+            // photo; the activity-level pending chip shows the new shot.
+            if (launchPreviewUri != null
+                    && !com.particlesdevs.photoncamera.ui.camera.PendingCaptureState.isPending()) {
                 exifDialogViewModel.getExifDataModel().setMiniText(caption);
                 fragmentGalleryImageViewerBinding.setMiniExifVisible(true);
                 fragmentGalleryImageViewerBinding.executePendingBindings();
