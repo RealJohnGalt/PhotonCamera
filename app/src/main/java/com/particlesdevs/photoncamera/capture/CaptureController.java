@@ -1814,6 +1814,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         boolean switchingLens = zoomDrivenLensSwitch
                 || (targetId != null && !targetId.equals(zoomController.getActiveLensId()));
         if (targetId != null && CameraManager2.isIszVirtual(targetId) && switchingLens && mTextureView != null) {
+            mRawVfSettleFrames = 10; // matches MainRenderer.ISZ_SETTLE_FRAMES
             mTextureView.beginPreviewSettleTracking();
         }
     }
@@ -5379,6 +5380,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 triggerZslCapture();
                 return;
             }
+            mStillCapturePending = true;
             // This is the CaptureRequest.Builder that we use to take a picture.
             final CaptureRequest.Builder captureBuilder;
             if(PhotonCamera.getSettings().selectedMode.equals(CameraMode.RAWVIDEO)) {
