@@ -5747,6 +5747,19 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
      * packed by the ImageFrame ctor and no-op here. Fail-safe: packing
      * keeps the u16 buffer on any mismatch.
      */
+    /** True when the image spans the sensor's full pixel array (not a binned preview stream). */
+    private boolean isFullArrayFrame(Image img) {
+        try {
+            if (mCameraCharacteristics == null) return false;
+            android.util.Size arraySize = mCameraCharacteristics.get(
+                    CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE);
+            return arraySize != null && img.getWidth() == arraySize.getWidth()
+                    && img.getHeight() == arraySize.getHeight();
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     private void packZslBurstFrame(ImageFrame frame) {
         int whiteLevel = 0;
         try {
@@ -5760,7 +5773,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     }
 
     private ImageFrame copyZslFrame(Image img, ZoomController.CropRegion cropRegion,
-                                    boolean doZoomCrop, boolean doBinning2, int take) {
+                                    boolean doZoomCrop, boolean doBinning2, int take,
+                                    boolean allowPacked10) {
         int rowStride = img.getPlanes()[0].getRowStride();
         int pixelStride = img.getPlanes()[0].getPixelStride();
         int width = img.getWidth();
@@ -5792,8 +5806,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         }
         // Quad bursts: retain tight packed10 (skips the binned uint16
         // decode; merge remosaic consumes packed10 on GPU). Falls back
-        // to the generic decode path on any mismatch.
-        if (take > 1 && !doBinning2
+        // to the generic decode path on any mismatch. Still/on-demand
+        // full-array frames only: preview-stream frames (Motion ZSL)
+        // may be HAL-binned Bayer, and treating those as quad packed10
+        // scrambles the output.
+        if (take > 1 && allowPacked10 && !doBinning2 && isFullArrayFrame(img)
                 && com.particlesdevs.photoncamera.processing.render.Parameters.isQuadSensorMode(
                         effectiveCfaModeForPreview())) {
             frame = ImageFrame.fromPacked10(img.getPlanes()[0].getBuffer(), img.getFormat(),
@@ -5844,7 +5861,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             final int index = i;
             final Image img = rawImages.get(index);
             copyTasks.add(ZSL_COPY_POOL.submit(() -> {
-                slots[index] = copyZslFrame(img, crop, doZoomCrop, doBinning2, take);
+                slots[index] = copyZslFrame(img, crop, doZoomCrop, doBinning2, take,
+                        !exposuresFromPreview);
                 return null;
             }));
         }
