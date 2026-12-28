@@ -5512,7 +5512,17 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             return;
         }
         int frameCount = Math.max(1, FrameNumberSelector.getZslFrames());
-        zslCapture.clear();
+        mZslOnDemandTarget = frameCount;
+        mZslOnDemandResultCount = 0;
+        mZslLastBurstResult = null;
+        mZslLastBurstRequest = null;
+        final int burstId = ++mZslOnDemandBurstId;
+        synchronized (mZslBufferLock) {
+            for (Image img : mZslRingBuffer) {
+                if (img != null) img.close();
+            }
+            mZslRingBuffer.clear();
+        }
         final Range<Integer> fpsRange = getCappedFpsRange();
         final List<CaptureRequest> requests = new ArrayList<>(frameCount);
         try {
@@ -5524,9 +5534,65 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             cancelZslCapture();
             return;
         }
+        // Our RAW listener collects burst frames into the ring and counts
+        // results via mZslOnDemandCallback below. (Upstream's
+        // zslCapture.captureOnDemand burst is never fed by that listener,
+        // so it finished with 0 frames and every frame was closed.)
+        mZslOnDemandBurst = true;
         burst = true;
         Log.d(TAG, "on-demand ZSL burst: " + frameCount + " frames at " + fpsRange);
-        zslCapture.captureOnDemand(mCaptureSession, requests, mBackgroundHandler);
+        try {
+            mCaptureSession.captureBurst(requests, mZslOnDemandCallback, mBackgroundHandler);
+        } catch (Exception e) {
+            Log.e(TAG, "on-demand ZSL burst failed", e);
+            mZslOnDemandBurst = false;
+            cancelZslCapture();
+            return;
+        }
+        // Watchdog: if no callbacks arrive at all, release the capture lock.
+        Handler handler = mBackgroundHandler;
+        if (handler != null) {
+            handler.postDelayed(() -> forceFinishZslOnDemandBurst(burstId),
+                    2000L + frameCount * 200L);
+        }
+    }
+
+    private final CameraCaptureSession.CaptureCallback mZslOnDemandCallback =
+            new CameraCaptureSession.CaptureCallback() {
+        @Override
+        public void onCaptureCompleted(@NonNull CameraCaptureSession session,
+                                       @NonNull CaptureRequest request,
+                                       @NonNull TotalCaptureResult result) {
+            onZslOnDemandResult(request, result);
+        }
+
+        @Override
+        public void onCaptureSequenceCompleted(@NonNull CameraCaptureSession session,
+                                               int sequenceId, long frameNumber) {
+            // Safety net: finish with whatever arrived if the HAL dropped
+            // frames or results (the normal path finishes earlier).
+            Handler handler = mBackgroundHandler;
+            if (handler != null) {
+                int burstId = mZslOnDemandBurstId;
+                handler.postDelayed(() -> forceFinishZslOnDemandBurst(burstId), 200);
+            }
+        }
+    };
+
+    private void onZslOnDemandResult(CaptureRequest request, CaptureResult result) {
+        if (!mZslOnDemandBurst) {
+            return;
+        }
+        Long timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP);
+        Long exposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+        Integer iso = result.get(CaptureResult.SENSOR_SENSITIVITY);
+        if (timestamp != null && exposureNs != null && iso != null) {
+            mExposures.put(timestamp, (exposureNs / 1_000_000_000.0) * iso);
+        }
+        mZslLastBurstResult = result;
+        mZslLastBurstRequest = request;
+        mZslOnDemandResultCount++;
+        maybeFinishZslOnDemandBurst();
     }
 
     /**
@@ -5626,8 +5692,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         if (mZslOnDemandResultCount <= 0) {
             Log.w(TAG, "on-demand ZSL: no capture results, aborting");
             mZslOnDemandBurst = false;
-            burst = false;
-            releaseZslCapture();
+            cancelZslCapture();
             return;
         }
         finishZslOnDemandBurst();
