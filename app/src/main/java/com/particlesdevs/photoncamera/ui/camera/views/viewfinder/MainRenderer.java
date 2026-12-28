@@ -242,6 +242,12 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private int mSnapshotTex;
     private int mSnapshotFbo;
     private int mSnapshotW, mSnapshotH;
+    // Small downscale target for readback (thumbnail use only): reading the
+    // full sharp rect stalled the GL thread for ~500ms on quad taps.
+    private int mSnapshotSmallTex;
+    private int mSnapshotSmallFbo;
+    private int mSnapshotSmallW, mSnapshotSmallH;
+    private static final int SNAPSHOT_READBACK_MAX_DIM = 480;
     // GL-thread only: readback waiting for the next captured snapshot.
     private java.util.function.Consumer<android.graphics.Bitmap> mPendingSnapshotCallback;
     private volatile boolean mSnapshotRequested;
@@ -764,25 +770,93 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             deliverSnapshot(callback, null);
             return;
         }
-        java.nio.ByteBuffer pixels = java.nio.ByteBuffer.allocateDirect(w * h * 4)
-                .order(java.nio.ByteOrder.nativeOrder());
-        GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixels);
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
-        int[] argb = new int[w * h];
-        pixels.asIntBuffer().get(argb);
-        // RGBA bytes -> ARGB ints, flipping GL rows (bottom-first) to top-first.
-        int[] flipped = new int[w * h];
-        for (int y = 0; y < h; y++) {
-            int srcRow = (h - 1 - y) * w;
-            int dstRow = y * w;
-            for (int x = 0; x < w; x++) {
-                int px = argb[srcRow + x];
-                flipped[dstRow + x] = (px & 0xFF000000) | ((px & 0xFF) << 16) | (px & 0xFF00) | ((px >>> 16) & 0xFF);
+        // Downscale into a small target first (thumbnail use only): a
+        // full-rect readback stalled this thread ~500ms on quad taps
+        // (pipeline drain + multi-MB CPU swizzle/flip + allocation churn).
+        int rw = w, rh = h;
+        boolean downscaled = false;
+        if (Math.max(w, h) > SNAPSHOT_READBACK_MAX_DIM) {
+            float s = SNAPSHOT_READBACK_MAX_DIM / (float) Math.max(w, h);
+            rw = Math.max(1, Math.round(w * s));
+            rh = Math.max(1, Math.round(h * s));
+            downscaled = blitSnapshotDown(rw, rh);
+            if (!downscaled) {
+                rw = w; rh = h;
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, mSnapshotFbo);
             }
         }
-        android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(flipped, w, h,
-                android.graphics.Bitmap.Config.ARGB_8888);
-        deliverSnapshot(callback, bmp);
+        java.nio.ByteBuffer pixels = java.nio.ByteBuffer.allocateDirect(rw * rh * 4)
+                .order(java.nio.ByteOrder.nativeOrder());
+        GLES20.glReadPixels(0, 0, rw, rh, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixels);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+        // Flip/swizzle/Bitmap creation happen on the UI thread in
+        // deliverSnapshotPixels; the GL thread only reads pixels here.
+        deliverSnapshotPixels(callback, pixels, rw, rh);
+    }
+
+    /** GL-thread only: blits the snapshot FBO to the small target. False on any failure. */
+    private boolean blitSnapshotDown(int rw, int rh) {
+        if (mSnapshotSmallTex == 0 || mSnapshotSmallW != rw || mSnapshotSmallH != rh) {
+            if (mSnapshotSmallTex != 0) {
+                int[] tex = new int[]{mSnapshotSmallTex};
+                GLES20.glDeleteTextures(1, tex, 0);
+                mSnapshotSmallTex = 0;
+            }
+            if (mSnapshotSmallFbo == 0) {
+                int[] fbo = new int[1];
+                GLES20.glGenFramebuffers(1, fbo, 0);
+                mSnapshotSmallFbo = fbo[0];
+            }
+            int[] tex = new int[1];
+            GLES20.glGenTextures(1, tex, 0);
+            mSnapshotSmallTex = tex[0];
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mSnapshotSmallTex);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, rw, rh, 0,
+                    GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null);
+            mSnapshotSmallW = rw;
+            mSnapshotSmallH = rh;
+        }
+        GLES30.glBindFramebuffer(GLES30.GL_DRAW_FRAMEBUFFER, mSnapshotSmallFbo);
+        GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
+                GLES20.GL_TEXTURE_2D, mSnapshotSmallTex, 0);
+        if (GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+            return false;
+        }
+        GLES20.glGetError(); // drain stale errors so the blit check is meaningful
+        GLES30.glBlitFramebuffer(0, 0, mSnapshotW, mSnapshotH, 0, 0, rw, rh,
+                GLES30.GL_COLOR_BUFFER_BIT, GLES20.GL_LINEAR);
+        if (GLES20.glGetError() != GLES20.GL_NO_ERROR) {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+            return false;
+        }
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, mSnapshotSmallFbo);
+        return true;
+    }
+
+    /** UI thread: RGBA bytes -> ARGB Bitmap (GL rows flipped), then callback. */
+    private void deliverSnapshotPixels(java.util.function.Consumer<android.graphics.Bitmap> callback,
+                                       java.nio.ByteBuffer pixels, int rw, int rh) {
+        mView.post(() -> {
+            int[] argb = new int[rw * rh];
+            pixels.asIntBuffer().get(argb);
+            int[] flipped = new int[rw * rh];
+            for (int y = 0; y < rh; y++) {
+                int srcRow = (rh - 1 - y) * rw;
+                int dstRow = y * rw;
+                for (int x = 0; x < rw; x++) {
+                    int px = argb[srcRow + x];
+                    flipped[dstRow + x] = (px & 0xFF000000) | ((px & 0xFF) << 16) | (px & 0xFF00) | ((px >>> 16) & 0xFF);
+                }
+            }
+            android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(flipped, rw, rh,
+                    android.graphics.Bitmap.Config.ARGB_8888);
+            callback.accept(bmp);
+        });
     }
 
     private void deliverSnapshot(java.util.function.Consumer<android.graphics.Bitmap> callback,
@@ -1128,6 +1202,10 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         releaseBlurTargets();
         releaseAnalysisTarget();
         mSnapshotTex = 0;
+        mSnapshotSmallTex = 0;
+        mSnapshotSmallFbo = 0;
+        mSnapshotSmallW = 0;
+        mSnapshotSmallH = 0;
         mSnapshotValid = false;
 
         initTex();
