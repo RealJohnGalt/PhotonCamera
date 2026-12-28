@@ -726,20 +726,24 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
 
     /**
      * GL-thread only: read back the last captured snapshot texture as a
-     * Bitmap (top-row-first), delivered on the UI thread. If a fresh
-     * snapshot was just requested (its draw has not run yet), the
-     * readback is deferred until that capture lands.
+     * Bitmap (top-row-first), delivered on the UI thread. If a capture is
+     * in flight (or nothing valid is held), the readback is deferred until
+     * the next capture lands.
      */
     public void readSnapshotBitmap(java.util.function.Consumer<android.graphics.Bitmap> callback) {
-        if (mSnapshotRequested) {
+        if (mSnapshotRequested || !mSnapshotValid || mSnapshotTex == 0) {
+            if (!mSnapshotRequested) {
+                // Nothing valid held and no capture in flight — e.g. the
+                // surface was recreated (lens switch) after a draw consumed
+                // the request but before this readback ran. Request a fresh
+                // capture and defer instead of delivering null.
+                mSnapshotRequested = true;
+                mView.requestRender();
+            }
             // The capture draw has not run yet; captureSnapshot() fulfils
             // this when it lands. Latest readback wins (a stale callback
             // is dropped, matching the caller's shot token).
             mPendingSnapshotCallback = callback;
-            return;
-        }
-        if (!mSnapshotValid || mSnapshotTex == 0) {
-            deliverSnapshot(callback, null);
             return;
         }
         int w = mSnapshotW, h = mSnapshotH;
