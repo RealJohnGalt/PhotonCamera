@@ -205,6 +205,27 @@ public class GLPreview extends GLSurfaceView {
         }
     }
 
+    /** Synchronous (bounded) flush of the native EGLImage import cache on
+     *  the GL thread; call before closing the RAW reader at session
+     *  teardown so pinned gralloc buffers don't delay HAL recovery. */
+    public void flushRawHwImports() {
+        if (mRenderer == null) return;
+        java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        queueEvent(() -> {
+            try {
+                mRenderer.clearRawHwImportCache();
+            } catch (Throwable ignored) {
+            } finally {
+                latch.countDown();
+            }
+        });
+        try {
+            latch.await(1, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     /** Neutral point for fused-pass focus-peaking luma. */
     public void setRawHwWhitePoint(float[] neutral) {
         if (mRenderer != null) {

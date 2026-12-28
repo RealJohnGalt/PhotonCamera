@@ -179,6 +179,17 @@ Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_MainRenderer_nati
 // RAW10+HW_TEXTURE outright (lapis: "unsupported format 0x20 and usage
 // ...HW_TEXTURE"), which otherwise configures fine and then fails every
 // frame allocation, leaving a dead viewfinder.
+// Drop every cached EGLImage (releasing the AHardwareBuffer refs the
+// cache pins). GL-thread only, like the cache itself. Called on session
+// teardown before the RAW reader closes: pinned gralloc buffers delay
+// HAL device re-registration after close (open retries then fail with
+// "unknown device" for seconds).
+extern "C" JNIEXPORT void JNICALL
+Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_MainRenderer_nativeClearRawHwImportCache(
+        JNIEnv* /*env*/, jobject /*thiz*/) {
+    clearImageCache(true);
+}
+
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeProbeRawGpuAlloc(
         JNIEnv* /*env*/, jclass /*clazz*/, jint w, jint h, jint ahbFormat, jint usage) {
