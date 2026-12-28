@@ -409,7 +409,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
      */
     private static final long DEVICE_RECOVERY_BASE_MS = 1000L;
     /** Device-error recoveries before giving up. */
-    private static final int MAX_DEVICE_RECOVERIES = 6;
+    private static final int MAX_DEVICE_RECOVERIES = 10;
     /** Timestamp ({@link SystemClock#elapsedRealtime()}) of the last device close. */
     private volatile long lastCameraCloseMs = 0L;
     /** Invalidation token for in-flight {@link CameraDevice.StateCallback}s. */
@@ -417,6 +417,14 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     private boolean cycleStartScheduled = false;
     private long cycleStartRequestedMs = 0L;
     private final AtomicInteger disconnectRecoveries = new AtomicInteger(0);
+    // True while a recovery/open sequence still owes us a session for the
+    // selected camera (set by scheduleCameraRecovery, cleared on configure
+    // success). The availability callback kicks an immediate cycle when
+    // the HAL re-registers the wanted device instead of letting backoff
+    // retries burn their budget blindly (device can stay vanished for
+    // seconds after close, outlasting the whole poll ladder).
+    private volatile boolean mCameraWanted = false;
+    private volatile long mLastRecoveryKickMs = 0;
     /**
      * True only while the camera fragment is foregrounded (between
      * {@link #resumeCamera()} and the next {@link #closeCamera()}). Open
@@ -2068,7 +2076,12 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             runOnMain(() -> runLensSwitchCycle(superseding));
             return;
         }
-        disconnectRecoveries.set(0);
+        // NOTE: disconnectRecoveries intentionally NOT reset here. A device
+        // that opens then immediately errors (provider flap after close)
+        // would otherwise regenerate its full recovery budget forever and
+        // storm close/open cycles that keep the provider wedged. The
+        // budget resets on successful preview configure only (plus the
+        // pause/resume lifecycle resets).
         mCameraDevice = cameraDevice;
         mImageSaver = new ImageSaver(cameraEventsListener);
         createCameraPreviewSession(false);
@@ -2200,6 +2213,14 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         this.cameraEventsListener = cameraEventsListener;
         this.mTextureView = activity.findViewById(R.id.texture);
         this.mCameraManager = (CameraManager) activity.getSystemService(Context.CAMERA_SERVICE);
+        try {
+            mCameraManager.registerAvailabilityCallback(new CameraManager.AvailabilityCallback() {
+                @Override
+                public void onCameraAvailable(@NonNull String cameraId) {
+                    kickRecoveryIfWanted(cameraId);
+                }
+            }, mMainHandler);
+        } catch (Exception ignored) {}
         this.mCameraManager2 = new CameraManager2(mCameraManager, PhotonCamera.getInstance(activity).getSettingsManager());
         PreferenceKeys.addIds(mCameraManager2.getCameraIdList());
 
@@ -3377,8 +3398,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 lensSwitchScheduler.cancel();
                 return;
             }
+            long closeStartMs = SystemClock.elapsedRealtime();
             closeCameraResourcesLocked();
             stopBackgroundThread();
+            Log.d(TAG, "runLensSwitchCycle(): close phase took "
+                    + (SystemClock.elapsedRealtime() - closeStartMs) + "ms");
             lastCameraCloseMs = SystemClock.elapsedRealtime();
             cameraEventsListener.onCameraRestarted();
         } catch (Exception e) {
@@ -3682,10 +3706,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         if (retry == null) {
             Log.e(TAG, "handleOpenFailure(): open retries exhausted");
             // Fast lens switching can exhaust the bounded open retries while
-            // the HAL is still restarting (camera id temporarily unknown);
-            // fall through to the bounded recovery path instead of leaving
-            // a dead finder until manual intervention.
-            scheduleCameraRecovery();
+            // the HAL is still restarting (camera id temporarily unknown
+            // for seconds after close); fall through to the long
+            // device-vanished recovery budget instead of leaving a dead
+            // finder until manual intervention.
+            scheduleCameraRecovery(CameraDevice.StateCallback.ERROR_CAMERA_DEVICE);
             return;
         }
         long delay = OPEN_RETRY_BASE_MS << Math.min(retry.attempt - 1, 3);
@@ -3709,8 +3734,30 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
      * backoff budget because the camera id disappears from the manager while
      * the HAL restarts; a plain disconnect retries quickly like before.
      */
+    // A wanted camera reappeared: restart the switch cycle now instead of
+    // waiting out the remaining backoff (or having already exhausted it).
+    private void kickRecoveryIfWanted(String cameraId) {
+        if (!mCameraWanted || !isCameraResumed) return;
+        try {
+            if (!cameraId.equals(PhotonCamera.getSettings().mCameraID)) return;
+        } catch (Exception ignored) {
+            return;
+        }
+        // Availability flaps while the provider restarts (device listed
+        // available before it is actually openable): debounced, budgeted
+        // kicks only — an unguarded kick per flap storms close/open cycles
+        // that keep the provider wedged.
+        long now = SystemClock.elapsedRealtime();
+        if (now - mLastRecoveryKickMs < 3000) return;
+        if (disconnectRecoveries.get() > MAX_DEVICE_RECOVERIES) return;
+        mLastRecoveryKickMs = now;
+        Log.d(TAG, "onCameraAvailable(" + cameraId + "): kicking recovery cycle");
+        enqueueLensSwitch(cameraId, true);
+    }
+
     private void scheduleCameraRecovery(int error) {
         if (!isCameraResumed) return;
+        mCameraWanted = true;
         boolean deviceVanished = error == CameraDevice.StateCallback.ERROR_CAMERA_DEVICE
                 || error == CameraDevice.StateCallback.ERROR_CAMERA_SERVICE;
         final int attempt = disconnectRecoveries.incrementAndGet();
@@ -3736,6 +3783,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     public void onPreviewConfigured(int token) {
         mMainHandler.post(() -> {
             if (token != openToken.get()) return;
+            mCameraWanted = false;
             disconnectRecoveries.set(0);
             LensSwitchScheduler.Request next = lensSwitchScheduler.onSettled();
             if (next != null) runLensSwitchCycle(next);
@@ -7186,6 +7234,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     }
     public void resumeCamera() {
         isCameraResumed = true;
+        mCameraWanted = false;
         // Settings toggles (e.g. disable-front-mirror) must take effect on
         // return even when the camera session survived backgrounding.
         try { updatePreviewMirror(); } catch (Throwable ignored) {}
