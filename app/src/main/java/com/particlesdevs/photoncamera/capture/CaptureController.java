@@ -1238,6 +1238,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 closeResource(session);
                 closeResource(device);
                 closeResource(preview);
+                if (raw != null) {
+                    try {
+                        if (mTextureView != null) mTextureView.flushRawHwImports();
+                    } catch (Exception ignored) {}
+                }
                 closeResource(raw);
                 if (recorder != null) closeResource(recorder::release);
                 if (previewSurface != null) closeResource(previewSurface::release);
@@ -2010,6 +2015,13 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         }
         if (null != mImageReaderRaw) {
             if (!isProcessing) {
+                // Release GL-cached EGLImage imports first: they pin
+                // AHardwareBuffer refs that delay HAL device
+                // re-registration after close (open retries then fail
+                // with "unknown device" for seconds).
+                try {
+                    if (mTextureView != null) mTextureView.flushRawHwImports();
+                } catch (Exception ignored) {}
                 mImageReaderRaw.close();
                 mImageReaderRaw = null;
             }

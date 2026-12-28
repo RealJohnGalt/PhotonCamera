@@ -899,6 +899,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         try { System.loadLibrary("ncnnMl"); } catch (Throwable ignored) {}
     }
     private native int nativeTextureFromHardwareBuffer(android.hardware.HardwareBuffer hb, int existingTex);
+    private native void nativeClearRawHwImportCache();
     private volatile boolean mRawHwEnabled;
     private volatile int mRawHwPhase;
     private volatile int mRawHwBin = 2; // 1 native Bayer, 2 quad 2x2
@@ -1509,6 +1510,16 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         if (wb != null && wb.length >= 3) mRawHwWB = wb.clone();
         mRawHwRotationDeg = ((rotationDeg % 360) + 360) % 360;
         mHwConfigVersion++;
+    }
+
+    /** GL-thread only (via GLPreview queueEvent): destroy cached EGLImage
+     *  imports so their AHardwareBuffer refs drop before the RAW reader
+     *  closes on session teardown (see HwBufferTex.cpp). */
+    public void clearRawHwImportCache() {
+        nativeClearRawHwImportCache();
+        mRawHwTex = 0;
+        mRawHwTexFmt = -1;
+        mRawHwEnabled = false;
     }
 
     /** Neutral point for fused-pass peaking luma (not applied as WB). */
