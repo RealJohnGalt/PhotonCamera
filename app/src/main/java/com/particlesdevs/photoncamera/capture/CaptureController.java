@@ -5150,6 +5150,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                             } catch (InterruptedException ignored) {}
                         }
                         cameraEventsListener.onCaptureSequenceCompleted(null);
+                        mStillCapturePending = false;
                     }, 100);
                     mMeasuredFrameCnt = finalFrameCount;
                     burst = false;
@@ -5630,6 +5631,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                     Log.d(TAG, "SequenceCompleted");
                     mMeasuredFrameCnt = finalFrameCount;
                     cameraEventsListener.onCaptureSequenceCompleted(null);
+                    mStillCapturePending = false;
                     burst = false;
                     CameraMode mode = PhotonCamera.getSettings().selectedMode;
                     if (mode != CameraMode.UNLIMITED && mode != CameraMode.RAWVIDEO) {
