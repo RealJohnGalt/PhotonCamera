@@ -28,6 +28,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Resources;
+import android.graphics.Bitmap;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.hardware.camera2.CameraCharacteristics;
@@ -683,6 +684,15 @@ public class CameraFragment extends Fragment {
                 cameraFragmentViewModel.updateGalleryThumb(null);
             }
         });
+        if (!lockedAtResume && PendingCaptureState.isPending()) {
+            // Back from the gallery mid-save: re-show the pending snapshot
+            // over the thumb the reload above is fetching underneath it.
+            cameraFragmentViewModel.beginPendingSnapshot();
+            Bitmap pendingSnapshot = PendingCaptureState.getSnapshot();
+            if (pendingSnapshot != null) {
+                cameraFragmentViewModel.showPendingSnapshot(pendingSnapshot);
+            }
+        }
         cameraFragmentViewModel.onResume();
         auxButtonsViewModel.setAuxButtonListener(mCameraUIEventsListener);
         if (mHorizonIndicatorView != null) {
@@ -2080,6 +2090,65 @@ public class CameraFragment extends Fragment {
         }
     }
 
+    /**
+     * Shutter-tap hook for stills (called from the countdown finish, just
+     * before the capture runs): snapshots the viewfinder so the gallery
+     * icon — and a gallery opened too quickly — can show this shot while
+     * it saves. Every tap starts a new token, so the newest shot always
+     * replaces the previous pending one. Works for both finders: the
+     * snapshot is read back after the sharp pass, WYSIWYG either way.
+     */
+    void onStillShutterPressed() {
+        beginPendingShotSnapshot();
+    }
+
+    private void beginPendingShotSnapshot() {
+        if (cameraFragmentViewModel == null) {
+            return;
+        }
+        long shotToken = PendingCaptureState.begin();
+        cameraFragmentViewModel.beginPendingSnapshot();
+        if (mCameraUIView != null) {
+            mCameraUIView.setProcessingProgressBarIndeterminate(true);
+        }
+        GLPreview view = textureView;
+        if (view == null) {
+            return;
+        }
+        view.requestSnapshot();
+        view.captureSnapshotBitmap(bitmap -> {
+            if (bitmap == null || !PendingCaptureState.isPending()
+                    || PendingCaptureState.getToken() != shotToken) {
+                return;
+            }
+            Bitmap small = scaleToMaxDimension(bitmap, 320);
+            PendingCaptureState.setSnapshot(shotToken, small);
+            if (cameraFragmentViewModel != null) {
+                cameraFragmentViewModel.showPendingSnapshot(small);
+            }
+        });
+    }
+
+    private void clearPendingShotSnapshot() {
+        PendingCaptureState.clear();
+        if (cameraFragmentViewModel != null) {
+            cameraFragmentViewModel.endPendingSnapshot();
+        }
+    }
+
+    private static Bitmap scaleToMaxDimension(Bitmap source, int maxDimension) {
+        int width = source.getWidth();
+        int height = source.getHeight();
+        int max = Math.max(width, height);
+        if (max <= maxDimension || max <= 0) {
+            return source;
+        }
+        float scale = (float) maxDimension / max;
+        return Bitmap.createScaledBitmap(source,
+                Math.max(1, Math.round(width * scale)),
+                Math.max(1, Math.round(height * scale)), true);
+    }
+
     //*****************************************************************************************************************
     //**************************************CameraEventsListenerImpl***************************************************
     //*****************************************************************************************************************
@@ -2091,6 +2160,11 @@ public class CameraFragment extends Fragment {
         @Override
         public void onProcessingStarted(String processName) {
             logD("onProcessingStarted: " + processName + " Processing Started");
+            // Saves that bypass the shutter hook (e.g. Unlimited end) still
+            // get a pending snapshot; queued ZSL saves keep the tap's token.
+            if (!PendingCaptureState.isPending()) {
+                beginPendingShotSnapshot();
+            }
             CameraUIView ui = mCameraUIView;
             if (ui == null) return;
             if (!isZslCapturing()) {
@@ -2108,7 +2182,10 @@ public class CameraFragment extends Fragment {
             boolean pending = isZslCapturing();
             ui.setProcessingProgressBarIndeterminate(pending);
             ui.activateShutterButton(true);
-            if (!pending) stopNotification();
+            if (!pending) {
+                stopNotification();
+                clearPendingShotSnapshot();
+            }
         }
 
         @Override
@@ -2190,6 +2267,7 @@ public class CameraFragment extends Fragment {
             logD("onProcessingFinished: " + obj);
             // HDRX finishes before encoding. Only the queue can clear the ZSL ring.
             if (isZslCapturing()) return;
+            clearPendingShotSnapshot();
             CameraUIView ui = mCameraUIView;
             if (ui != null) {
                 ui.setProcessingProgressBarIndeterminate(false);

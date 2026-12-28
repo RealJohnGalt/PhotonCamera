@@ -38,6 +38,11 @@ public class CameraFragmentViewModel extends AndroidViewModel {
     private Uri galleryThumbUri;
     private String galleryThumbName;
     private CompletableFuture<String> galleryThumbCaption;
+    // Last real saved thumbnail, kept underneath a pending shot's snapshot
+    // so the icon can fall back to it the moment the queue drains.
+    private Bitmap galleryThumbBitmap;
+    private Bitmap pendingSnapshotBitmap;
+    private boolean pendingSnapshotActive;
     private final ExecutorService thumbnailMetadata = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicInteger thumbnailGeneration = new AtomicInteger();
@@ -129,7 +134,14 @@ public class CameraFragmentViewModel extends AndroidViewModel {
                             galleryThumbUri = displayedUri;
                             galleryThumbName = name;
                             galleryThumbCaption = caption;
-                            cameraFragmentModel.setBitmap(resource);
+                            galleryThumbBitmap = resource;
+                            // While a newer shot is pending, its snapshot
+                            // (or the last shown thumb, for the frame or
+                            // two before it lands) stays on the icon; this
+                            // save lands underneath for the drain swap.
+                            if (!pendingSnapshotActive) {
+                                cameraFragmentModel.setBitmap(resource);
+                            }
                         }
 
                         @Override
@@ -151,7 +163,34 @@ public class CameraFragmentViewModel extends AndroidViewModel {
         galleryThumbUri = null;
         galleryThumbName = null;
         galleryThumbCaption = null;
+        galleryThumbBitmap = null;
+        pendingSnapshotBitmap = null;
+        pendingSnapshotActive = false;
         cameraFragmentModel.setBitmap(null);
+    }
+
+    /** A new shot is pending; keep the current thumb until its snapshot lands. */
+    public void beginPendingSnapshot() {
+        pendingSnapshotActive = true;
+        pendingSnapshotBitmap = null;
+    }
+
+    /** Shows the newest pending shot's viewfinder snapshot on the gallery icon. */
+    public void showPendingSnapshot(@NonNull Bitmap bitmap) {
+        pendingSnapshotActive = true;
+        pendingSnapshotBitmap = bitmap;
+        cameraFragmentModel.setBitmap(bitmap);
+    }
+
+    /** The queue drained: fall back to the most recent saved thumbnail. */
+    public void endPendingSnapshot() {
+        pendingSnapshotActive = false;
+        pendingSnapshotBitmap = null;
+        if (galleryThumbBitmap != null) {
+            cameraFragmentModel.setBitmap(galleryThumbBitmap);
+        } else {
+            updateGalleryThumb(galleryThumbUri);
+        }
     }
 
     public Uri getGalleryThumbUri() {

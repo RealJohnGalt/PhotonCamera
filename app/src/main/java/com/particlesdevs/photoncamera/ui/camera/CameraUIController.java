@@ -260,6 +260,9 @@ final class CameraUIController implements CameraUIEventsListener,
         this.shutterButton.setHovered(false);
         this.shutterButton.setActivated(false);
         this.shutterButton.setClickable(false);
+        // Snapshot the finder at the capture moment for the pending-shot
+        // gallery icon (latest tap wins in PendingCaptureState).
+        cameraFragment.onStillShutterPressed();
         cameraFragment.captureController.takePicture();
     }
 

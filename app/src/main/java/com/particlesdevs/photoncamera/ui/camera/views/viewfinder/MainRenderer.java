@@ -240,6 +240,10 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
      * 0 shows the live preview.
      */
     private int mSnapshotTex;
+    private int mSnapshotFbo;
+    private int mSnapshotW, mSnapshotH;
+    // GL-thread only: readback waiting for the next captured snapshot.
+    private java.util.function.Consumer<android.graphics.Bitmap> mPendingSnapshotCallback;
     private volatile boolean mSnapshotRequested;
     private volatile boolean mSnapshotValid;
     private volatile float mSnapshotAlpha;
@@ -685,6 +689,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         mSnapshotRequested = false;
         if (!ensureSnapshotTarget()) {
             mSnapshotValid = false;
+            fulfilPendingSnapshot(null);
             return;
         }
         try {
@@ -695,9 +700,90 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         } catch (Exception e) {
             android.util.Log.w("MainRenderer", "snapshot capture failed", e);
             mSnapshotValid = false;
+            fulfilPendingSnapshot(null);
             return;
         }
         mSnapshotValid = true;
+        mSnapshotW = Math.max(1, sharpWidth);
+        mSnapshotH = Math.max(1, sharpHeight);
+        fulfilPendingSnapshot(true);
+    }
+
+    /** GL-thread only: hands a deferred readback its just-captured bitmap. */
+    private void fulfilPendingSnapshot(Boolean captured) {
+        java.util.function.Consumer<android.graphics.Bitmap> callback = mPendingSnapshotCallback;
+        if (callback == null) {
+            return;
+        }
+        mPendingSnapshotCallback = null;
+        if (Boolean.TRUE.equals(captured)) {
+            // Requested is already consumed, so this reads back now.
+            readSnapshotBitmap(callback);
+        } else {
+            deliverSnapshot(callback, null);
+        }
+    }
+
+    /**
+     * GL-thread only: read back the last captured snapshot texture as a
+     * Bitmap (top-row-first), delivered on the UI thread. If a fresh
+     * snapshot was just requested (its draw has not run yet), the
+     * readback is deferred until that capture lands.
+     */
+    public void readSnapshotBitmap(java.util.function.Consumer<android.graphics.Bitmap> callback) {
+        if (mSnapshotRequested) {
+            // The capture draw has not run yet; captureSnapshot() fulfils
+            // this when it lands. Latest readback wins (a stale callback
+            // is dropped, matching the caller's shot token).
+            mPendingSnapshotCallback = callback;
+            return;
+        }
+        if (!mSnapshotValid || mSnapshotTex == 0) {
+            deliverSnapshot(callback, null);
+            return;
+        }
+        int w = mSnapshotW, h = mSnapshotH;
+        if (w <= 0 || h <= 0) {
+            deliverSnapshot(callback, null);
+            return;
+        }
+        if (mSnapshotFbo == 0) {
+            int[] fbo = new int[1];
+            GLES20.glGenFramebuffers(1, fbo, 0);
+            mSnapshotFbo = fbo[0];
+        }
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, mSnapshotFbo);
+        GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
+                GLES20.GL_TEXTURE_2D, mSnapshotTex, 0);
+        if (GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+            deliverSnapshot(callback, null);
+            return;
+        }
+        java.nio.ByteBuffer pixels = java.nio.ByteBuffer.allocateDirect(w * h * 4)
+                .order(java.nio.ByteOrder.nativeOrder());
+        GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixels);
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+        int[] argb = new int[w * h];
+        pixels.asIntBuffer().get(argb);
+        // RGBA bytes -> ARGB ints, flipping GL rows (bottom-first) to top-first.
+        int[] flipped = new int[w * h];
+        for (int y = 0; y < h; y++) {
+            int srcRow = (h - 1 - y) * w;
+            int dstRow = y * w;
+            for (int x = 0; x < w; x++) {
+                int px = argb[srcRow + x];
+                flipped[dstRow + x] = (px & 0xFF000000) | ((px & 0xFF) << 16) | (px & 0xFF00) | ((px >>> 16) & 0xFF);
+            }
+        }
+        android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(flipped, w, h,
+                android.graphics.Bitmap.Config.ARGB_8888);
+        deliverSnapshot(callback, bmp);
+    }
+
+    private void deliverSnapshot(java.util.function.Consumer<android.graphics.Bitmap> callback,
+                                 android.graphics.Bitmap bmp) {
+        mView.post(() -> callback.accept(bmp));
     }
 
     /**

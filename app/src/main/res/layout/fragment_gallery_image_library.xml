@@ -30,6 +30,23 @@
                     android:src="@drawable/ic_gallery_more" android:contentDescription="@string/gallery_more" />
         </LinearLayout>
 
+        <!-- Pending-shot chip: shows the newest unsaved shot's viewfinder
+             snapshot (downscaled, so it reads as a blurred squircle) with a
+             spinner while the camera queue drains; hidden when it lands. -->
+        <FrameLayout android:id="@+id/pending_chip"
+                android:layout_width="52dp" android:layout_height="52dp" android:layout_marginTop="10dp"
+                android:background="@drawable/pending_capture_chip_background" android:clipToOutline="true"
+                android:visibility="gone"
+                app:layout_constraintTop_toTopOf="parent" app:layout_constraintStart_toStartOf="parent"
+                app:layout_constraintEnd_toEndOf="parent">
+            <ImageView android:id="@+id/pending_chip_image"
+                    android:layout_width="match_parent" android:layout_height="match_parent"
+                    android:scaleType="centerCrop" android:contentDescription="@null" />
+            <ProgressBar android:layout_width="24dp" android:layout_height="24dp"
+                    android:layout_gravity="center" android:indeterminate="true"
+                    android:indeterminateTint="@android:color/white" />
+        </FrameLayout>
+
         <LinearLayout
                 android:layout_width="0dp" android:layout_height="64dp"
                 android:paddingStart="8dp" android:paddingEnd="24dp" android:gravity="center_vertical"

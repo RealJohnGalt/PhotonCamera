@@ -407,6 +407,21 @@ public class GLPreview extends GLSurfaceView {
     }
 
     /**
+     * Async snapshot readback for the gallery thumbnail: reads back the
+     * snapshot texture on the GL thread and delivers a top-row-first
+     * Bitmap on the UI thread (null if no snapshot is valid). If a fresh
+     * snapshot was just requested, delivery waits for that capture.
+     * Safe from the UI thread.
+     */
+    public void captureSnapshotBitmap(java.util.function.Consumer<android.graphics.Bitmap> callback) {
+        if (mRenderer == null) {
+            post(() -> callback.accept(null));
+            return;
+        }
+        queueEvent(() -> mRenderer.readSnapshotBitmap(callback));
+    }
+
+    /**
      * Queues a GPU-side snapshot of the next rendered frame (the current
      * capture), used to crossfade a mode/aspect switch. Safe from the UI thread.
      */

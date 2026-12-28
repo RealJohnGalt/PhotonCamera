@@ -46,6 +46,7 @@ import com.particlesdevs.photoncamera.gallery.model.GalleryItem;
 import com.particlesdevs.photoncamera.gallery.ui.RawQueueProgress;
 import com.particlesdevs.photoncamera.databinding.GalleryRawQueueBubbleBinding;
 import com.particlesdevs.photoncamera.gallery.viewmodel.GalleryViewModel;
+import com.particlesdevs.photoncamera.ui.camera.PendingCaptureState;
 import com.particlesdevs.photoncamera.ui.widget.FabPressSpring;
 import com.particlesdevs.photoncamera.util.SystemBarsHelper;
 
@@ -75,6 +76,8 @@ public class ImageLibraryFragment extends Fragment implements ImageGridAdapter.G
     private String albumTitle;
     private String displayedAlbumTitle;
     private NavController.OnDestinationChangedListener destinationListener;
+    private final Runnable pendingCaptureListener = this::renderPendingCaptureChip;
+    private boolean pendingChipWasShown;
 
 
     @Override
@@ -250,6 +253,26 @@ public class ImageLibraryFragment extends Fragment implements ImageGridAdapter.G
         observeAllMediaFiles();
         viewModel.getUpdatePending().observe(getViewLifecycleOwner(),this::onUpdatePending);
         initListeners();
+        PendingCaptureState.addListener(pendingCaptureListener);
+        renderPendingCaptureChip();
+    }
+
+    /** Shows the newest pending shot (snapshot + spinner) until its save lands. */
+    private void renderPendingCaptureChip() {
+        FragmentGalleryImageLibraryBinding binding = fragmentGalleryImageLibraryBinding;
+        if (binding == null) return;
+        boolean pending = PendingCaptureState.isPending();
+        binding.pendingChip.setVisibility(pending ? View.VISIBLE : View.GONE);
+        if (pending) {
+            android.graphics.Bitmap snapshot = PendingCaptureState.getSnapshot();
+            binding.pendingChipImage.setImageBitmap(snapshot);
+            binding.pendingChipImage.setVisibility(snapshot != null ? View.VISIBLE : View.GONE);
+        } else if (pendingChipWasShown && viewModel != null) {
+            // The save landed while the gallery was open: refresh the grid
+            // so the new photo appears without leaving and re-entering.
+            viewModel.setUpdatePending(true);
+        }
+        pendingChipWasShown = pending;
     }
 
     private void observeAllMediaFiles() {
@@ -585,6 +608,7 @@ public class ImageLibraryFragment extends Fragment implements ImageGridAdapter.G
 
     @Override
     public void onDestroyView() {
+        PendingCaptureState.removeListener(pendingCaptureListener);
         if (colorBackdrop != null) {
             colorBackdrop.close();
             colorBackdrop = null;
