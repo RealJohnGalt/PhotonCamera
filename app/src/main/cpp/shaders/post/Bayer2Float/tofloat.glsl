@@ -26,8 +26,12 @@ uniform ivec2 OFFSET;
 // _process_opposed): clipped photosites are inpainted from their opposed
 // colours; Chrominance is the global per-channel offset measured on the
 // unclipped ring around clipped areas
-uniform int ReconstructHighlights;
+uniform sampler2D Chroma;
 uniform float HLCLIP;
+// Filled from the Chroma texture at main() entry (rgb = per-channel
+// chroma offsets, a = presence flag); see chroma_analyze.glsl.
+vec3 Chrominance;
+int ReconstructHighlights;
 #include <utils/import_interpolation.glsl>
 
 vec3 hue2rgb(float h) {
@@ -45,8 +49,6 @@ out vec3 Output;
 #else
 out float Output;
 #endif
-
-uniform vec3 Chrominance;
 
 // channel (0=R,1=G,2=B) of the raw photosite p, same anchoring as main()
 int hlFcol(ivec2 p) {
@@ -99,6 +101,9 @@ float hlRefavg(ivec2 p, int c) {
 
 
 void main() {
+    vec4 chromaP = texelFetch(Chroma, ivec2(0, 0), 0);
+    Chrominance = chromaP.rgb;
+    ReconstructHighlights = int(chromaP.a);
     ivec2 xy = ivec2(gl_FragCoord.xy) + ivec2(0, yOffset) - ivec2(OFFSET);
     ivec2 fact;
     if (QuadBayer == 1) {

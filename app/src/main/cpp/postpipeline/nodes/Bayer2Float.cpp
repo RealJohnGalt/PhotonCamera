@@ -20,6 +20,7 @@ struct Bayer2Float {
 
 #ifndef PHOTON_DISCOVER_TUNABLES
 #include "postpipeline/PostGraph.hpp"
+#include "chroma_analyze.hpp"
 #include "mask_bayer.hpp"
 #include "mask_rgb.hpp"
 #include "accum_rgb.hpp"
@@ -45,12 +46,26 @@ class Bayer2Float final : public PostNode {
     void run(PostState&) override;
 };
 
-using Color = std::array<float, 3>;
+struct ChromaResult {
+    Plane<Format::rgba16f> plane;
+    bool hasChroma = false;
+};
 
+// Chroma correction plane (1x1 RGBA16F: rgb = chroma offsets, a = presence
+// flag) plus CPU-side presence for rawClipLevel bookkeeping. The count
+// download stays (tiny, early, and its result gates the dilate/accum work
+// exactly as before); the row-sums download is replaced by a GPU analyze
+// kernel, removing the second drain.
 template <class Mask, class Accum, Format F>
-std::optional<Color> opposedHighlights(PostState& s, const BayerSettings& raw, Plane<F> input) {
+ChromaResult opposedHighlights(PostState& s, const BayerSettings& raw, Plane<F> input) {
+    auto zeroPlane = [&] {
+        uint16_t zeros[4] = {};
+        return Plane<Format::rgba16f>{s.uploadHalf(zeros, {1, 1}, 4), {1, 1}};
+    };
     Size grid{s.image.x / 3, s.image.y / 3};
-    if (!raw.hlInpaintOpposed || raw.cfaPattern == 4 || grid.x < 8 || grid.y < 8) return {};
+    if (!raw.hlInpaintOpposed || raw.cfaPattern == 4 || grid.x < 8 || grid.y < 8) {
+        return {zeroPlane(), false};
+    }
     float clip = .987f * raw.hlClip;
     auto mask = s.uintImage(grid);
     auto count = s.gpu.tensorT(std::vector<uint32_t>{0});
@@ -70,14 +85,24 @@ std::optional<Color> opposedHighlights(PostState& s, const BayerSettings& raw, P
     maskProgram.setVars(m);
     maskProgram.bindInputs(Mask::u_raw(input)).writeTo(Mask::MaskOut(mask), Mask::ClipCount({count, {1, 1}}));
     s.download({count});
-    if (count->data()[0] == 0) return {};
+    if (count->data()[0] == 0) return {zeroPlane(), false};
 
+    auto barrier = [&](const std::shared_ptr<kp::Memory>& buf, vk::AccessFlagBits srcA,
+                       vk::AccessFlagBits dstA, vk::PipelineStageFlagBits srcS,
+                       vk::PipelineStageFlagBits dstS) {
+        s.sequence->record<kp::OpMemoryBarrier>(Resources{buf}, srcA, dstA, srcS, dstS);
+    };
+    constexpr auto cs = vk::PipelineStageFlagBits::eComputeShader;
+    constexpr auto sw = vk::AccessFlagBits::eShaderWrite;
+    constexpr auto sr = vk::AccessFlagBits::eShaderRead;
+    barrier(mask.memory, sw, sr, cs, cs);
     auto dilated = s.uintImage(grid);
     dilate::Parameters d;
     d.u_msize = grid;
     auto dilateProgram = s.passes.useProgram<dilate>(grid);
     dilateProgram.setVars(d);
     dilateProgram.bindInputs(dilate::MaskIn(mask)).writeTo(dilate::MaskDil(dilated));
+    barrier(dilated.memory, sw, sr, cs, cs);
     auto rows = s.gpu.tensorT<int32_t>(std::size_t(s.image.y) * 6);
     typename Accum::Parameters p;
     p.u_size = s.image;
@@ -91,18 +116,16 @@ std::optional<Color> opposedHighlights(PostState& s, const BayerSettings& raw, P
     accumProgram.setVars(p);
     accumProgram.bindInputs(Accum::u_raw(input), Accum::Mask(dilated))
         .writeTo(Accum::RowSums({rows, {6, s.image.y}}));
-    s.download({rows});
-    Color chroma{};
-    const int32_t* data = rows->data();
-    for (int c = 0; c < 3; ++c) {
-        int64_t sum = 0, samples = 0;
-        for (int y = 0; y < s.image.y; ++y) {
-            sum += data[y * 6 + c];
-            samples += data[y * 6 + c + 3];
-        }
-        if (samples > 100) chroma[c] = float(double(sum) / 65536.0 / double(samples));
-    }
-    return chroma;
+    barrier(rows, sw, sr, cs, cs);
+    Plane<Format::rgba16f> chromaPlane{
+        std::static_pointer_cast<kp::Image>(gpu::pooledHalfImage(s.gpu, 1, 1, 4)), {1, 1}};
+    auto analyzeProg = s.passes.useProgram<shaders::chroma_analyze>(Size{64, 1});
+    analyzeProg.setVar(shaders::chroma_analyze::uRows, s.image.y);
+    analyzeProg.bindInputs(shaders::chroma_analyze::Count({count, {1, 1}}),
+                           shaders::chroma_analyze::Rows({rows, {6, s.image.y}}))
+               .writeTo(shaders::chroma_analyze::Chroma(chromaPlane));
+    barrier(chromaPlane.memory, sw, sr, cs, vk::PipelineStageFlagBits::eFragmentShader);
+    return {chromaPlane, true};
 }
 
 } // namespace
@@ -110,42 +133,40 @@ std::optional<Color> opposedHighlights(PostState& s, const BayerSettings& raw, P
 void Bayer2Float::run(PostState& s) {
     Rgba map{s.uploadHalf(settings_.gainMap.data(), settings_.mapSize, 4), settings_.mapSize};
     s.gainMap = map;
-    auto configure = [&](auto& p, const std::optional<Color>& chroma) {
+    auto configure = [&](auto& p) {
         p.CfaPattern = settings_.cfaPattern;
         p.RawInvSize = {1.f / s.image.x, 1.f / s.image.y};
         p.OFFSET = offset_;
-        p.ReconstructHighlights = chroma.has_value();
-        if (chroma) {
-            p.HLCLIP = .987f * settings_.hlClip;
-            p.Chrominance = *chroma;
-        }
+        p.HLCLIP = .987f * settings_.hlClip;
     };
     if (s.settings.demosaicing == Demosaicing::mergedRgb) {
         auto chroma = opposedHighlights<mask_rgb, accum_rgb>(s, settings_, s.rgb);
         tofloat_rgb::Parameters params;
-        configure(params, chroma);
+        configure(params);
         auto out = s.nextRgb();
         auto program = s.passes.useProgram<tofloat_rgb>();
         program.setVars(params);
-        program.bindInputs(tofloat_rgb::InputBuffer(s.rgb), tofloat_rgb::GainMap(map)).writeTo(out);
+        program.bindInputs(tofloat_rgb::InputBuffer(s.rgb), tofloat_rgb::GainMap(map),
+                           tofloat_rgb::Chroma(chroma.plane)).writeTo(out);
         s.rgb = out;
     } else {
         auto calibrate = [&](auto input, auto shader, auto mask, auto accum) {
             using Convert = decltype(shader);
             auto chroma = opposedHighlights<decltype(mask), decltype(accum)>(s, settings_, input);
             typename Convert::Parameters params;
-            configure(params, chroma);
+            configure(params);
             params.QuadBayer = s.settings.demosaicing == Demosaicing::quad;
             params.RawSize = s.image;
             params.whitePoint = s.settings.whitePoint;
-            if (chroma) {
+            if (chroma.hasChroma) {
                 for (float wp : s.settings.whitePoint)
                     if (wp > 0 && wp < 1) s.rawClipLevel = std::max(s.rawClipLevel, 1.f / wp);
             }
             auto calibrated = s.scalar(s.image);
             FramePasses::Program<Convert> program({s.passes});
             program.setVars(params);
-            program.bindInputs(Convert::InputBuffer(input), Convert::GainMap(map)).writeTo(calibrated);
+            program.bindInputs(Convert::InputBuffer(input), Convert::GainMap(map),
+                               Convert::Chroma(chroma.plane)).writeTo(calibrated);
             s.cfa = calibrated;
         };
         if (s.cfa.memory)
