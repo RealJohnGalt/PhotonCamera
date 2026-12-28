@@ -1036,12 +1036,34 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     private float mLastVfZoomFrac = 1f;
     private final HashMap<Long, CaptureResult> mCaptureResultsByTimestamp = new HashMap<>();
     // Parameters snapshot for finder color (CCM/black), refreshed throttled.
-    private Parameters mRawVfParams;
+    // Steady-state refreshes run on a background thread (the solver cost
+    // ~28ms measured as periodic 50-70ms frame-interval spikes on the feed
+    // thread); the feed thread only installs finished snapshots.
+    private volatile Parameters mRawVfParams;
     private String mRawVfParamsKey;
     private long mRawVfParamsRefreshMs;
     private long mRawVfParamsSig;
     private boolean mRawVfParamsSigInit;
     private float[] mRawVfParamsCcmColumnMajor;
+    private volatile boolean mRawVfRefreshRunning;
+    private volatile RawVfPending mRawVfPending;
+    private java.util.concurrent.ExecutorService mRawVfExecutor;
+
+    private static final class RawVfPending {
+        final Parameters params;
+        final float[] ccm;
+        final String key;
+        final long sig;
+        final long refreshMs;
+
+        RawVfPending(Parameters params, float[] ccm, String key, long sig, long refreshMs) {
+            this.params = params;
+            this.ccm = ccm;
+            this.key = key;
+            this.sig = sig;
+            this.refreshMs = refreshMs;
+        }
+    }
     private RawVfToneSettings mRawVfTone;
     private float[] mLlfLutCache;
     private float mLastVfRenderScale = -1f;
@@ -1273,26 +1295,71 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             if (res == null || mCameraCharacteristics == null || w <= 0 || h <= 0) return;
             String key = rawVfKey(mTargetFormat, w, h);
             long now = SystemClock.elapsedRealtime();
+            // Install a finished background refresh, if any.
+            RawVfPending pending = mRawVfPending;
+            if (pending != null && pending.key.equals(key)) {
+                mRawVfPending = null;
+                mRawVfParams = pending.params;
+                mRawVfParamsKey = pending.key;
+                if (pending.ccm != null) mRawVfParamsCcmColumnMajor = pending.ccm;
+                mRawVfParamsSig = pending.sig;
+                mRawVfParamsSigInit = true;
+                mRawVfParamsRefreshMs = pending.refreshMs;
+            }
             boolean newLens = mRawVfParams == null || !key.equals(mRawVfParamsKey);
             if (!newLens && now - mRawVfParamsRefreshMs < 250) return;
             // Steady state: skip the (solver-heavy) refresh entirely when the
             // color inputs are unchanged since the last snapshot.
             long sig = rawVfParamsSignature(res);
             if (!newLens && mRawVfParamsSigInit && sig == mRawVfParamsSig) return;
+            Integer isoObj = res.get(CaptureResult.SENSOR_SENSITIVITY);
+            int iso = isoObj != null ? isoObj : mPreviewIso;
             if (newLens) {
+                // First frame for this lens: synchronous so the finder has
+                // correct color immediately.
                 mRawVfParams = new Parameters();
                 mRawVfParams.FillConstParameters(mCameraCharacteristics, new Point(w, h));
                 mRawVfParamsKey = key;
                 mRawVfParamsCcmColumnMajor = null;
+                mRawVfParams.FillDynamicParameters(res, mPreviewCaptureRequest, iso);
+                mRawVfParamsRefreshMs = now;
+                mRawVfParamsSig = sig;
+                mRawVfParamsSigInit = true;
+                float[] ccm = paramsCcmColumnMajor(mRawVfParams);
+                if (ccm != null) mRawVfParamsCcmColumnMajor = ccm;
+                return;
             }
-            Integer isoObj = res.get(CaptureResult.SENSOR_SENSITIVITY);
-            int iso = isoObj != null ? isoObj : mPreviewIso;
-            mRawVfParams.FillDynamicParameters(res, mPreviewCaptureRequest, iso);
-            mRawVfParamsRefreshMs = now;
-            mRawVfParamsSig = sig;
-            mRawVfParamsSigInit = true;
-            float[] ccm = paramsCcmColumnMajor(mRawVfParams);
-            if (ccm != null) mRawVfParamsCcmColumnMajor = ccm;
+            // Steady state: refresh on a background thread; the finder keeps
+            // using the previous snapshot until the next feed installs it.
+            if (mRawVfRefreshRunning) return;
+            mRawVfRefreshRunning = true;
+            final CaptureResult resCap = res;
+            final CaptureRequest reqCap = mPreviewCaptureRequest;
+            final CameraCharacteristics charsCap = mCameraCharacteristics;
+            final String keyCap = key;
+            final long sigCap = sig;
+            final long nowCap = now;
+            final int isoCap = iso;
+            if (mRawVfExecutor == null) {
+                mRawVfExecutor = java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                    Thread t = new Thread(r, "rawvf-params");
+                    t.setDaemon(true);
+                    return t;
+                });
+            }
+            mRawVfExecutor.execute(() -> {
+                try {
+                    Parameters p = new Parameters();
+                    p.FillConstParameters(charsCap, new Point(w, h));
+                    p.FillDynamicParameters(resCap, reqCap, isoCap);
+                    float[] ccm = paramsCcmColumnMajor(p);
+                    mRawVfPending = new RawVfPending(p, ccm, keyCap, sigCap, nowCap);
+                } catch (Exception e) {
+                    Log.w(TAG, "RawVf params async refresh failed, keeping previous", e);
+                } finally {
+                    mRawVfRefreshRunning = false;
+                }
+            });
         } catch (Exception e) {
             Log.w(TAG, "RawVf params refresh failed, using fallback color", e);
             mRawVfParams = null;
