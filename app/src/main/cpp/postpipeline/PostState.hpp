@@ -26,6 +26,9 @@ struct HistogramSamples {
     Size size;
     int rowBytes;
     std::shared_ptr<kp::TensorT<uint32_t>> words;
+    // Device-resident gather buffer (before the host copy), for GPU-side
+    // histogram consumers that must not sync. Null when unavailable.
+    std::shared_ptr<kp::Memory> deviceWords;
 };
 
 struct PostState {

@@ -1,5 +1,5 @@
 uniform sampler2D InputBuffer;
-uniform vec3 blackLevel;
+uniform sampler2D BlackLevels;
 out vec3 Output;
 void main() {
     ivec2 xy = ivec2(gl_FragCoord.xy);
@@ -9,6 +9,7 @@ void main() {
     // gain rescale). The mean offset - brightness - is preserved, so blacks
     // turn neutral grey at the same luminance instead of getting darker;
     // neutral blacks also survive JPEG chroma subsampling far better.
-    float meanLevel = (blackLevel.r + blackLevel.g + blackLevel.b) * (1.0 / 3.0);
-    Output = max(color - (blackLevel - vec3(meanLevel)), vec3(0.0));
+    vec3 bl = texelFetch(BlackLevels, ivec2(0, 0), 0).rgb;
+    float meanLevel = (bl.r + bl.g + bl.b) * (1.0 / 3.0);
+    Output = max(color - (bl - vec3(meanLevel)), vec3(0.0));
 }

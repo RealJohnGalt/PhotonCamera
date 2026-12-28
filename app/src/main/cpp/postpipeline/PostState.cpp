@@ -174,12 +174,16 @@ void PostState::finishGather(const HistogramSamples& samples) {
         outputReadback = std::move(hostOut);
         submitDeferred();
     } else {
-        submitBatch(false);
+        // Deferred: GPU consumers (ABLC analyze) read the device buffer
+        // in-sequence; CPU consumers await in takeHistogramSamples().
+        submitDeferred();
     }
     histogramSamples = {samples.source, samples.size, samples.rowBytes, std::move(host)};
+    histogramSamples.deviceWords = samples.words;
 }
 
 HistogramSamples PostState::takeHistogramSamples(HistogramSource source) {
+    awaitChunks();
     if (!histogramSamples.words || histogramSamples.source != source)
         throw std::logic_error("Missing histogram gather for this stage");
     return std::move(histogramSamples);

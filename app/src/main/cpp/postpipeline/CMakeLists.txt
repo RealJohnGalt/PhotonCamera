@@ -180,6 +180,8 @@ post_fragment(mask_rgb "${post_shader_dir}/Bayer2Float/opposedmask.glsl" --compu
 post_fragment(accum_rgb "${post_shader_dir}/Bayer2Float/opposedaccum.glsl" --compute 64 1 --define RGBLAYOUT=1 --word-image Mask:read)
 post_fragment(dilate "${post_shader_dir}/Bayer2Float/opposeddilate.glsl" --compute 8 8 --word-image MaskIn:read --word-image MaskDil:write)
 post_fragment(levelcorrection "${post_shader_dir}/ABLC/levelcorrection.glsl")
+post_fragment(histogram_bin "${post_shader_dir}/histogram_bin.glsl" --compute 16 8)
+post_fragment(ablc_analyze "${post_shader_dir}/ABLC/ablc_analyze.glsl" --compute 256 1)
 set(llf "${post_shader_dir}/local_laplacian2")
 post_fragment(down_rgb "${llf}/downsample.glsl" --define INPUT_RGB=1 --scalar Output)
 post_fragment(down_luma "${llf}/downsample.glsl" --scalar InputBuffer --scalar Output)
