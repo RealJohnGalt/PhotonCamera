@@ -13,6 +13,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
+import android.widget.ImageView;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 
@@ -52,6 +53,7 @@ import com.particlesdevs.photoncamera.gallery.helper.UltraHdrGalleryUtil;
 import com.particlesdevs.photoncamera.gallery.model.GalleryItem;
 import com.particlesdevs.photoncamera.ui.camera.PendingCaptureState;
 import com.particlesdevs.photoncamera.gallery.views.CustomSSIV;
+import com.particlesdevs.photoncamera.util.BlurSupport;
 import com.particlesdevs.photoncamera.util.Log;
 
 import java.io.IOException;
@@ -360,9 +362,16 @@ public class ImageAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
             ssiv.setVisibility(View.VISIBLE);
             ssiv.setImage(ImageSource.cachedBitmap(snapshot));
             if (holder.attached) activeViews.put(position, ssiv);
+            if (holder.pendingDialogImage != null) {
+                holder.pendingDialogImage.setImageBitmap(snapshot);
+                holder.pendingDialogImage.setVisibility(View.VISIBLE);
+            }
         } else {
             ssiv.recycleIfNeeded();
             ssiv.setVisibility(View.INVISIBLE);
+            if (holder.pendingDialogImage != null) {
+                holder.pendingDialogImage.setVisibility(View.GONE);
+            }
         }
         holder.pendingProgress.setVisibility(View.VISIBLE);
     }
@@ -661,21 +670,28 @@ public class ImageAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
     public static class Holder extends RecyclerView.ViewHolder {
         public final CustomSSIV ssiv;
         private final TextView archive;
-        // Non-null only for pending pages (spinner overlay).
+        // Non-null only for pending pages (processing dialog).
         public final ProgressBar pendingProgress;
+        public final ImageView pendingDialogImage;
         private boolean attached;
         private Target<Bitmap> rawTarget;
-        Holder(CustomSSIV ssiv) { super(ssiv); this.ssiv = ssiv; archive = null; pendingProgress = null; }
+        Holder(CustomSSIV ssiv) { super(ssiv); this.ssiv = ssiv; archive = null; pendingProgress = null; pendingDialogImage = null; }
         Holder(View page, int ssivId, int progressId) {
             super(page);
             archive = null;
             ssiv = page.findViewById(ssivId);
             ssiv.setOrientation(SubsamplingScaleImageView.ORIENTATION_0);
             pendingProgress = page.findViewById(progressId);
+            pendingDialogImage = page.findViewById(R.id.pending_dialog_image);
+            if (pendingDialogImage != null) {
+                BlurSupport.blurView(pendingDialogImage,
+                        BlurSupport.dpToPx(page.getContext(), 16f));
+            }
         }
         Holder(View page) {
             super(page);
             pendingProgress = null;
+            pendingDialogImage = null;
             archive = page.findViewById(R.id.archive_description);
             ssiv = page.findViewById(R.id.archive_preview);
             ssiv.setOrientation(SubsamplingScaleImageView.ORIENTATION_0);
