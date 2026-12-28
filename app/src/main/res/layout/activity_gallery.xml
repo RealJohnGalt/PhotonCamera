@@ -1,31 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
-<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<androidx.fragment.app.FragmentContainerView xmlns:android="http://schemas.android.com/apk/res/android"
         xmlns:app="http://schemas.android.com/apk/res-auto"
+        android:id="@+id/gallery_navigation_host"
+        android:name="androidx.navigation.fragment.NavHostFragment"
         android:layout_width="match_parent"
-        android:layout_height="match_parent">
-
-    <androidx.fragment.app.FragmentContainerView
-            android:id="@+id/gallery_navigation_host"
-            android:name="androidx.navigation.fragment.NavHostFragment"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            app:defaultNavHost="true" />
-
-    <!-- Pending-shot chip, over whichever destination is showing (the camera
-         launch lands on the viewer, not the library): newest unsaved shot's
-         viewfinder snapshot (downscaled, reads as a blurred squircle) with a
-         spinner while the camera queue drains; hidden when it lands. -->
-    <FrameLayout android:id="@+id/pending_chip_activity"
-            android:layout_width="52dp" android:layout_height="52dp" android:layout_marginTop="10dp"
-            android:layout_gravity="top|center_horizontal"
-            android:background="@drawable/pending_capture_chip_background" android:clipToOutline="true"
-            android:visibility="gone">
-        <ImageView android:id="@+id/pending_chip_activity_image"
-                android:layout_width="match_parent" android:layout_height="match_parent"
-                android:scaleType="centerCrop" android:contentDescription="@null" />
-        <ProgressBar android:layout_width="24dp" android:layout_height="24dp"
-                android:layout_gravity="center" android:indeterminate="true"
-                android:indeterminateTint="@android:color/white" />
-    </FrameLayout>
-
-</FrameLayout>
+        android:layout_height="match_parent"
+        app:defaultNavHost="true" />

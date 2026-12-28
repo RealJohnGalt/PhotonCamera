@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- One carousel page for a shot that is still saving: the viewfinder
+     snapshot full-bleed with a processing spinner; swapped for the real
+     output item in place when the save lands. -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent">
+
+    <com.particlesdevs.photoncamera.gallery.views.CustomSSIV
+            android:id="@+id/pending_preview"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent" />
+
+    <ProgressBar android:id="@+id/pending_progress"
+            android:layout_width="36dp" android:layout_height="36dp"
+            android:layout_gravity="center"
+            android:indeterminate="true"
+            android:indeterminateTint="@android:color/white" />
+
+</FrameLayout>

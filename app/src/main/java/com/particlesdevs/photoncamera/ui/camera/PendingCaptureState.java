@@ -1,6 +1,7 @@
 package com.particlesdevs.photoncamera.ui.camera;
 
 import android.graphics.Bitmap;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -19,6 +20,10 @@ public final class PendingCaptureState {
     private static volatile boolean pending;
     private static volatile long token;
     private static volatile Bitmap snapshot;
+    // Set when the pending shot's file has been saved (still pending until
+    // its thumbnail takes over on the camera icon). Lets the gallery swap
+    // its synthetic pending page for the real output in place.
+    private static volatile Uri savedUri;
     private static final CopyOnWriteArrayList<Runnable> listeners = new CopyOnWriteArrayList<>();
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
@@ -30,8 +35,22 @@ public final class PendingCaptureState {
         token++;
         pending = true;
         snapshot = null;
+        savedUri = null;
         notifyListeners();
         return token;
+    }
+
+    /** Marks the pending shot saved; the newest save wins (DNG then JPG). */
+    public static synchronized void setSavedUri(Uri uri) {
+        if (!pending || uri == null || uri.equals(savedUri)) {
+            return;
+        }
+        savedUri = uri;
+        notifyListeners();
+    }
+
+    public static Uri getSavedUri() {
+        return savedUri;
     }
 
     /** Attaches the snapshot for {@code shotToken}; stale tokens are dropped. */
@@ -45,11 +64,12 @@ public final class PendingCaptureState {
 
     /** Marks the queue drained; the real saved thumbnail takes over. */
     public static synchronized void clear() {
-        if (!pending && snapshot == null) {
+        if (!pending && snapshot == null && savedUri == null) {
             return;
         }
         pending = false;
         snapshot = null;
+        savedUri = null;
         notifyListeners();
     }
 

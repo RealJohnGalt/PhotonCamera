@@ -13,6 +13,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
+import android.widget.ProgressBar;
 import android.widget.TextView;
 
 import androidx.annotation.NonNull;
@@ -49,6 +50,7 @@ import com.particlesdevs.photoncamera.gallery.helper.GalleryExecutors;
 import com.particlesdevs.photoncamera.gallery.helper.P3TiledRegionDecoder;
 import com.particlesdevs.photoncamera.gallery.helper.UltraHdrGalleryUtil;
 import com.particlesdevs.photoncamera.gallery.model.GalleryItem;
+import com.particlesdevs.photoncamera.ui.camera.PendingCaptureState;
 import com.particlesdevs.photoncamera.gallery.views.CustomSSIV;
 import com.particlesdevs.photoncamera.util.Log;
 
@@ -73,6 +75,18 @@ public class ImageAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
     public static final int VIEW_TYPE_IMAGE = 0;
     public static final int VIEW_TYPE_VIDEO = 1;
     public static final int VIEW_TYPE_ARCHIVE = 2;
+    public static final int VIEW_TYPE_PENDING = 3;
+    // Synthetic still-saving carousel page (identity-matched), or null.
+    private GalleryItem pendingItem;
+
+    public void setPendingItem(GalleryItem item) {
+        pendingItem = item;
+    }
+
+    private boolean isPendingPosition(int position) {
+        return pendingItem != null && inBounds(position)
+                && galleryItemList.get(position) == pendingItem;
+    }
     // Header scans and preview/DNG decodes run on separate shared queues
     // (GalleryExecutors) so a 64 KB scan for a neighbour cannot delay the
     // decode of the page being shown.
@@ -157,7 +171,7 @@ public class ImageAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
     }
 
     private void prefetchHdrHeaders(Context context, int centerPos) {
-        if (isVideoPosition(centerPos)) return;
+        if (isVideoPosition(centerPos) || isPendingPosition(centerPos)) return;
         int start = Math.max(0, centerPos - 2);
         int end = Math.min(galleryItemList.size() - 1, centerPos + 2);
         for (int i = start; i <= end; i++) {
@@ -225,6 +239,11 @@ public class ImageAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
                     .inflate(R.layout.item_gallery_video_page, parent, false);
             return new VideoHolder(view);
         }
+        if (viewType == VIEW_TYPE_PENDING) {
+            View page = LayoutInflater.from(parent.getContext())
+                    .inflate(R.layout.gallery_pending_page, parent, false);
+            return new Holder(page, R.id.pending_preview, R.id.pending_progress);
+        }
         if (viewType == VIEW_TYPE_ARCHIVE) {
             View page = LayoutInflater.from(parent.getContext()).inflate(R.layout.gallery_archive_page, parent, false);
             TextView archive = page.findViewById(R.id.archive_description);
@@ -251,6 +270,10 @@ public class ImageAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
             return;
         }
         Holder imageHolder = (Holder) holder;
+        if (imageHolder.pendingProgress != null) {
+            bindPendingHolder(imageHolder, position);
+            return;
+        }
         GalleryItem item = galleryItemList.get(position);
         imageHolder.bindClicks(imageViewClickListener);
         CustomSSIV ssiv = imageHolder.ssiv;
@@ -319,6 +342,29 @@ public class ImageAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
         loadTiledImage(ssiv, position, hdrActive[position]);
         // Prefetch headers for the neighbors so the next swipe knows HDR availability instantly.
         prefetchHdrHeaders(ssiv.getContext(), position);
+    }
+
+    /** Pending page: viewfinder snapshot (once read back) + spinner. */
+    private void bindPendingHolder(Holder holder, int position) {
+        holder.bindClicks(imageViewClickListener);
+        CustomSSIV ssiv = holder.ssiv;
+        clearRawTarget(holder);
+        ssiv.setTag(position);
+        if (ssivListener != null) {
+            ssiv.setOnStateChangedListener(ssivListener);
+            ssiv.setTouchCallBack(ssivListener);
+        }
+        ssiv.setOnImageEventListener(imageEventListener);
+        android.graphics.Bitmap snapshot = PendingCaptureState.getSnapshot();
+        if (snapshot != null) {
+            ssiv.setVisibility(View.VISIBLE);
+            ssiv.setImage(ImageSource.cachedBitmap(snapshot));
+            if (holder.attached) activeViews.put(position, ssiv);
+        } else {
+            ssiv.recycleIfNeeded();
+            ssiv.setVisibility(View.INVISIBLE);
+        }
+        holder.pendingProgress.setVisibility(View.VISIBLE);
     }
 
     @Override
@@ -395,6 +441,7 @@ public class ImageAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
         prefetchHdrHeaders(appContext, centerPos);
         for (int i = Math.max(0, centerPos - 2); i <= Math.min(galleryItemList.size() - 1, centerPos + 2); i++) {
             GalleryItem item = galleryItemList.get(i);
+            if (item == pendingItem) continue;
             if (item.getFile().isBurstArchive()) {
                 if (!item.getFile().isZip()) CrawGlideModule.request(requests, item.getFile()).preload();
                 continue;
@@ -493,6 +540,7 @@ public class ImageAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
 
     @Override
     public int getItemViewType(int position) {
+        if (isPendingPosition(position)) return VIEW_TYPE_PENDING;
         if (isVideoPosition(position)) return VIEW_TYPE_VIDEO;
         return galleryItemList.get(position).getFile().isBurstArchive() ? VIEW_TYPE_ARCHIVE : VIEW_TYPE_IMAGE;
     }
@@ -613,11 +661,21 @@ public class ImageAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
     public static class Holder extends RecyclerView.ViewHolder {
         public final CustomSSIV ssiv;
         private final TextView archive;
+        // Non-null only for pending pages (spinner overlay).
+        public final ProgressBar pendingProgress;
         private boolean attached;
         private Target<Bitmap> rawTarget;
-        Holder(CustomSSIV ssiv) { super(ssiv); this.ssiv = ssiv; archive = null; }
+        Holder(CustomSSIV ssiv) { super(ssiv); this.ssiv = ssiv; archive = null; pendingProgress = null; }
+        Holder(View page, int ssivId, int progressId) {
+            super(page);
+            archive = null;
+            ssiv = page.findViewById(ssivId);
+            ssiv.setOrientation(SubsamplingScaleImageView.ORIENTATION_0);
+            pendingProgress = page.findViewById(progressId);
+        }
         Holder(View page) {
             super(page);
+            pendingProgress = null;
             archive = page.findViewById(R.id.archive_description);
             ssiv = page.findViewById(R.id.archive_preview);
             ssiv.setOrientation(SubsamplingScaleImageView.ORIENTATION_0);

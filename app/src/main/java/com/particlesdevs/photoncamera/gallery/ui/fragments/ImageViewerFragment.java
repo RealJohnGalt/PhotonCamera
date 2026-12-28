@@ -81,6 +81,143 @@ import java.util.Locale;
 public class ImageViewerFragment extends Fragment
         implements ImageAdapter.HdrStateListener, ImageAdapter.P3StateListener {
     private List<GalleryItem> galleryItems=new ArrayList<>(0);
+    // Viewer-local pending-shot page (synthetic while saving, then the real
+    // saved item inserted by path until MediaStore indexing surfaces it).
+    // Never written into the viewmodel lists, so the library is unaffected.
+    private GalleryItem pendingItem;
+    private List<GalleryItem> lastFetchedItems;
+    private Uri lastPendingSavedUri;
+    private final Handler pendingSwapHandler = new Handler(Looper.getMainLooper());
+    private final Runnable pendingSwapRunnable = this::applyPendingSavedSwap;
+    private final Runnable pendingCaptureListener = this::onPendingCaptureChanged;
+
+    private static boolean isSyntheticPending(GalleryItem item) {
+        return item != null && item.getFile() != null
+                && item.getFile().getFileUri() != null
+                && "pending".equals(item.getFile().getFileUri().getScheme());
+    }
+
+    private static boolean sameItemPath(GalleryItem a, GalleryItem b) {
+        if (a == null || b == null || a.getFile() == null || b.getFile() == null) return false;
+        String pathA = a.getFile().getAbsolutePath();
+        String pathB = b.getFile().getAbsolutePath();
+        if (pathA != null && !pathA.isEmpty() && pathA.equals(pathB)) return true;
+        Uri uriA = a.getFile().getFileUri();
+        Uri uriB = b.getFile().getFileUri();
+        return uriA != null && uriA.equals(uriB);
+    }
+
+    private static boolean containsItemPath(List<GalleryItem> items, String path) {
+        if (items == null || path == null || path.isEmpty()) return false;
+        for (GalleryItem item : items) {
+            if (item != null && item.getFile() != null
+                    && path.equals(item.getFile().getAbsolutePath())) return true;
+        }
+        return false;
+    }
+
+    private static GalleryItem buildSyntheticPendingItem(long token) {
+        return new GalleryItem(new ImageFile(-1,
+                Uri.parse("pending://capture/" + token), "", 0, 0, ""));
+    }
+
+    private static GalleryItem buildRealItem(Uri uri) {
+        String path = uri.getPath() != null ? uri.getPath() : "";
+        java.io.File file = new java.io.File(path);
+        String name = file.getName();
+        long size = file.exists() ? file.length() : 0;
+        long modified = file.exists() ? file.lastModified() : System.currentTimeMillis();
+        return new GalleryItem(new ImageFile(-1, uri, name, modified, size, path));
+    }
+
+    /**
+     * Effective carousel list: the pending page (if any) at index 0, then
+     * the fetched list minus any duplicate of a locally inserted real item.
+     */
+    private List<GalleryItem> buildEffectiveList(List<GalleryItem> fetched) {
+        lastFetchedItems = fetched;
+        if (pendingItem != null && !isSyntheticPending(pendingItem)
+                && containsItemPath(fetched, pendingItem.getFile().getAbsolutePath())) {
+            // MediaStore indexing caught up; the fetched item takes over.
+            pendingItem = null;
+            lastPendingSavedUri = null;
+        }
+        if (pendingItem != null && isSyntheticPending(pendingItem)
+                && !com.particlesdevs.photoncamera.ui.camera.PendingCaptureState.isPending()) {
+            pendingItem = null;
+        }
+        if (pendingItem == null
+                && com.particlesdevs.photoncamera.ui.camera.PendingCaptureState.isPending()) {
+            Uri saved = com.particlesdevs.photoncamera.ui.camera.PendingCaptureState.getSavedUri();
+            if (saved != null) {
+                pendingItem = buildRealItem(saved);
+                lastPendingSavedUri = saved;
+            } else {
+                pendingItem = buildSyntheticPendingItem(
+                        com.particlesdevs.photoncamera.ui.camera.PendingCaptureState.getToken());
+            }
+        }
+        if (pendingItem == null) {
+            return fetched;
+        }
+        ArrayList<GalleryItem> effective = new ArrayList<>(fetched.size() + 1);
+        effective.add(pendingItem);
+        for (GalleryItem item : fetched) {
+            if (!sameItemPath(item, pendingItem)) {
+                effective.add(item);
+            }
+        }
+        return effective;
+    }
+
+    private void onPendingCaptureChanged() {
+        if (fragmentGalleryImageViewerBinding == null || viewPager == null) return;
+        if (com.particlesdevs.photoncamera.ui.camera.PendingCaptureState.isPending()) {
+            Uri saved = com.particlesdevs.photoncamera.ui.camera.PendingCaptureState.getSavedUri();
+            if (saved != null && !saved.equals(lastPendingSavedUri)) {
+                lastPendingSavedUri = saved;
+                if (saved.getPath() != null && viewModel != null) {
+                    viewModel.fetchUntilIndexed(saved.getPath());
+                }
+                // Debounce: a DNG save notify followed by the JPG one
+                // coalesces into a single swap to the final output.
+                pendingSwapHandler.removeCallbacks(pendingSwapRunnable);
+                pendingSwapHandler.postDelayed(pendingSwapRunnable, 300);
+            } else if (saved == null && pendingItem != null && isSyntheticPending(pendingItem)
+                    && adapter != null) {
+                int index = galleryItems.indexOf(pendingItem);
+                if (index >= 0) adapter.notifyItemChanged(index);
+            }
+        } else {
+            pendingSwapHandler.removeCallbacks(pendingSwapRunnable);
+            if (lastPendingSavedUri != null && lastPendingSavedUri.getPath() != null
+                    && viewModel != null) {
+                viewModel.fetchUntilIndexed(lastPendingSavedUri.getPath());
+            }
+            if (pendingItem != null && isSyntheticPending(pendingItem)) {
+                // Save failed or was superseded without a file: drop the
+                // synthetic page and rebuild from the fetched list.
+                pendingItem = null;
+                lastPendingSavedUri = null;
+                if (lastFetchedItems != null) initImageAdapter(lastFetchedItems);
+            }
+        }
+    }
+
+    private void applyPendingSavedSwap() {
+        if (fragmentGalleryImageViewerBinding == null || lastPendingSavedUri == null) return;
+        // Already showing this exact file (e.g. debounce refired without a
+        // newer save): nothing to swap. A newer save (DNG -> JPG) replaces.
+        if (pendingItem != null && !isSyntheticPending(pendingItem)
+                && lastPendingSavedUri.getPath() != null
+                && lastPendingSavedUri.getPath().equals(pendingItem.getFile().getAbsolutePath())) {
+            return;
+        }
+        pendingItem = buildRealItem(lastPendingSavedUri);
+        if (lastFetchedItems != null) {
+            initImageAdapter(lastFetchedItems);
+        }
+    }
     private ExifDialogViewModel exifDialogViewModel;
     private ViewPager2 viewPager;
     private RecyclerView linearRecyclerView;
@@ -255,6 +392,8 @@ public class ImageViewerFragment extends Fragment
 
     @Override
     public void onDestroyView() {
+        com.particlesdevs.photoncamera.ui.camera.PendingCaptureState.removeListener(pendingCaptureListener);
+        pendingSwapHandler.removeCallbacks(pendingSwapRunnable);
         deleteFeedbackHandler.removeCallbacks(hideDeleteFeedback);
         if (deleteFeedback != null) {
             deleteFeedback.animate().cancel();
@@ -326,6 +465,7 @@ public class ImageViewerFragment extends Fragment
             }
         }
         viewModel.getCurrentFolderImages().observe(getViewLifecycleOwner(),this::initImageAdapter);
+        com.particlesdevs.photoncamera.ui.camera.PendingCaptureState.addListener(pendingCaptureListener);
     }
 
     private void clearLaunchPreview() {
@@ -339,20 +479,41 @@ public class ImageViewerFragment extends Fragment
     private void initImageAdapter(List<GalleryItem> galleryItems) {
         if (galleryItems != null) {
             // A new render sorts ahead of its RAW; retain the viewed item, not its old index.
-            if (this.galleryItems != galleryItems && seek_position >= 0 && seek_position < this.galleryItems.size()) {
-                Uri selectedUri = this.galleryItems.get(seek_position).getFile().getFileUri();
-                for (int i = 0; i < galleryItems.size(); i++) {
-                    if (selectedUri != null && selectedUri.equals(galleryItems.get(i).getFile().getFileUri())) {
-                        seek_position = i;
-                        break;
+            // Retention runs in effective-list space (pending page included),
+            // matching by uri or absolute path (fetched items carry content
+            // uris, the locally inserted pending item a file uri).
+            List<GalleryItem> effectiveItems = buildEffectiveList(galleryItems);
+            if (!this.galleryItems.isEmpty() && seek_position >= 0 && seek_position < this.galleryItems.size()) {
+                GalleryItem selected = this.galleryItems.get(seek_position);
+                if (isSyntheticPending(selected)) {
+                    if (pendingItem != null) {
+                        int pendingIndex = effectiveItems.indexOf(pendingItem);
+                        if (pendingIndex >= 0) seek_position = pendingIndex;
+                    } else if (lastPendingSavedUri != null) {
+                        for (int i = 0; i < effectiveItems.size(); i++) {
+                            GalleryItem candidate = effectiveItems.get(i);
+                            if (candidate.getFile() != null
+                                    && lastPendingSavedUri.getPath() != null
+                                    && lastPendingSavedUri.getPath().equals(candidate.getFile().getAbsolutePath())) {
+                                seek_position = i;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    for (int i = 0; i < effectiveItems.size(); i++) {
+                        if (sameItemPath(selected, effectiveItems.get(i))) {
+                            seek_position = i;
+                            break;
+                        }
                     }
                 }
             }
-            this.galleryItems = galleryItems;
-            if (seek_position >= galleryItems.size()) seek_position = Math.max(0, galleryItems.size()-1);
+            this.galleryItems = effectiveItems;
+            if (seek_position >= effectiveItems.size()) seek_position = Math.max(0, effectiveItems.size()-1);
             if (seek_position < 0) seek_position = 0;
             if (launchPreviewUri != null) {
-                GalleryItem first = galleryItems.isEmpty() ? null : galleryItems.get(seek_position);
+                GalleryItem first = effectiveItems.isEmpty() ? null : effectiveItems.get(seek_position);
                 if (first == null || !(launchPreviewUri.equals(first.getFile().getFileUri())
                         || ("file".equals(launchPreviewUri.getScheme())
                         && launchPreviewUri.getPath().equals(first.getFile().getAbsolutePath())))) {
@@ -363,6 +524,8 @@ public class ImageViewerFragment extends Fragment
                 }
             }
             adapter = new ImageAdapter(this.galleryItems);
+            adapter.setPendingItem(pendingItem != null && isSyntheticPending(pendingItem)
+                    ? pendingItem : null);
             adapter.setImageLoader(requireContext(), imageRequests);
             adapter.setVideoPlaybackListener(ImageViewerFragment.this::onVideoPlayingChanged);
             adapter.setImageViewClickListener(ImageViewerFragment.this::onImageViewClicked);
@@ -396,7 +559,7 @@ public class ImageViewerFragment extends Fragment
                 }
             });
             viewPager.setAdapter(adapter);
-            initLinearRecyclerAdapter(galleryItems);
+            initLinearRecyclerAdapter(this.galleryItems);
             viewPager.setCurrentItem(seek_position, false);
             rememberTransitionImage(seek_position);
             viewPager.post(() -> updateChromeForPosition(seek_position));

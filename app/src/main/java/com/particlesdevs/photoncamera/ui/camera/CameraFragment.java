@@ -2296,8 +2296,10 @@ public class CameraFragment extends Fragment {
 //                    showSnackBar("ImageSaved: " + savedFilePath.toString());
                 }
                 // Record before the load so the viewmodel can swap the
-                // pending snapshot straight to this file's thumbnail.
+                // pending snapshot straight to this file's thumbnail, and
+                // so an open gallery can swap its pending page in place.
                 cameraFragmentViewModel.notePendingSaved(imageUri);
+                PendingCaptureState.setSavedUri(imageUri);
                 cameraFragmentViewModel.updateGalleryThumb(imageUri);
             } else {
                 logE("ImageSavingError");

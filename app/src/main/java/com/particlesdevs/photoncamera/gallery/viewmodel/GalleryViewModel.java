@@ -52,6 +52,9 @@ public class GalleryViewModel extends AndroidViewModel {
     private boolean fetchInFlight;
     private boolean fetchQueued;
     private final ArrayList<Runnable> fetchCallbacks = new ArrayList<>();
+    // fetchUntilIndexed retry state (guarded by fetchLock).
+    private String indexedPath;
+    private int indexedAttempts;
 
     public void loadInitialMedia() {
         if (initialLoadStarted) return;
@@ -120,6 +123,72 @@ public class GalleryViewModel extends AndroidViewModel {
             }
             if (rerun) {
                 GalleryExecutors.io().execute(this::enumerateAndPublish);
+            }
+        });
+    }
+
+    private static boolean containsPath(List<GalleryItem> items, String path) {
+        if (items == null || path == null || path.isEmpty()) return false;
+        for (GalleryItem item : items) {
+            if (item == null || item.getFile() == null) continue;
+            if (path.equals(item.getFile().getAbsolutePath())) return true;
+            android.net.Uri uri = item.getFile().getFileUri();
+            if (uri != null && path.equals(uri.getPath())) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Refetches until MediaStore indexing surfaces {@code absolutePath}
+     * (a just-saved camera file), preserving the selected folder like
+     * {@link #refreshAfterReprocessing}. Bounded retries; duplicate calls
+     * for the same path while a retry loop runs are ignored.
+     */
+    public void fetchUntilIndexed(@Nullable String absolutePath) {
+        if (absolutePath == null || absolutePath.isEmpty()) return;
+        synchronized (fetchLock) {
+            if (absolutePath.equals(indexedPath)) return;
+            indexedPath = absolutePath;
+            indexedAttempts = 0;
+        }
+        fetchUntilIndexedAttempt(absolutePath);
+    }
+
+    private void fetchUntilIndexedAttempt(String path) {
+        fetchAllMedia(() -> {
+            String selectedName = null;
+            List<GalleryItem> oldFolders = selectedDisplayFolders.getValue();
+            if (oldFolders != null) {
+                for (GalleryItem folder : oldFolders) {
+                    if (folder.getFiles() == currentFolderImages.getValue()) {
+                        selectedName = folder.getDisplayName();
+                        break;
+                    }
+                }
+            }
+            GalleryItem selected = allSelectedImagesFolder.getValue();
+            List<GalleryItem> folders = selectedDisplayFolders.getValue();
+            if (folders != null && selectedName != null) {
+                for (GalleryItem folder : folders) {
+                    if (folder.getDisplayName().equals(selectedName)) { selected = folder; break; }
+                }
+            }
+            if (selected != null) {
+                setCurrentFolderImages(selected);
+            }
+            if (containsPath(currentFolderImages.getValue(), path)) {
+                synchronized (fetchLock) {
+                    if (path.equals(indexedPath)) indexedPath = null;
+                }
+                return;
+            }
+            boolean giveUp;
+            synchronized (fetchLock) {
+                giveUp = !path.equals(indexedPath) || ++indexedAttempts >= 6;
+                if (giveUp) indexedPath = null;
+            }
+            if (!giveUp) {
+                main.postDelayed(() -> fetchUntilIndexedAttempt(path), 500);
             }
         });
     }
