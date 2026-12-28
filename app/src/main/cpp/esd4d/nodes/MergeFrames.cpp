@@ -283,6 +283,9 @@ void MergeFrames::run(BurstState& state) {
         state.mark("alignmentWait");
         const auto& frame = matched->frame;
         queue->packBayer(options.sensor, frame.pixels, frame.format, state.reference.exposure, options.timings);
+        // Slot design: consumer must release the alignment slot after
+        // staging, or the worker blocks forever on slot reuse.
+        alignment.releasePixels(*matched);
         auto& field = matched->warp;
         if (phased) {
             // The stable branch blends four warped samples, not four vectors.
@@ -323,8 +326,11 @@ void MergeFrames::run(BurstState& state) {
         queue->finishPhased(float(noise.s), float(noise.o), options.timings, options.mergeGpuTimings);
         state.mark("phasedSelect");
     }
-    if (options.normalizedBayerDst)
+    if (options.normalizedBayerDst) {
         queue->normalizedBayerInto(options.timings, options.normalizedBayerDst);
+        // Recycle contract: still take the output plane (discarded here).
+        (void)alignment.takeOutputPlane();
+    }
     else
         state.result.normalizedBayer = queue->normalizedBayer(options.timings, std::move(output));
     state.mark("unpackOutput");
