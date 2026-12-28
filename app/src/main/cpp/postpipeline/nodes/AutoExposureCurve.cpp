@@ -143,7 +143,8 @@ void AutoExposureCurve::run(PostState& s) {
         const auto samples = s.histogramSamples;
         s.histogramSamples = {};
         auto binsBuf = std::static_pointer_cast<kp::TensorT<uint32_t>>(
-                binHistogramGpu(s, samples, n, inverse, 0.f));
+                binHistogramGpu(s, samples, n,
+                                {inverse[0] * (n - 1), inverse[1] * (n - 1), inverse[2] * (n - 1)}, 0.f));
         Plane<Format::rgba16f> curvePlane{
             std::static_pointer_cast<kp::Image>(gpu::pooledHalfImage(s.gpu, 1024, 1, 4)), {1024, 1}};
         Plane<Format::rgba16f> awpPlane{
