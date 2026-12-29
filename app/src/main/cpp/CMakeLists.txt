@@ -309,6 +309,13 @@ endif()
 
 add_subdirectory(esd4d)
 
+# Vendored zxing-cpp reader for QR scanning (readers only, static).
+set(ZXING_WRITERS OFF CACHE STRING "" FORCE)
+set(ZXING_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(ZXING_DEPENDENCIES LOCAL CACHE STRING "" FORCE)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+add_subdirectory(third_party/zxing-cpp "${CMAKE_CURRENT_BINARY_DIR}/third_party/zxing-cpp")
+
 # Android Studio imports files attached to native targets, not custom command inputs.
 # Compilation and embedding stay with ESD4D, postpipeline and FlowNet.
 file(GLOB_RECURSE photon_shader_sources CONFIGURE_DEPENDS
@@ -322,7 +329,7 @@ add_library(image_noise_jni OBJECT noise/imageNoiseJni.cpp)
 target_compile_features(image_noise_jni PRIVATE cxx_std_17)
 add_library(esd4d_jni OBJECT android/tunableMetadata.cpp android/esd4dStartup.cpp android/postCapture.cpp
         android/NativeFrame.cpp android/esd4dCapture.cpp android/UnlimitedRaw.cpp android/DngInput.cpp
-        android/ArchiveInput.cpp android/HwBufferTex.cpp)
+        android/ArchiveInput.cpp android/HwBufferTex.cpp android/qr_jni.cpp)
 set_property(SOURCE android/UnlimitedRaw.cpp APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Debug>:-O2>")
 target_compile_options(esd4d_jni PRIVATE -fopenmp)
 if(TARGET burstreplay)
@@ -330,7 +337,7 @@ if(TARGET burstreplay)
     target_include_directories(esd4d_jni PRIVATE ../../androidTest/cpp)
 endif()
 target_include_directories(esd4d_jni PRIVATE "${tinydng_v3_SOURCE_DIR}" "${tinydng_v3_SOURCE_DIR}/examples/common")
-target_link_libraries(esd4d_jni PUBLIC photon_esd4d PRIVATE photon_craw_still)
+target_link_libraries(esd4d_jni PUBLIC photon_esd4d PRIVATE photon_craw_still ZXing)
 target_link_libraries(ncnnMl PRIVATE image_noise_jni esd4d_jni allocator jnigraphics dl tinydng)
 
 if(ANDROID AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")

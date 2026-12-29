@@ -229,6 +229,15 @@
             android:screenOrientation="portrait"
             android:showWhenLocked="true"
             android:turnScreenOn="true" />
+        <!-- Trampoline for ROMs pointing config_defaultQrCodeComponent here:
+             forwards into CameraActivity's SCAN mode and finishes. -->
+        <activity
+            android:name="com.particlesdevs.photoncamera.ui.qr.QrScannerActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <!-- <activity android:name="com.particlesdevs.photoncamera.gallery.ui.GalleryActivity" /> -->
 
         <activity

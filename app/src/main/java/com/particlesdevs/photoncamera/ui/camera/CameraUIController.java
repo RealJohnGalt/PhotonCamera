@@ -53,6 +53,9 @@ final class CameraUIController implements CameraUIEventsListener,
                         || cameraFragment.captureController.isZslShutterBlocked()) return;
                 shutterButton = view;
                 if (haptics != null) haptics.shutterPress();
+                if (cameraFragment.scanController != null) {
+                    cameraFragment.scanController.onShutterPressed();
+                }
                 switch (PhotonCamera.getSettings().selectedMode) {
                     case PHOTO:
                     case MOTION:
@@ -230,6 +233,13 @@ final class CameraUIController implements CameraUIEventsListener,
                 break;
         }
         this.restartCamera();
+        if (cameraFragment.scanController != null) {
+            // Always-on QR scanning in still modes; inactive elsewhere.
+            cameraFragment.scanController.setActive(
+                    cameraMode == CameraMode.PHOTO
+                            || cameraMode == CameraMode.MOTION
+                            || cameraMode == CameraMode.NIGHT);
+        }
         // The frame-rate entry belongs to the mode group (video/RAW video vs
         // photo/motion), so refresh its selected state and visibility right
         // after the switch.

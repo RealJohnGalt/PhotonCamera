@@ -357,6 +357,14 @@ public class GLPreview extends GLSurfaceView {
         }
     }
 
+    /** Queues one scan-mode frame readback (see MainRenderer.requestScan). */
+    public void requestScanFrame(MainRenderer.ScanCallback callback) {
+        if (mRenderer != null) {
+            queueEvent(() -> mRenderer.requestScan(callback));
+            requestRender();
+        }
+    }
+
     public void setMirror(boolean mirror) {
         mRenderer.setMirror(mirror);
         requestRender();

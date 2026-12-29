@@ -317,6 +317,25 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         void onAnalysisFrame(byte[] rgba, int width, int height);
     }
 
+    public interface ScanCallback {
+        void onScanFrame(byte[] rgba, int width, int height,
+                         int sharpLeft, int sharpBottom, int sharpW, int sharpH,
+                         int surfaceW, int surfaceH);
+    }
+
+    private ScanCallback mPendingScan;
+    private int mScanFbo, mScanTex;
+    private int mScanTexW, mScanTexH;
+    private ByteBuffer mScanBuffer;
+    private int mLastSharpLeft, mLastSharpBottom, mLastSharpW, mLastSharpH;
+
+    /** Queues one scan-mode readback (GL thread); a newer request replaces an unserviced one. */
+    public void requestScan(ScanCallback callback) {
+        if (callback == null) return;
+        mPendingScan = callback;
+        mView.requestRender();
+    }
+
     /**
      * Queues one analysis readback (GL thread). The callback receives a copy of
      * the RGBA bytes for the frame rendered after the request and runs on the
@@ -445,6 +464,9 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         if (mPendingAnalysis != null) {
             runAnalysisPass();
         }
+        if (mPendingScan != null) {
+            runScanPass();
+        }
 
         // Sharp preview, letterboxed into the viewfinder rect when the surface
         // is full-bleed (edge blur enabled). Without a sharp rect the whole
@@ -455,6 +477,10 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         int sharpHeight = mSharpRectSet ? Math.min(mSharpH, mViewH - sharpBottom) : mViewH;
         sharpWidth = Math.max(1, sharpWidth);
         sharpHeight = Math.max(1, sharpHeight);
+        mLastSharpLeft = sharpLeft;
+        mLastSharpBottom = sharpBottom;
+        mLastSharpW = sharpWidth;
+        mLastSharpH = sharpHeight;
         // The blurred backdrop is drawn whenever the option is on: it fills the
         // letterbox areas and shows through the rounded-corner cutouts.
         boolean hwRendered = false;
@@ -1324,6 +1350,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         // The EGL context is fresh: drop any GL resources from the previous one.
         releaseBlurTargets();
         releaseAnalysisTarget();
+        releaseScanTarget();
         mSnapshotTex = 0;
         mSnapshotSmallTex = 0;
         mSnapshotSmallFbo = 0;
@@ -1625,6 +1652,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             GLES20.glUniform1f(uBlitLlfOn, 0f);
             GLES20.glUniform1f(uBlitDenoiseAmt, 0f);
             GLES20.glUniform1f(uBlitSnapshotAlpha, 0f);
+            GLES20.glUniform1f(uBlitHdrSurface, 0f);
             bindQuadAttributes(mBlitProgram);
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mHwFboTex);
@@ -1654,6 +1682,88 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
         GLES30.glViewport(0, 0, mViewW, mViewH);
         callback.onAnalysisFrame(copy, ANALYSIS_WIDTH, ANALYSIS_HEIGHT);
+    }
+
+    /** Scan-mode frame readback: the oriented preview at scan resolution (GL thread). */
+    private void runScanPass() {
+        ScanCallback callback = mPendingScan;
+        mPendingScan = null;
+        if (callback == null) return;
+        int sw = Math.max(1, mLastSharpW), sh = Math.max(1, mLastSharpH);
+        int w = 1280;
+        int h = Math.max(480, Math.min(1280, Math.round(1280f * sh / sw)));
+        if (!ensureScanTarget(w, h)) return;
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, mScanFbo);
+        GLES30.glViewport(0, 0, w, h);
+        GLES20.glDisable(GLES20.GL_BLEND);
+        if (mHwRendered && mHwFboTex != 0 && ensureBlitProgram()) {
+            GLES20.glUseProgram(mBlitProgram);
+            GLES20.glUniform1i(uBlitTex, 0);
+            GLES20.glUniform1f(uBlitCornerRadius, 0f);
+            GLES20.glUniform1f(uBlitLlfOn, 0f);
+            GLES20.glUniform1f(uBlitDenoiseAmt, 0f);
+            GLES20.glUniform1f(uBlitSnapshotAlpha, 0f);
+            GLES20.glUniform1f(uBlitHdrSurface, 0f);
+            bindQuadAttributes(mBlitProgram);
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mHwFboTex);
+        } else if (mAnalysisProgram != 0) {
+            GLES20.glUseProgram(mAnalysisProgram);
+            GLES20.glUniformMatrix4fv(uAnalysisTexRotateMatrix, 1, false, mTexRotateMatrix, 0);
+            GLES20.glUniform1i(uAnalysisMirror, mMirrorPreview ? 1 : 0);
+            bindQuadAttributes(mAnalysisProgram);
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, hTex[0]);
+        } else {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
+            GLES30.glViewport(0, 0, mViewW, mViewH);
+            return;
+        }
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+        int bytes = w * h * 4;
+        if (mScanBuffer == null || mScanBuffer.capacity() < bytes) {
+            mScanBuffer = ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder());
+        }
+        mScanBuffer.position(0);
+        GLES20.glPixelStorei(GLES20.GL_PACK_ALIGNMENT, 1);
+        GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, mScanBuffer);
+        byte[] copy = new byte[bytes];
+        mScanBuffer.position(0);
+        mScanBuffer.get(copy);
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
+        GLES30.glViewport(0, 0, mViewW, mViewH);
+        callback.onScanFrame(copy, w, h, mLastSharpLeft, mLastSharpBottom,
+                mLastSharpW, mLastSharpH, mViewW, mViewH);
+    }
+
+    private boolean ensureScanTarget(int w, int h) {
+        if (mScanFbo != 0 && mScanTex != 0 && mScanTexW == w && mScanTexH == h) return true;
+        releaseScanTarget();
+        mScanTex = createBlurTexture(w, h);
+        mScanFbo = createBlurFramebuffer(mScanTex);
+        if (mScanTex == 0 || mScanFbo == 0) {
+            releaseScanTarget();
+            return false;
+        }
+        mScanTexW = w;
+        mScanTexH = h;
+        return true;
+    }
+
+    private void releaseScanTarget() {
+        if (mScanFbo != 0) {
+            int[] fbo = new int[]{mScanFbo};
+            GLES30.glDeleteFramebuffers(1, fbo, 0);
+            mScanFbo = 0;
+        }
+        if (mScanTex != 0) {
+            int[] tex = new int[]{mScanTex};
+            GLES20.glDeleteTextures(1, tex, 0);
+            mScanTex = 0;
+        }
+        mScanTexW = 0;
+        mScanTexH = 0;
+        mScanBuffer = null;
     }
 
     public SurfaceTexture getmSTexture() {

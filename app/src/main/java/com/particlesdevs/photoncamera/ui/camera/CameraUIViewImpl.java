@@ -226,6 +226,14 @@ public class CameraUIViewImpl implements CameraUIView {
     }
 
 
+    @Override
+    public void selectMode(CameraMode mode) {
+        if (mode == null) return;
+        switchToMode(mode);
+        int idx = mVisibleModes.indexOf(mode);
+        if (idx >= 0) mModePicker.setSelectedItem(idx);
+    }
+
     private void switchToMode(CameraMode cameraMode) {
         Log.d(TAG, "Current Mode:" + cameraMode.name());
         switch (cameraMode) {

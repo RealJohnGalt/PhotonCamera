@@ -172,6 +172,13 @@ public class CameraActivity extends BaseActivity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        if (intent != null && intent.hasExtra(
+                com.particlesdevs.photoncamera.ui.qr.QrScannerActivity.EXTRA_OPEN_SCAN)) {
+            Fragment fragment = getSupportFragmentManager().findFragmentById(R.id.container);
+            if (fragment instanceof CameraFragment) {
+                ((CameraFragment) fragment).ensureStillModeForScan();
+            }
+        }
         boolean nowSecure = SecureCameraHelper.isSecureSession(this);
         if (nowSecure != secureSession) {
             setSecureSession(nowSecure);

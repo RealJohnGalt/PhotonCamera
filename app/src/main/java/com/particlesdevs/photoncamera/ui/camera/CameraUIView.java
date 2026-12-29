@@ -72,5 +72,7 @@ public interface CameraUIView {
 
     void destroy();
 
+    /** Programmatically switches to a mode (trampoline activity entry). */
+    void selectMode(CameraMode mode);
 
 }

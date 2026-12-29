@@ -164,6 +164,7 @@ public class CameraFragment extends Fragment {
     public static String sActiveBackCamId = "0";
     public static String sActiveFrontCamId = "1";
     public static CameraMode mSelectedMode;
+    public com.particlesdevs.photoncamera.ui.qr.ScanController scanController;
     private final Field[] metadataFields = CameraReflectionApi.getAllMetadataFields();
     private final int NOTIFICATION_ID = 1;
     /*
@@ -406,6 +407,30 @@ public class CameraFragment extends Fragment {
                 (v, l, t, r, b, ol, ot, or, ob) -> edgeBlurController.update());
         edgeBlurController.setEnabled(PreferenceKeys.isBlurViewfinderEdgesOn());
         textureView.setRoundCorners(PreferenceKeys.isRoundEdgeOn());
+        // QR scan mode (SCAN): overlay + result card over the main viewfinder.
+        scanController = new com.particlesdevs.photoncamera.ui.qr.ScanController(
+                requireActivity(), textureView,
+                cameraFragmentBinding.scanOverlay,
+                cameraFragmentBinding.scanCard,
+                cameraFragmentBinding.scanKind,
+                cameraFragmentBinding.scanContent,
+                cameraFragmentBinding.scanPrimary,
+                cameraFragmentBinding.scanCopy,
+                cameraFragmentBinding.scanShare,
+                cameraFragmentBinding.scanDismiss,
+                this::updatePanelBlurSpecs);
+        if (requireActivity().getIntent() != null && requireActivity().getIntent()
+                .hasExtra(com.particlesdevs.photoncamera.ui.qr.QrScannerActivity.EXTRA_OPEN_SCAN)) {
+            // Trampoline launch: keep the user's still mode if they have one,
+            // otherwise fall back to PHOTO. The scanner is always on in
+            // still modes; activate for the resolved initial mode here since
+            // no mode-switch event necessarily fires on cold start.
+            view.post(this::ensureStillModeForScan);
+        } else if (isStillModeOrdinal(PreferenceKeys.getCameraModeOrdinal())) {
+            view.post(() -> {
+                if (scanController != null) scanController.setActive(true);
+            });
+        }
         // Aspect switches: the changed aspect stretches straight away, holding
         // a snapshot of the previous capture until the new camera's frames are
         // live, then crossfading into them.
@@ -836,6 +861,29 @@ public class CameraFragment extends Fragment {
         }
     };
 
+    private static boolean isStillModeOrdinal(int ordinal) {
+        CameraMode m = CameraMode.valueOf(ordinal);
+        return m == CameraMode.PHOTO || m == CameraMode.MOTION || m == CameraMode.NIGHT;
+    }
+
+    /**
+     * Trampoline entry: preserve the user's last still mode (PHOTO/MOTION/
+     * NIGHT); only switch (to MOTION) when coming from a video-family mode.
+     * Scanner activation itself is always-on in still modes (see
+     * CameraUIController.onCameraModeChanged + the cold-start post above).
+     */
+    public void ensureStillModeForScan() {
+        if (mCameraUIView != null) {
+            if (!isStillModeOrdinal(PreferenceKeys.getCameraModeOrdinal())) {
+                mCameraUIView.selectMode(CameraMode.MOTION);
+            } else if (scanController != null) {
+                scanController.setActive(true);
+            }
+        } else if (getView() != null) {
+            getView().post(this::ensureStillModeForScan);
+        }
+    }
+
     private void updatePanelBlurSpecs() {
         if (camPanelCornerPx == 0f) {
             camPanelCornerPx = getResources().getDimension(R.dimen.cam_panel_corner_radius);
@@ -861,6 +909,10 @@ public class CameraFragment extends Fragment {
                 float manualAlpha = manualPanelRoot.getAlpha();
                 addPaletteBlurSpec(manualPanelBar, manualAlpha);
             }
+            // Scan result card: frosted region matching its 28dp corners.
+            addRoundedBlurSpec(cameraFragmentBinding.scanCard,
+                    28f * getResources().getDisplayMetrics().density,
+                    cameraFragmentBinding.scanCard.getAlpha());
         }
         boolean settingsScrim = textureView.isAvailable()
                 && cameraFragmentBinding.settingsBar.getVisibility() == View.VISIBLE;
@@ -910,6 +962,7 @@ public class CameraFragment extends Fragment {
         cameraFragmentBinding.zoomLockPill.setTranslationY(offset);
         cameraFragmentBinding.zoomSliderContainer.setTranslationY(offset);
         cameraFragmentBinding.zoomIndicator.setTranslationY(offset);
+        cameraFragmentBinding.scanCard.setTranslationY(offset);
         return true;
     }
 
