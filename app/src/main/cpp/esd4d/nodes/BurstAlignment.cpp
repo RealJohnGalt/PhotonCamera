@@ -1,6 +1,9 @@
 #include "BurstPipeline.hpp"
 #include "normalizeRaw.hpp"
 #include "Alignment.hpp"
+#ifdef ESD4D_HAS_PRECISE_ALIGNMENT
+#include "alignburst_f16.h" // halide_set_num_threads
+#endif
 #include <algorithm>
 #include <chrono>
 #include <thread>
@@ -118,6 +121,7 @@ void BurstAlignment::run(AlignmentPreview preview, FrameRepair repair) {
     noise.s *= options.alignmentNoiseScale;
     noise.o *= options.alignmentNoiseScale;
     std::optional<PreciseAlignment> matcher;
+    if (options.tunables.halideThreads > 0) halide_set_num_threads(options.tunables.halideThreads);
     if (state_.useHalide) matcher.emplace(options, preview.reference, noise);
 #endif
     const auto pyramid = Clock::now();
@@ -188,7 +192,7 @@ void BurstAlignment::run(AlignmentPreview preview, FrameRepair repair) {
             matchTimeNs_ += matchLocal.count();
             repairTimeNs_ += repairLocal.count();
         };
-        constexpr size_t workers = 2;
+        const size_t workers = std::clamp<size_t>(size_t(options.tunables.alignWorkers), 1, 4);
         std::vector<std::thread> extra;
         for (size_t w = 1; w < workers; ++w) extra.emplace_back(matchLoop);
         matchLoop();

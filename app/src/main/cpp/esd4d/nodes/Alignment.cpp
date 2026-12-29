@@ -24,6 +24,13 @@ struct HalideMatcherSettings {
             "Experimental: ambiguous coarse tiles prefer a shift supported by the whole image; strong "
             "local matches can override it. Keeps the existing grid. Requires accurate subpixel and refineNet off")
     bool halideCoarseGlobal = false;
+
+    TUNABLE("Alignment", "Halide threads",
+            "Halide runtime thread pool size for matching (0 = default)", 0, 8, 1)
+    int halideThreads = 0;
+
+    TUNABLE("Alignment", "Alignment workers", "Parallel matcher threads", 1, 4, 1)
+    int alignWorkers = 2;
 };
 
 } // namespace photon::esd4d
