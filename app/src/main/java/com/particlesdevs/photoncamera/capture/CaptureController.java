@@ -422,6 +422,19 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     // seconds after close, outlasting the whole poll ladder).
     private volatile boolean mCameraWanted = false;
     private volatile long mLastRecoveryKickMs = 0;
+    // Vanished-device parking: while the HAL provider restarts (device id
+    // temporarily unknown for seconds after close), no open attempts are
+    // made at all - the cycle parks until the device is observable again
+    // (availability callback or probe), then opens immediately. Blind
+    // retry ladders during the outage only burn budget and may prolong
+    // the provider restart.
+    private volatile boolean mDeviceVanishedParked = false;
+    private volatile long mParkedSinceMs = 0;
+    private volatile String mParkedCameraId;
+    private volatile long mLastParkKickMs = 0;
+    private static final long VANISH_PARK_POLL_MS = 750L;
+    private static final long VANISH_PARK_TIMEOUT_MS = 12000L;
+    private static final long PARK_KICK_DEBOUNCE_MS = 400L;
     /**
      * True only while the camera fragment is foregrounded (between
      * {@link #resumeCamera()} and the next {@link #closeCamera()}). Open
@@ -3804,9 +3817,88 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         }
     }
 
+    /** True when the HAL currently has no such device (provider restarting). */
+    private boolean isCameraDeviceVanished(String cameraId) {
+        if (cameraId == null || mCameraManager == null) return false;
+        String logicalId = cameraId.contains("-") ? cameraId.split("-")[0] : cameraId;
+        try {
+            mCameraManager.getCameraCharacteristics(logicalId);
+            return false;
+        } catch (Exception e) {
+            String msg = e.getMessage();
+            return msg != null && msg.contains("unknown device");
+        }
+    }
+
+    /**
+     * Parks a wanted cycle while its device is vanished: no open attempts
+     * until the device is observable again (availability callback or the
+     * poll probe), then one immediate cycle. Falls back to the bounded
+     * recovery budget after VANISH_PARK_TIMEOUT_MS.
+     */
+    private void parkForAvailability(String cameraId) {
+        if (cameraId == null) return;
+        // Invalidate any in-flight cycle/retry runnables for this token.
+        openToken.incrementAndGet();
+        lensSwitchScheduler.cancel();
+        mCameraWanted = true;
+        if (!mDeviceVanishedParked) {
+            mDeviceVanishedParked = true;
+            mParkedSinceMs = SystemClock.elapsedRealtime();
+        }
+        mParkedCameraId = cameraId;
+        Log.d(TAG, "parkForAvailability(): parked on " + cameraId
+                + " (device vanished, waiting for HAL re-registration)");
+        mMainHandler.postDelayed(this::onParkPoll, VANISH_PARK_POLL_MS);
+    }
+
+    private void onParkPoll() {
+        if (!mDeviceVanishedParked || !isCameraResumed) {
+            mDeviceVanishedParked = false;
+            mParkedSinceMs = 0;
+            return;
+        }
+        long elapsed = SystemClock.elapsedRealtime() - mParkedSinceMs;
+        if (elapsed > VANISH_PARK_TIMEOUT_MS) {
+            Log.e(TAG, "onParkPoll(): vanished park timed out after " + elapsed + "ms, "
+                    + "falling back to bounded recovery");
+            mDeviceVanishedParked = false;
+            mParkedSinceMs = 0;
+            scheduleCameraRecovery(CameraDevice.StateCallback.ERROR_CAMERA_DEVICE, true);
+            return;
+        }
+        if (!isCameraDeviceVanished(mParkedCameraId)) {
+            wakeParkedCycle();
+            return;
+        }
+        mMainHandler.postDelayed(this::onParkPoll, VANISH_PARK_POLL_MS);
+    }
+
+    /** Unparks and immediately opens the parked target (availability is back). */
+    private void wakeParkedCycle() {
+        if (!mDeviceVanishedParked) return;
+        String target = mParkedCameraId;
+        mDeviceVanishedParked = false;
+        mParkedSinceMs = 0;
+        mParkedCameraId = null;
+        Log.d(TAG, "wakeParkedCycle(): device observable again, opening " + target);
+        enqueueLensSwitch(target, false);
+    }
+
     /** Schedules a bounded retry after an open attempt failed. */
     private void handleOpenFailure(final int token) {
         if (token != openToken.get()) return;
+        // Vanished device (HAL restarting): park on availability instead of
+        // burning the scheduler retry ladder blindly inside the outage.
+        String targetId = null;
+        try {
+            targetId = PhotonCamera.getSettings().mCameraID;
+        } catch (Exception ignored) {
+        }
+        if (isCameraDeviceVanished(targetId)) {
+            parkForAvailability(targetId);
+            return;
+        }
         LensSwitchScheduler.Request retry = lensSwitchScheduler.onFailure();
         if (retry == null) {
             Log.e(TAG, "handleOpenFailure(): open retries exhausted");
@@ -3842,6 +3934,20 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     // A wanted camera reappeared: restart the switch cycle now instead of
     // waiting out the remaining backoff (or having already exhausted it).
     private void kickRecoveryIfWanted(String cameraId) {
+        // Parked on a vanished device: this availability callback is the
+        // wakeup — open immediately (short debounce only against flaps;
+        // a failed re-open re-parks via handleOpenFailure).
+        if (mDeviceVanishedParked && isCameraResumed
+                && cameraId != null && mParkedCameraId != null
+                && (cameraId.equals(mParkedCameraId)
+                || mParkedCameraId.startsWith(cameraId + "-"))) {
+            long now = SystemClock.elapsedRealtime();
+            if (now - mLastParkKickMs < PARK_KICK_DEBOUNCE_MS) return;
+            mLastParkKickMs = now;
+            Log.d(TAG, "onCameraAvailable(" + cameraId + "): waking parked cycle");
+            wakeParkedCycle();
+            return;
+        }
         if (!mCameraWanted || !isCameraResumed) return;
         try {
             if (!cameraId.equals(PhotonCamera.getSettings().mCameraID)) return;
@@ -3861,10 +3967,27 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     }
 
     private void scheduleCameraRecovery(int error) {
+        scheduleCameraRecovery(error, false);
+    }
+
+    private void scheduleCameraRecovery(int error, boolean forceDelayed) {
         if (!isCameraResumed) return;
         mCameraWanted = true;
         boolean deviceVanished = error == CameraDevice.StateCallback.ERROR_CAMERA_DEVICE
                 || error == CameraDevice.StateCallback.ERROR_CAMERA_SERVICE;
+        if (deviceVanished && !forceDelayed) {
+            // Single availability-driven wait instead of stacked backoff
+            // ladders that burn inside the HAL outage window.
+            String targetId = null;
+            try {
+                targetId = PhotonCamera.getSettings().mCameraID;
+            } catch (Exception ignored) {
+            }
+            if (targetId != null) {
+                parkForAvailability(targetId);
+                return;
+            }
+        }
         final int attempt = disconnectRecoveries.incrementAndGet();
         int maxAttempts = deviceVanished ? MAX_DEVICE_RECOVERIES : MAX_DISCONNECT_RECOVERIES;
         if (attempt > maxAttempts) {
@@ -3889,6 +4012,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         mMainHandler.post(() -> {
             if (token != openToken.get()) return;
             mCameraWanted = false;
+            mDeviceVanishedParked = false;
+            mParkedSinceMs = 0;
             disconnectRecoveries.set(0);
             LensSwitchScheduler.Request next = lensSwitchScheduler.onSettled();
             if (next != null) runLensSwitchCycle(next);
