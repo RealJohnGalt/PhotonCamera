@@ -3,45 +3,11 @@
 //
 
 #include "PostPass.hpp"
-#include <atomic>
 #include <cmrc/cmrc.hpp>
-#include <cstdio>
 #include <cstring>
 CMRC_DECLARE(post);
 
 namespace photon::post {
-namespace {
-std::atomic<uint64_t> diagPassDispatches{0}, diagPassHits{0}, diagPassMisses{0};
-std::atomic<int64_t> diagPassRecordNs{0};
-} // namespace
-
-void notePassDispatch() { diagPassDispatches++; }
-void notePassHit() { diagPassHits++; }
-void notePassMiss() { diagPassMisses++; }
-void notePassRecorded(std::chrono::steady_clock::time_point t0) {
-    diagPassRecordNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now() - t0).count();
-}
-
-PassDiagnostics passDiagnostics() {
-    PassDiagnostics d;
-    d.dispatches = diagPassDispatches.load();
-    d.hits = diagPassHits.load();
-    d.misses = diagPassMisses.load();
-    d.recordMs = double(diagPassRecordNs.load()) / 1e6;
-    return d;
-}
-
-std::string passDiagnosticsDelta(const PassDiagnostics& before) {
-    const auto now = passDiagnostics();
-    char buf[160];
-    std::snprintf(buf, sizeof(buf), " dispatches=%llu hits=%llu misses=%llu recordMs=%.1f",
-                  (unsigned long long)(now.dispatches - before.dispatches),
-                  (unsigned long long)(now.hits - before.hits),
-                  (unsigned long long)(now.misses - before.misses), now.recordMs - before.recordMs);
-    return buf;
-}
-
 void requirePostImages(const kp::Manager& gpu) {
     if (!gpu.supportsHalfImages())
         throw std::runtime_error("Vulkan device lacks the sampled and storage image support required for post-processing");
@@ -134,7 +100,6 @@ std::shared_ptr<CachedPass> passCacheInsert(const std::shared_ptr<PassCacheState
 }
 
 void TilePasses::prepare(const char* shader, const kp::Workgroup& groups, Resources resources, const ImageBindings& images) {
-    notePassDispatch();
     const std::array<uint32_t, 3> groupArray{groups[0], groups[1], groups[2]};
     auto key = passCacheKey(shader, groupArray, resources, true);
     if (auto cached = passCacheFind(cache_, key)) {

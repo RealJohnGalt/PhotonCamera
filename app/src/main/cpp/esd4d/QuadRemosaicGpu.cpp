@@ -9,9 +9,7 @@
 #include "Shader.hpp"
 #include "framework/kompute/ComputeContext.hpp"
 #include <algorithm>
-#include <chrono>
 #include <cmath>
-#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
@@ -123,19 +121,6 @@ std::mutex& remosaicMutex() {
     return mutex;
 }
 
-// Diagnostic per-phase wall accumulation (all access under remosaicMutex).
-struct PhaseAccum {
-    uint64_t frames = 0;
-    double memcpyIn = 0, thresh = 0, evalAB = 0, residScan = 0, evalC = 0, memcpyOut = 0;
-};
-PhaseAccum& phaseAccum() {
-    static PhaseAccum a;
-    return a;
-}
-using PhaseClock = std::chrono::steady_clock;
-double msSince(PhaseClock::time_point t0) {
-    return std::chrono::duration<double, std::milli>(PhaseClock::now() - t0).count();
-}
 } // namespace
 
 bool remosaicQuadSubmitAB(gpu::ComputeContext& context, int slot, const uint8_t* src, size_t srcBytes,
@@ -151,9 +136,7 @@ bool remosaicQuadSubmitAB(gpu::ComputeContext& context, int slot, const uint8_t*
             return false;
         const size_t pixels = size_t(w) * size_t(h);
         const unsigned mw = unsigned(w / 2), mh = unsigned(h / 2);
-        auto phaseT0 = PhaseClock::now();
         const float thresh = prefilterThresh(src, w, h, packedMode);
-        phaseAccum().thresh += msSince(phaseT0);
         const size_t inWords = (srcBytes + 3) / 4;
         // Burst-scoped tensor cache (see TensorCache above): reuse one set
         // across the burst's frames; fresh allocations cost ~230ms at 50MP.
@@ -163,9 +146,7 @@ bool remosaicQuadSubmitAB(gpu::ComputeContext& context, int slot, const uint8_t*
             tcache.inWords = inWords;
         }
         auto input = tcache.input;
-        phaseT0 = PhaseClock::now();
         std::memcpy(input->data(), src, srcBytes);
-        phaseAccum().memcpyIn += msSince(phaseT0);
         if (tcache.planeWords != pixels / 2) {
             tcache.unpacked = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
             tcache.coarseG = gpu.tensorT<uint32_t>(pixels / 2, Memory::eHost);
@@ -181,7 +162,6 @@ bool remosaicQuadSubmitAB(gpu::ComputeContext& context, int slot, const uint8_t*
         auto means = tcache.means;
         auto coarseG = tcache.coarseG;
         auto resid = tcache.resid;
-        phaseT0 = PhaseClock::now();
         auto seq = gpu.sequence();
         {
             using ShaderA = shaders::quad_remosaic_a;
@@ -211,7 +191,6 @@ bool remosaicQuadSubmitAB(gpu::ComputeContext& context, int slot, const uint8_t*
                                          Access::eShaderWrite, Access::eShaderRead,
                                          Stage::eComputeShader, Stage::eHost);
         seq->evalAsync();
-        phaseAccum().evalAB += msSince(phaseT0); // Record+submit; wait charged in finishC.
         session.seqAB = seq;
         session.w = w;
         session.h = h;
@@ -233,14 +212,9 @@ bool remosaicQuadFinishC(gpu::ComputeContext& context, int slot, int phase,
         const int w = session.w, h = session.h;
         const unsigned mw = unsigned(w / 2), mh = unsigned(h / 2);
         auto& tcache = session.tensors;
-        auto phaseT0 = PhaseClock::now();
         session.seqAB->evalAwait();
-        phaseAccum().evalAB += msSince(phaseT0); // GPU wait for A+B.
         session.seqAB.reset();
-        phaseT0 = PhaseClock::now();
         const float residSigma = residSigmaOf(tcache.resid->data(), w, h);
-        phaseAccum().residScan += msSince(phaseT0);
-        phaseT0 = PhaseClock::now();
         auto seq2 = gpu.sequence();
         {
             using ShaderC = shaders::quad_remosaic_c;
@@ -259,7 +233,6 @@ bool remosaicQuadFinishC(gpu::ComputeContext& context, int slot, int phase,
         // stay ahead submitting the next frame's A+B instead of draining
         // the GPU queue on a synchronous eval here.
         seq2->evalAsync();
-        phaseAccum().evalC += msSince(phaseT0); // Record+submit; wait charged in copyOut.
         session.seqC = seq2;
         return true;
     } catch (const std::exception&) {
@@ -280,16 +253,8 @@ bool remosaicQuadCopyOut(int slot, uint16_t* dst, size_t pixels) {
         sessions[slot].seqC.reset();
     }
     if (!outT || !seqC) return false;
-    auto t0 = PhaseClock::now();
     seqC->evalAwait(); // GPU completion of stage C for this frame.
-    const double waitMs = msSince(t0);
-    t0 = PhaseClock::now();
     std::memcpy(dst, outT->data(), pixels * 2);
-    const double copyMs = msSince(t0);
-    std::lock_guard<std::mutex> lock(remosaicMutex());
-    phaseAccum().evalC += waitMs;
-    phaseAccum().memcpyOut += copyMs;
-    phaseAccum().frames++;
     return true;
 }
 
@@ -311,16 +276,4 @@ void releaseRemosaicQuadTensorCache() {
     sessions[1] = Session{};
 }
 
-std::string takeRemosaicPhaseSummary() {
-    std::lock_guard<std::mutex> lock(remosaicMutex());
-    auto& a = phaseAccum();
-    if (!a.frames) return {};
-    char buf[256];
-    std::snprintf(buf, sizeof(buf),
-                  " frames=%llu memcpyIn=%.1f thresh=%.1f evalAB=%.1f residScan=%.1f evalC=%.1f memcpyOut=%.1f",
-                  (unsigned long long)a.frames, a.memcpyIn, a.thresh, a.evalAB, a.residScan, a.evalC,
-                  a.memcpyOut);
-    a = PhaseAccum{};
-    return buf;
-}
 } // namespace photon::esd4d

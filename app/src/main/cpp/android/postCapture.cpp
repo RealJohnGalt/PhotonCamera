@@ -5,7 +5,6 @@
 #include "NativeFrame.hpp"
 #include "ArchiveInput.hpp"
 #include "postpipeline/PostPipeline.hpp"
-#include "postpipeline/PassDiagnostics.hpp"
 #include <map>
 #include <mutex>
 #include <algorithm>
@@ -313,8 +312,6 @@ static void render(
         auto ctx = ComputeContext::shared(cache, ComputeContext::QueuePriority::normal);
         wall.mark("createContext");
         SdrImage gain{};
-        const auto poolBefore = photon::gpu::poolDiagnostics();
-        const auto passBefore = photon::post::passDiagnostics();
         auto readback = renderPostReadback(*ctx, size, input, bytes / 2, p, shot.flag("hdr") ? &gain : nullptr, gainScale);
         env->SetLongField(self, shot.field("postProcessingNs", "J"), wall.total().count());
         check(env);
@@ -325,15 +322,7 @@ static void render(
             env->SetObjectField(self, id, value);
             check(env);
         };
-        {
-            auto id = shot.field("wallStages", "Ljava/lang/String;");
-            auto text = wall.summary() + "\n PoolDiagMs=" + photon::gpu::poolDiagnosticsDelta(poolBefore) +
-                        "\n PassDiagMs=" + photon::post::passDiagnosticsDelta(passBefore);
-            auto value = env->NewStringUTF(text.c_str());
-            check(env);
-            env->SetObjectField(self, id, value);
-            check(env);
-        }
+        saveTiming("wallStages", wall);
         saveTiming("gpuStages", gpu);
         __android_log_print(ANDROID_LOG_INFO, "PostPipeline", "C++ Vulkan rendered %dx%d, Ultra HDR=%d",
                             readback.size.x, readback.size.y, !gain.pixels.empty());

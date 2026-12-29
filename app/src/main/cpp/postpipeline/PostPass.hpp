@@ -3,16 +3,12 @@
 //
 
 #pragma once
-#include "PassDiagnostics.hpp"
 #include "PostPipeline.hpp"
 #include "framework/kompute/ShaderProgram.hpp"
 #include "framework/kompute/ImageWorkgroup.hpp"
 #include <kompute/Kompute.hpp>
-#include <chrono>
-#include <cstdint>
 #include <map>
 #include <mutex>
-#include <string>
 #include <algorithm>
 #include <array>
 #include <type_traits>
@@ -188,8 +184,6 @@ class FramePasses {
     template <class First, class... Rest>
     void compute(Size extent, typename First::Port::Owner::Parameters params, First first, Rest... rest) {
         using Shader = typename First::Port::Owner;
-        const auto diagT0 = std::chrono::steady_clock::now();
-        notePassDispatch();
         auto buffers = bindImages(first, rest...);
         params.sizes[First::Port::slot] = first.size;
         ((params.sizes[Rest::Port::slot] = rest.size), ...);
@@ -208,10 +202,8 @@ class FramePasses {
             // reuse the same pipeline and descriptors.
             const auto key = passCacheKey(Shader::asset, groups, buffers, false);
             if (auto cached = passCacheFind(cache_, key)) {
-                notePassHit();
                 pass = cached->algorithm;
             } else {
-                notePassMiss();
                 pass = postAlgorithm(gpu_, buffers, shaderWords(Shader::asset), groups,
                                      std::vector{params}, Shader::imageBindings());
                 passCacheInsert(cache_, key, std::make_shared<CachedPass>(CachedPass{buffers, pass}));
@@ -219,7 +211,6 @@ class FramePasses {
             computeBarrier(*sequence_, buffers);
             sequence_->record<kp::OpAlgoDispatch>(pass, std::vector<typename Shader::Parameters>{params});
         }
-        notePassRecorded(diagT0);
     }
     // The cache is process-wide now; segment boundaries no longer clear it.
     void clear() {}

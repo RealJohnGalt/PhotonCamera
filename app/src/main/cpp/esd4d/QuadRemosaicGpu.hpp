@@ -1,7 +1,6 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
-#include <string>
 
 namespace photon::gpu {
 class ComputeContext;
@@ -32,8 +31,4 @@ bool remosaicQuadCopyOut(int slot, uint16_t* dst, size_t pixels);
 
 // Release the burst-scoped tensor cache (call at burst end; see .cpp).
 void releaseRemosaicQuadTensorCache();
-
-// Diagnostic: per-phase wall times accumulated since the last call
-// (reset on read). Empty when no remosaic ran.
-std::string takeRemosaicPhaseSummary();
 } // namespace photon::esd4d
