@@ -342,7 +342,13 @@ PackedStaging MergeQueue::readAccumulator(CaptureTimings* timings) {
 MergeImage MergeQueue::takeAccumulatorImage(CaptureTimings* timings) {
     auto sequence = gpu.sequence();
     auto image = selectAccumulator(*sequence, timings);
-    sequence->eval();
+    // Multi-frame bursts need no pack conversion (phased selection already
+    // emitted packed halfs), so nothing may be recorded here. Kompute's
+    // eval() on a never-begun sequence submits an INITIAL-state command
+    // buffer whose fence never signals; only eval when a conversion was
+    // actually recorded (recording active).
+    if (sequence->isRecording())
+        sequence->eval();
     return image;
 }
 
