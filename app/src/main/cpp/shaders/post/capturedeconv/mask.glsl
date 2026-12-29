@@ -4,7 +4,19 @@ uniform int originY;
 uniform ivec2 validSize;
 uniform float contrastRatio;
 uniform vec2 noiseModel;
-uniform float clipLevel;
+uniform vec3 whitePoint;
+uniform sampler2D ChromaFlag;
+// Clip level adjusted for opposed-highlight chroma presence (flag in the
+// 1x1 chroma plane's alpha); mirrors the former host computation exactly.
+float clipLevel() {
+    float clip = 1.0;
+    if (texelFetch(ChromaFlag, ivec2(0), 0).a > 0.5) {
+        if (whitePoint.r > 0.0 && whitePoint.r < 1.0) clip = max(clip, 1.0 / whitePoint.r);
+        if (whitePoint.g > 0.0 && whitePoint.g < 1.0) clip = max(clip, 1.0 / whitePoint.g);
+        if (whitePoint.b > 0.0 && whitePoint.b < 1.0) clip = max(clip, 1.0 / whitePoint.b);
+    }
+    return clip;
+}
 layout(rgba16f, binding = 0) writeonly uniform image2D OutputBuffer;
 const vec3 LUMA = vec3(0.212671, 0.715160, 0.072169);
 // Cache the luminance and clipping decision once for all overlapping masks.
@@ -27,7 +39,7 @@ void loadTile() {
         ivec2 q = clamp(origin + ivec2(i % tileWidth, i / tileWidth), ivec2(0), textureSize(InputBuffer, 0) - 1);
         vec3 rgb = texelFetch(InputBuffer, q, 0).rgb;
         luma[i] = max(dot(rgb, LUMA), 0.0);
-        clipped[i] = max(rgb.r, max(rgb.g, rgb.b)) >= 0.95 * clipLevel ? 1u : 0u;
+        clipped[i] = max(rgb.r, max(rgb.g, rgb.b)) >= 0.95 * clipLevel() ? 1u : 0u;
     }
     barrier();
     // The 21-pixel footprint has five rows in the middle three columns,

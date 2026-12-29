@@ -48,14 +48,13 @@ class Bayer2Float final : public PostNode {
 
 struct ChromaResult {
     Plane<Format::rgba16f> plane;
-    bool hasChroma = false;
 };
 
 // Chroma correction plane (1x1 RGBA16F: rgb = chroma offsets, a = presence
-// flag) plus CPU-side presence for rawClipLevel bookkeeping. The count
-// download stays (tiny, early, and its result gates the dilate/accum work
-// exactly as before); the row-sums download is replaced by a GPU analyze
-// kernel, removing the second drain.
+// flag). Presence also gates the DeconvolutionSharpening clip-level
+// adjustment, now computed in-shader from this plane's flag, so no host
+// download of the clip count is needed; dilate/accum simply run (and
+// analyze zeroes the chroma) when nothing clipped.
 template <class Mask, class Accum, Format F>
 ChromaResult opposedHighlights(PostState& s, const BayerSettings& raw, Plane<F> input) {
     auto zeroPlane = [&] {
@@ -64,7 +63,7 @@ ChromaResult opposedHighlights(PostState& s, const BayerSettings& raw, Plane<F> 
     };
     Size grid{s.image.x / 3, s.image.y / 3};
     if (!raw.hlInpaintOpposed || raw.cfaPattern == 4 || grid.x < 8 || grid.y < 8) {
-        return {zeroPlane(), false};
+        return {zeroPlane()};
     }
     float clip = .987f * raw.hlClip;
     auto mask = s.uintImage(grid);
@@ -84,8 +83,6 @@ ChromaResult opposedHighlights(PostState& s, const BayerSettings& raw, Plane<F> 
     FramePasses::GridProgram<Mask> maskProgram({s.passes, grid});
     maskProgram.setVars(m);
     maskProgram.bindInputs(Mask::u_raw(input)).writeTo(Mask::MaskOut(mask), Mask::ClipCount({count, {1, 1}}));
-    s.download({count});
-    if (count->data()[0] == 0) return {zeroPlane(), false};
 
     auto barrier = [&](const std::shared_ptr<kp::Memory>& buf, vk::AccessFlagBits srcA,
                        vk::AccessFlagBits dstA, vk::PipelineStageFlagBits srcS,
@@ -125,7 +122,7 @@ ChromaResult opposedHighlights(PostState& s, const BayerSettings& raw, Plane<F> 
                            shaders::chroma_analyze::Rows({rows, {6, s.image.y}}))
                .writeTo(shaders::chroma_analyze::Chroma(chromaPlane));
     barrier(chromaPlane.memory, sw, sr, cs, vk::PipelineStageFlagBits::eFragmentShader);
-    return {chromaPlane, true};
+    return {chromaPlane};
 }
 
 } // namespace
@@ -158,10 +155,9 @@ void Bayer2Float::run(PostState& s) {
             params.QuadBayer = s.settings.demosaicing == Demosaicing::quad;
             params.RawSize = s.image;
             params.whitePoint = s.settings.whitePoint;
-            if (chroma.hasChroma) {
-                for (float wp : s.settings.whitePoint)
-                    if (wp > 0 && wp < 1) s.rawClipLevel = std::max(s.rawClipLevel, 1.f / wp);
-            }
+            // Published for DeconvolutionSharpening, which derives its clip
+            // level from this plane's presence flag in-shader.
+            s.chromaPlane = chroma.plane;
             auto calibrated = s.scalar(s.image);
             FramePasses::Program<Convert> program({s.passes});
             program.setVars(params);

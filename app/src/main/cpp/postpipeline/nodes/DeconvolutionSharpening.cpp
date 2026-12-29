@@ -169,6 +169,12 @@ void renderBands(PostState& s, const Gaussian& g, const settings::DeconvolutionS
     }
     bool maskNeeded = t.contrastRatio > 0 || s.settings.noiseS > 0 || s.settings.noiseO > 0;
     auto output = s.nextRgb();
+    // Clip-level presence flag from Bayer2Float; zero plane (clip stays 1)
+    // when it did not publish one (mergedRgb path never adjusted it either).
+    static constexpr uint16_t zeroChroma[4] = {};
+    const auto chroma = s.chromaPlane.memory
+                            ? s.chromaPlane
+                            : Plane<Format::rgba16f>{s.uploadHalf(zeroChroma, {1, 1}, 4), {1, 1}};
     for (int y = 0; y < s.image.y; y += bandRows) {
         int origin = std::max(0, y - halo), rows = std::min(bandRows, s.image.y - y);
         Size valid{s.image.x, std::min(s.image.y, y + rows + halo) - origin}, grid{width, valid.y};
@@ -193,10 +199,11 @@ void renderBands(PostState& s, const Gaussian& g, const settings::DeconvolutionS
             mask.originY = maskOrigin;
             mask.contrastRatio = t.contrastRatio;
             mask.noiseModel = {s.settings.noiseS, s.settings.noiseO};
-            mask.clipLevel = s.rawClipLevel;
+            mask.whitePoint = s.settings.whitePoint;
             FramePasses::GridProgram<Mask> maskProgram({s.passes, maskGrid});
             maskProgram.setVars(mask);
-            maskProgram.bindInputs(Mask::InputBuffer(s.rgb)).writeTo(Mask::OutputBuffer(b.original));
+            maskProgram.bindInputs(Mask::InputBuffer(s.rgb), Mask::ChromaFlag(chroma))
+                .writeTo(Mask::OutputBuffer(b.original));
             typename Smooth::Parameters smooth;
             smooth.validSize = maskSize;
             FramePasses::GridProgram<Smooth> smoothProgram({s.passes, maskGrid});
@@ -211,12 +218,12 @@ void renderBands(PostState& s, const Gaussian& g, const settings::DeconvolutionS
         finish.originY = origin;
         finish.amount = strength;
         finish.useMask = maskNeeded;
-        finish.clipLevel = s.rawClipLevel;
+        finish.whitePoint = s.settings.whitePoint;
         FramePasses::GridProgram<Finish> finishProgram({s.passes, {width, rows}});
         finishProgram.setVars(finish);
         finishProgram
             .bindInputs(Finish::InputBuffer(s.rgb), Finish::EstimateBuffer(estimate), Finish::MaskBuffer(b.ratio),
-                        Finish::LocalMaskBuffer(b.original))
+                        Finish::LocalMaskBuffer(b.original), Finish::ChromaFlag(chroma))
             .writeTo(Finish::OutputBuffer(output));
     }
     s.rgb = output;

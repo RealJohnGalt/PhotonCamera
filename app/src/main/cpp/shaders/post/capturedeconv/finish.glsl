@@ -11,7 +11,19 @@ uniform int outputY;
 uniform int outputRows;
 uniform float amount;
 uniform int useMask;
-uniform float clipLevel;
+uniform vec3 whitePoint;
+uniform sampler2D ChromaFlag;
+// Clip level adjusted for opposed-highlight chroma presence (flag in the
+// 1x1 chroma plane's alpha); mirrors the former host computation exactly.
+float clipLevel() {
+    float clip = 1.0;
+    if (texelFetch(ChromaFlag, ivec2(0), 0).a > 0.5) {
+        if (whitePoint.r > 0.0 && whitePoint.r < 1.0) clip = max(clip, 1.0 / whitePoint.r);
+        if (whitePoint.g > 0.0 && whitePoint.g < 1.0) clip = max(clip, 1.0 / whitePoint.g);
+        if (whitePoint.b > 0.0 && whitePoint.b < 1.0) clip = max(clip, 1.0 / whitePoint.b);
+    }
+    return clip;
+}
 layout(rgba16f, binding = 0) writeonly uniform image2D OutputBuffer;
 const vec3 LUMA = vec3(0.212671, 0.715160, 0.072169);
 vec3 rgbAt(ivec2 p) {
@@ -58,7 +70,7 @@ void main() {
             for (int y = -2; y <= 2; ++y) for (int x = -2; x <= 2; ++x) {
                 if (x*x + y*y > 5) continue;
                 vec3 rgb = rgbAt(p + ivec2(x, y));
-                if (max(rgb.r, max(rgb.g, rgb.b)) >= 0.95 * clipLevel) strength = 0.0;
+                if (max(rgb.r, max(rgb.g, rgb.b)) >= 0.95 * clipLevel()) strength = 0.0;
             }
         }
         vec4 original = texelFetch(InputBuffer, p, 0);

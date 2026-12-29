@@ -65,8 +65,11 @@ struct PostState {
     Plane<Format::rgba16f> exposureCurve{};
     Plane<Format::rgba16f> adaptiveWhitePointPlane{};
     Rgba gainMap{};
+    // 1x1 chroma/presence plane from Bayer2Float (DeconvolutionSharpening
+    // clip level). Empty when Bayer2Float did not publish one.
+    Rgba chromaPlane{};
     float sharpenScale = 1.f;
-    float adaptiveWhitePoint = 1, rawClipLevel = 1;
+    float adaptiveWhitePoint = 1;
 
     // Submitted chunk sequences awaiting their fence (fresh per chunk; see
     // submitChunk in PostState.cpp for why sequences are never reused).
