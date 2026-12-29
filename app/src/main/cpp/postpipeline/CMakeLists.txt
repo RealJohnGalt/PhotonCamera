@@ -93,9 +93,7 @@ function(build_post_shader shader_type block script)
         set(intermediate "${spv}.unoptimized")
         set(compile_output "${intermediate}")
         set(optimize COMMAND "${POST_SPIRV_OPT}" --target-env=${photon_shader_target} --preserve-bindings
-            --eliminate-dead-branches --eliminate-dead-functions
-            --eliminate-local-single-block --eliminate-local-single-store
-            --eliminate-dead-code-aggressive --compact-ids "${compile_output}" -o "${spv}.tmp")
+            -O "${compile_output}" -o "${spv}.tmp")
     endif()
     add_custom_command(OUTPUT "${spv}" BYPRODUCTS ${intermediate}
         COMMAND "${POST_GLSLC}" --target-env=${photon_shader_target} -O0 "${comp}" -o "${compile_output}"
