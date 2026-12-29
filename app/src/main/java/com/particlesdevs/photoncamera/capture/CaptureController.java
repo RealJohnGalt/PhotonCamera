@@ -4293,6 +4293,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 cfa = arrangement == null ? 0 : arrangement;
             }
             PhotonCamera.getInstance(activity).warmBurstKernelNet(target.getWidth(), target.getHeight(), cfa);
+            PhotonCamera.getInstance(activity).warmPlanePool(target.getWidth(), target.getHeight(), cfa);
         }
         // Find out if we need to swap dimension to get the preview size relative to sensor
         // coordinate.

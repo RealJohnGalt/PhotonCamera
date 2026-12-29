@@ -240,6 +240,7 @@ public class PhotonCamera extends Application {
         initModules();
     }
     private static native int prepareVulkanPipelines(String cacheDirectory);
+    private static native void preparePlanePool(String cacheDirectory, int width, int height, int cfa);
     private static native boolean prepareBurstKernelNet(int rawWidth, int rawHeight, int cfa);
     private final CompletableFuture<Boolean> vulkanPipelinesReady = new CompletableFuture<>();
 
@@ -249,6 +250,7 @@ public class PhotonCamera extends Application {
     }
 
     private boolean burstKernelPrepared; // Accessed on executorService.
+    private String planePoolWarmedKey; // Accessed on the session-configure thread.
 
     public void warmBurstKernelNet(int width, int height, int cfa) {
         if (cfa < 0 || cfa > 3) return;
@@ -264,6 +266,24 @@ public class PhotonCamera extends Application {
                 burstKernelPrepared = true;
             } catch (RuntimeException | UnsatisfiedLinkError e) {
                 android.util.Log.w("PhotonCamera", "Burst KernelNet warmup unavailable", e);
+            }
+        });
+    }
+
+    /** Best-effort scratch-plane pre-warm for a raw size; never blocks capture. */
+    public void warmPlanePool(int width, int height, int cfa) {
+        String key = width + "x" + height + "cfa" + cfa;
+        if (key.equals(planePoolWarmedKey)) return;
+        planePoolWarmedKey = key;
+        executorService.execute(() -> {
+            try {
+                System.loadLibrary("ncnnMl");
+                long start = System.nanoTime();
+                preparePlanePool(getCacheDir().getAbsolutePath(), width, height, cfa);
+                Log.d("PhotonCamera", "Plane pool warmed for " + width + "x" + height
+                        + " in " + (System.nanoTime() - start) / 1_000_000 + " ms");
+            } catch (RuntimeException | UnsatisfiedLinkError e) {
+                android.util.Log.w("PhotonCamera", "Plane pool warm-up unavailable", e);
             }
         });
     }

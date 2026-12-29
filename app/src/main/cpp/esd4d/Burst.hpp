@@ -134,6 +134,10 @@ BurstResult processBurst(const BurstOptions&, std::vector<BurstFrame> frames);
 BurstResult processBurst(const BurstOptions&, std::vector<BurstFrame> frames,
                          std::shared_ptr<gpu::ComputeContext> context);
 
+// Best-effort scratch-plane pre-warm for a raw size (see PlaneWarmup.cpp).
+void warmPlanePool(gpu::ComputeContext& context, const Geometry& geometry,
+                   int rawWidth, int rawHeight, int cfa);
+
 // Fused merge->post handoff registry: a completed burst's GPU images are
 // retained under a handle until post takes or releases them. Handles are
 // process-local and must be released if post never runs.

@@ -4,7 +4,9 @@
 
 #include "shaders/PreparePipelines.hpp"
 #include "esd4d/Bayer.hpp"
+#include "esd4d/Burst.hpp"
 #include "esd4d/KernelMap.hpp"
+#include "framework/kompute/ComputeContext.hpp"
 #include <exception>
 #include <jni.h>
 
@@ -15,6 +17,21 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_particlesdevs_photoncamera_app_Ph
     } catch (const std::exception& error) {
         env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), error.what());
         return JNI_FALSE;
+    }
+}
+
+// Best-effort scratch-plane pre-warm (see PlaneWarmup.cpp); never throws.
+extern "C" JNIEXPORT void JNICALL Java_com_particlesdevs_photoncamera_app_PhotonCamera_preparePlanePool(
+    JNIEnv* env, jclass, jstring cacheDir, jint width, jint height, jint cfa) {
+    try {
+        const char* path = env->GetStringUTFChars(cacheDir, nullptr);
+        if (!path) return;
+        std::filesystem::path cache(path);
+        env->ReleaseStringUTFChars(cacheDir, path);
+        auto ctx = photon::gpu::ComputeContext::shared(cache);
+        const auto geometry = photon::esd4d::geometryFor({width, height, cfa, {}, 1.f});
+        photon::esd4d::warmPlanePool(*ctx, geometry, width, height, cfa);
+    } catch (...) {
     }
 }
 

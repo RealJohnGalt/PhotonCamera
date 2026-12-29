@@ -91,6 +91,7 @@ add_library(photon_esd4d STATIC
     Shader.cpp
     QuadRemosaicGpu.cpp
     MergeQueue.cpp
+    PlaneWarmup.cpp
     HotPixelMap.cpp
     nodes/BurstAlignment.cpp
     Merge.cpp
