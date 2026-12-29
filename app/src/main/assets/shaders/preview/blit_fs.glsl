@@ -22,12 +22,54 @@ uniform float uLlfOn;
 uniform float uLlfPreserve;
 uniform float uLlfChromaCap;
 uniform float uLlfChromaFade;
+// Ultra HDR preview gain (estimated inverse-curve field; HDR surface only).
+uniform sampler2D uInvCurve;
+uniform float uGainAnchor;
+uniform float uGainMax;
+uniform float uGainOn;
+uniform float uHdrSurface;
+uniform float uAdaptiveWP;
+uniform float uPqScale;
+uniform sampler2D uLlfG0;
+uniform float uGainG0;
 // Shadow denoise-lite: 4-tap luma-similarity bilateral, masked to deep
 // shadows, strength/sigma from the noise model (0 = off, uniform branch).
 uniform float uDenoiseAmt;
 uniform float uDenoiseSigma;
 out vec4 Output;
 in vec2 vUv;
+
+float srgbToLinear(float x) {
+    return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4);
+}
+vec3 srgbToLinearVec(vec3 c) {
+    return vec3(srgbToLinear(max(c.r, 0.0)), srgbToLinear(max(c.g, 0.0)), srgbToLinear(max(c.b, 0.0)));
+}
+
+float pqEncode(float nits) {
+    float L = clamp(nits / 10000.0, 0.0, 1.0);
+    float Lm = pow(L, 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * Lm) / (1.0 + 18.6875 * Lm), 78.84375);
+}
+vec3 pqEncodeVec(vec3 nits) {
+    return vec3(pqEncode(nits.r), pqEncode(nits.g), pqEncode(nits.b));
+}
+
+float pqDecode(float e) {
+    float Lm = pow(clamp(e, 0.0, 1.0), 1.0 / 78.84375);
+    return pow(max((Lm - 0.8359375) / 18.8515625, 0.0), 1.0 / 0.1593017578125) * 10000.0;
+}
+vec3 pqDecodeVec(vec3 e) {
+    return vec3(pqDecode(e.r), pqDecode(e.g), pqDecode(e.b));
+}
+
+float srgbEncode(float x) {
+    return x <= 0.0031308 ? x * 12.92 : 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+vec3 srgbEncodeVec(vec3 c) {
+    return vec3(srgbEncode(max(c.r, 0.0)), srgbEncode(max(c.g, 0.0)), srgbEncode(max(c.b, 0.0)));
+}
+
 void main() {
     if (uCornerRadius > 0.0) {
         vec2 halfSize = uResolution * 0.5;
@@ -118,7 +160,53 @@ void main() {
     // Mode/aspect switch crossfade (same mapping as main_fs).
     if (uSnapshotAlpha > 0.001) {
         vec2 localUv = (gl_FragCoord.xy - uSharpOrigin) / max(uResolution, vec2(1.0));
-        sampled = mix(sampled, texture(uSnapshot, clamp(localUv, vec2(0.0), vec2(1.0))), uSnapshotAlpha);
+        vec4 snap = texture(uSnapshot, clamp(localUv, vec2(0.0), vec2(1.0)));
+        if (uHdrSurface > 0.5) {
+            // Snapshot was captured from the PQ framebuffer: decode back
+            // to encoded BT709 so the mix happens in one domain.
+            vec3 lin2020 = pqDecodeVec(snap.rgb) / max(uPqScale, 1e-4);
+            vec3 lin709 = vec3(
+                dot(lin2020, vec3(1.660490, -0.587641, -0.072850)),
+                dot(lin2020, vec3(-0.124550, 1.132900, -0.008349)),
+                dot(lin2020, vec3(-0.018150, -0.100579, 1.118730)));
+            snap.rgb = srgbEncodeVec(lin709);
+        }
+        sampled = mix(sampled, snap, uSnapshotAlpha);
+    }
+    if (uHdrSurface > 0.5) {
+        // HDR10 presentation: linearize the SDR rendition, apply the
+        // estimated Ultra HDR gain, convert BT709->BT2020 primaries and
+        // PQ-encode at a 203-nit SDR white point.
+        sampled.rgb = srgbToLinearVec(sampled.rgb);
+        if (uGainOn > 0.5) {
+            // Estimated Ultra HDR gain (stills gainmap math): invert the
+            // exposure curve on the SDR luma to recover the scene-linear
+            // value, then gain = lin*anchor/SDRlin clamped to the
+            // estimated headroom. Luma source: pyramid G1 (denoised) with
+            // G0 (full-res) max-blended so small specular highlights keep
+            // their localization instead of being diluted by the pyramid;
+            // the sampled luma when no pyramid is available.
+            float encLuma = denomLuma;
+            if (uGainG0 > 0.5) encLuma = max(encLuma, texture(uLlfG0, huv).r * 0.95);
+            float sdrLin = haveDenom ? srgbToLinear(clamp(encLuma, 0.0, 1.0))
+                                     : dot(sampled.rgb, vec3(0.2126, 0.7152, 0.0722));
+            float br = texture(uInvCurve, vec2(clamp(sdrLin * uAdaptiveWP, 0.0, 1.0), 0.5)).r;
+            float lin = br * uAdaptiveWP;
+            float gain = clamp(log2((lin * uGainAnchor + 1e-4) / (sdrLin + 1e-4)), 0.0, uGainMax);
+            // Shadow gate: the inverse-curve limit at black can exceed 1
+            // (anchor secant vs initial slope), lifting blacks; stills
+            // gainmaps gate to unity there. Fade gain out in deep shadows.
+            gain *= smoothstep(0.002, 0.02, sdrLin);
+            sampled.rgb *= exp2(gain);
+        }
+        vec3 c709 = sampled.rgb;
+        vec3 c2020 = vec3(
+            dot(c709, vec3(0.627404, 0.329283, 0.043313)),
+            dot(c709, vec3(0.069097, 0.919540, 0.011362)),
+            dot(c709, vec3(0.016391, 0.088013, 0.895595)));
+        // uPqScale = 203 nits / display HDR/SDR ratio: SF scales PQ layers
+        // by (elevated white point / 203), so pre-divide to anchor SDR white.
+        sampled.rgb = pqEncodeVec(max(c2020, vec3(0.0)) * uPqScale);
     }
     Output = sampled;
 }

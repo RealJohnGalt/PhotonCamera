@@ -171,6 +171,7 @@ public class PreferenceKeys {
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_QUAD_BAYER, resources.getBoolean(R.bool.pref_quad_bayer_default));
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_REMOSAIC, resources.getBoolean(R.bool.pref_remosaic_default));
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_ULTRAHDR, resources.getBoolean(R.bool.pref_ultrahdr_default));
+        settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_ULTRAHDR_PREVIEW, resources.getBoolean(R.bool.pref_ultrahdr_preview_default));
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_FPS_PREVIEW, 0);
         // The video/raw-video rate starts out inheriting the shared value; it
         // diverges only once the user changes it in a video mode.
@@ -882,6 +883,10 @@ public class PreferenceKeys {
         return preferenceKeys.settingsManager.getBoolean(SCOPE_GLOBAL, Key.KEY_ULTRAHDR);
     }
 
+    public static boolean isUltraHdrPreviewOn() {
+        return preferenceKeys.settingsManager.getBoolean(SCOPE_GLOBAL, Key.KEY_ULTRAHDR_PREVIEW);
+    }
+
     public static void setQuadBayer(boolean value) {
         preferenceKeys.settingsManager.set(SCOPE_GLOBAL, Key.KEY_QUAD_BAYER, value);
     }
@@ -1345,6 +1350,7 @@ public class PreferenceKeys {
         KEY_FPS_PREVIEW(R.string.pref_fps_preview_key),
         KEY_VIDEO_FPS(R.string.pref_video_fps_key),
         KEY_ULTRAHDR(R.string.pref_ultrahdr_key),
+        KEY_ULTRAHDR_PREVIEW(R.string.pref_ultrahdr_preview_key),
         CAMERA_ID(R.string.camera_id),
         TONEMAP(R.string.tonemap_key),
         GAMMA(R.string.gamma_key),

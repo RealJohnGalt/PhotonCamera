@@ -20,7 +20,26 @@ uniform float uSnapshotAlpha;
 // HAL quad color correction (column-major), enabled for QUAD CFA overrides.
 uniform float uQuadFixEnabled;
 uniform mat3 uQuadFix;
+// Ultra HDR preview surface (PQ presentation; no gain on this path).
+uniform float uHdrSurface;
+uniform float uPqScale;
 out vec4 Output;
+
+float srgbToLinear1(float x) {
+    return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4);
+}
+float pqEncode1(float nits) {
+    float L = clamp(nits / 10000.0, 0.0, 1.0);
+    float Lm = pow(L, 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * Lm) / (1.0 + 18.6875 * Lm), 78.84375);
+}
+float pqDecode1(float e) {
+    float Lm = pow(clamp(e, 0.0, 1.0), 1.0 / 78.84375);
+    return pow(max((Lm - 0.8359375) / 18.8515625, 0.0), 1.0 / 0.1593017578125) * 10000.0;
+}
+float srgbEncode1(float x) {
+    return x <= 0.0031308 ? x * 12.92 : 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
 in vec2 texCoord;
 void main() {
     if (uCornerRadius > 0.0) {
@@ -47,7 +66,21 @@ void main() {
         // stretched into the animating rect while it crossfades away.
         vec2 sharpSize = max(resolution, vec2(1.0));
         vec2 localUv = (gl_FragCoord.xy - uSharpOrigin) / sharpSize;
-        color = mix(color, texture(sSnapshot, clamp(localUv, 0.0, 1.0)), uSnapshotAlpha);
+        vec4 snap = texture(sSnapshot, clamp(localUv, 0.0, 1.0));
+        if (uHdrSurface > 0.5) {
+            // Snapshot was captured from the PQ framebuffer: decode back
+            // to encoded BT709 so the mix happens in one domain.
+            vec3 lin2020 = vec3(pqDecode1(snap.r), pqDecode1(snap.g), pqDecode1(snap.b))
+                    / max(uPqScale, 1e-4);
+            vec3 lin709 = vec3(
+                dot(lin2020, vec3(1.660490, -0.587641, -0.072850)),
+                dot(lin2020, vec3(-0.124550, 1.132900, -0.008349)),
+                dot(lin2020, vec3(-0.018150, -0.100579, 1.118730)));
+            snap.rgb = vec3(srgbEncode1(max(lin709.r, 0.0)),
+                            srgbEncode1(max(lin709.g, 0.0)),
+                            srgbEncode1(max(lin709.b, 0.0)));
+        }
+        color = mix(color, snap, uSnapshotAlpha);
     }
     vec2 size = resolution;
     // focus peaking
@@ -65,5 +98,18 @@ void main() {
     vec4 dc = vec4(1.0,0.0,1.0,0.0);
     if(enablePeak)
         color = color + dc*32.0*diff*w;
+    if (uHdrSurface > 0.5) {
+        vec3 lin709 = vec3(srgbToLinear1(max(color.r, 0.0)),
+                           srgbToLinear1(max(color.g, 0.0)),
+                           srgbToLinear1(max(color.b, 0.0)));
+        vec3 lin2020 = vec3(
+            dot(lin709, vec3(0.627404, 0.329283, 0.043313)),
+            dot(lin709, vec3(0.069097, 0.919540, 0.011362)),
+            dot(lin709, vec3(0.016391, 0.088013, 0.895595)));
+        vec3 pq = vec3(pqEncode1(max(lin2020.r, 0.0) * uPqScale),
+                       pqEncode1(max(lin2020.g, 0.0) * uPqScale),
+                       pqEncode1(max(lin2020.b, 0.0) * uPqScale));
+        color = vec4(pq, color.a);
+    }
     Output = color;
 }

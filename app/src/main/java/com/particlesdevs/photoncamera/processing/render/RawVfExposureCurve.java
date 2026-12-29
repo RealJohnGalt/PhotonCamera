@@ -20,12 +20,30 @@ public final class RawVfExposureCurve {
         public final float adaptiveWhitePoint;
         /** Per-channel black offsets in the raw-normalized domain (ABLC approx). */
         public final float[] blackAdjRaw;
+        /** Gainmap anchor: display-linear at mid-gray (0.18) over linear mid-gray. */
+        public final float anchor;
+        /** Estimated HDR headroom at white, in EV (negative = none). */
+        public final float headroomEv;
 
-        Result(float[] curve, float adaptiveWhitePoint, float[] blackAdjRaw) {
+        Result(float[] curve, float adaptiveWhitePoint, float[] blackAdjRaw, float anchor, float headroomEv) {
             this.curve = curve;
             this.adaptiveWhitePoint = adaptiveWhitePoint;
             this.blackAdjRaw = blackAdjRaw;
+            this.anchor = anchor;
+            this.headroomEv = headroomEv;
         }
+    }
+
+    /** Inverse of a monotonic 1024-sample curve (display value -> linear br). */
+    public static float[] invertCurve(float[] curve) {
+        float[] inv = new float[1024];
+        int p = 0;
+        for (int i = 0; i < 1024; i++) {
+            float y = i / 1023f;
+            while (p < 1023 && curve[p] < y) p++;
+            inv[i] = p / 1023f;
+        }
+        return inv;
     }
 
     public static final class Histograms {
@@ -321,7 +339,17 @@ public final class RawVfExposureCurve {
             }
             curve[i] = Math.max(0f, Math.min(1f, v));
         }
-        return new Result(curve, adaptiveWP, blackAdjRaw);
+        // Ultra HDR preview estimates: anchor normalizes gain to ~0 at
+        // mid-gray (display-linear at 0.18 over linear 0.18); headroom is
+        // the implied gain at white in EV.
+        float brMid = Math.min(1f, 0.18f / Math.max(adaptiveWP, 1e-4f));
+        float midPos = brMid * 1023f;
+        int midIdx = Math.max(0, Math.min(1022, (int) Math.floor(midPos)));
+        float curveMid = curve[midIdx] + (curve[midIdx + 1] - curve[midIdx]) * (midPos - midIdx);
+        float anchor = Math.max(0.05f, Math.min(20f, curveMid / 0.18f));
+        float headroomEv = (float) (Math.log(Math.max(
+                anchor * adaptiveWP / Math.max(curve[1023], 1e-4f), 1e-6)) / Math.log(2.0));
+        return new Result(curve, adaptiveWP, blackAdjRaw, anchor, headroomEv);
     }
 
     /** Convenience: single-frame histograms + evaluate (tests / non-averaged callers). */

@@ -1070,6 +1070,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     private float mLastVfIsoCap = 1f;
     private int mRawVfIsoCapLevel;
     private float mLastLlfEps = -1f;
+    private float mRawVfGainAnchorSmooth = 1f;
+    private float mRawVfGainMaxSmooth = 0f;
+    private boolean mRawVfGainInit;
+    private boolean mRawVfGainPushed;
+    private float mLastGainLogMax = -1f;
     private int mLastLlfMode = -1;
     private float mLastLlfChromaCap = -1f;
     private float mLastLlfChromaFade = -1f;
@@ -1567,6 +1572,47 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 if (mTextureView != null) {
                     mTextureView.setRawHwExposureCurve(mRawVfCurveSmooth.clone(), mRawVfAwpSmooth,
                             r.blackAdjRaw);
+                    // Ultra HDR preview gain (opt-in): anchor/max-gain EMA
+                    // beside the curve, inverse LUT for the blit estimate.
+                    com.particlesdevs.photoncamera.api.Settings settingsNow = PhotonCamera.getSettings();
+                    boolean hdrPreview = settingsNow != null && settingsNow.ultraHdr
+                            && settingsNow.ultraHdrPreview;
+                    if (hdrPreview) {
+                        // Anchor/headroom from the SMOOTHED curve + awp (the
+                        // same values the shader inverts), not the raw
+                        // per-evaluation estimate.
+                        float awpS = Math.max(mRawVfAwpSmooth, 1e-4f);
+                        float brMid = Math.min(1f, 0.18f / awpS);
+                        float midPos = brMid * 1023f;
+                        int midIdx = Math.max(0, Math.min(1022, (int) Math.floor(midPos)));
+                        float curveMid = mRawVfCurveSmooth[midIdx]
+                                + (mRawVfCurveSmooth[midIdx + 1] - mRawVfCurveSmooth[midIdx]) * (midPos - midIdx);
+                        float anchorRaw = curveMid / 0.18f;
+                        float headroomRaw = (float) (Math.log(Math.max(
+                                anchorRaw * awpS / Math.max(mRawVfCurveSmooth[1023], 1e-4f), 1e-6)) / Math.log(2.0));
+                        float anchorTarget = Math.max(0.05f, Math.min(20f, anchorRaw));
+                        float maxGainTarget = headroomRaw > 0.3f ? Math.min(3f, headroomRaw) : 0f;
+                        if (!mRawVfGainInit) {
+                            mRawVfGainAnchorSmooth = anchorTarget;
+                            mRawVfGainMaxSmooth = maxGainTarget;
+                            mRawVfGainInit = true;
+                        } else {
+                            mRawVfGainAnchorSmooth += (anchorTarget - mRawVfGainAnchorSmooth) * 0.35f;
+                            mRawVfGainMaxSmooth += (maxGainTarget - mRawVfGainMaxSmooth) * 0.35f;
+                        }
+                        mTextureView.setRawHwInvCurve(RawVfExposureCurve.invertCurve(mRawVfCurveSmooth));
+                        mTextureView.setRawHwGainParams(mRawVfGainAnchorSmooth, mRawVfGainMaxSmooth);
+                        if (Math.abs(mRawVfGainMaxSmooth - mLastGainLogMax) > 0.05f) {
+                            mLastGainLogMax = mRawVfGainMaxSmooth;
+                            android.util.Log.i("HdrPreview", "gain anchor=" + mRawVfGainAnchorSmooth
+                                    + " maxGain=" + mRawVfGainMaxSmooth + " headroomEv=" + headroomRaw
+                                    + " awp=" + awpS);
+                        }
+                        mRawVfGainPushed = true;
+                    } else if (mRawVfGainPushed) {
+                        mTextureView.setRawHwGainParams(1f, 0f);
+                        mRawVfGainPushed = false;
+                    }
                 }
             } catch (Exception e) {
                 Log.w(TAG, "RawVf exposure curve failed", e);

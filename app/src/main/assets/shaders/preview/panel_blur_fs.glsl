@@ -20,7 +20,31 @@ uniform float uAlpha;
 uniform float uPillTop;
 uniform float uDomeHeight;
 uniform float uShoulderRadius;
+// Ultra HDR preview surface: present this SDR panel color at SDR level in PQ.
+uniform float uHdrSurface;
+uniform float uPqScale;
 out vec4 Output;
+
+float srgbToLinear1(float x) {
+    return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4);
+}
+vec3 toPq(vec3 enc709) {
+    vec3 lin = vec3(srgbToLinear1(max(enc709.r, 0.0)),
+                    srgbToLinear1(max(enc709.g, 0.0)),
+                    srgbToLinear1(max(enc709.b, 0.0)));
+    vec3 c2020 = vec3(
+        dot(lin, vec3(0.627404, 0.329283, 0.043313)),
+        dot(lin, vec3(0.069097, 0.919540, 0.011362)),
+        dot(lin, vec3(0.016391, 0.088013, 0.895595)));
+    vec3 nits = max(c2020, vec3(0.0)) * uPqScale / 10000.0;
+    float lm0 = pow(clamp(nits.r, 0.0, 1.0), 0.1593017578125);
+    float lm1 = pow(clamp(nits.g, 0.0, 1.0), 0.1593017578125);
+    float lm2 = pow(clamp(nits.b, 0.0, 1.0), 0.1593017578125);
+    return vec3(
+        pow((0.8359375 + 18.8515625 * lm0) / (1.0 + 18.6875 * lm0), 78.84375),
+        pow((0.8359375 + 18.8515625 * lm1) / (1.0 + 18.6875 * lm1), 78.84375),
+        pow((0.8359375 + 18.8515625 * lm2) / (1.0 + 18.6875 * lm2), 78.84375));
+}
 void main() {
     vec2 d = gl_FragCoord.xy - uCenter;
     float c = cos(uAngle);
@@ -84,5 +108,6 @@ void main() {
     // The blur passes place the camera image exactly like the sharp pass, so
     // the panel samples its own screen position (clamped to the sharp rect).
     vec2 uv = clamp(gl_FragCoord.xy / uViewSize, uSampleMin, uSampleMax);
-    Output = vec4(texture(sTexture, uv).rgb, mask * uAlpha);
+    vec3 enc = texture(sTexture, uv).rgb;
+    Output = vec4(uHdrSurface > 0.5 ? toPq(enc) : enc, mask * uAlpha);
 }

@@ -40,6 +40,8 @@
     <string name="hdrx" translatable="false">HDRX</string>
     <string name="ultrahdr" translatable="false">Ultra HDR</string>
     <string name="ultrahdr_summary" translatable="false">Encode JPEGs with an Ultra HDR gain map (requires a second, lightweight tone pass). HEIC gain maps need Android 14+; on older versions HEIC saves as SDR.</string>
+    <string name="ultrahdr_preview" translatable="false">Preview Ultra HDR</string>
+    <string name="ultrahdr_preview_summary" translatable="false">Show estimated Ultra HDR brightness in the viewfinder on HDR-capable displays (takes effect on next app start).</string>
     <string name="burst_archive_placeholder">Burst archive\n%1$s\n%2$s</string>
     <string name="save_burst">Save burst as</string>
     <string name="save_burst_craw_only">CRAW (only)</string>

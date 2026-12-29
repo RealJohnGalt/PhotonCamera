@@ -7,6 +7,9 @@
 #include "esd4d/Burst.hpp"
 #include "esd4d/KernelMap.hpp"
 #include "framework/kompute/ComputeContext.hpp"
+#include <android/native_window.h>
+#include <android/native_window_jni.h>
+#include <dlfcn.h>
 #include <exception>
 #include <jni.h>
 
@@ -33,6 +36,31 @@ extern "C" JNIEXPORT void JNICALL Java_com_particlesdevs_photoncamera_app_Photon
         photon::esd4d::warmPlanePool(*ctx, geometry, width, height, cfa);
     } catch (...) {
     }
+}
+
+extern "C" JNIEXPORT jint JNICALL Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_GLPreview_nativeSetDataSpace(
+    JNIEnv* env, jclass, jobject surface, jint dataspace) {
+    if (!surface) return -1;
+    ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
+    if (!window) return -2;
+    // ANativeWindow_setBuffersDataSpace is API 28+ (minSdk is 26): resolve
+    // at runtime; the Java caller additionally guards on SDK level. The
+    // symbol lives in libandroid/libnativewindow, neither of which is
+    // guaranteed in the global scope, so dlopen explicitly.
+    using SetDataSpaceFn = int32_t (*)(ANativeWindow*, int32_t);
+    static SetDataSpaceFn fn = [] {
+        for (const char* lib : {"libandroid.so", "libnativewindow.so"}) {
+            if (void* handle = dlopen(lib, RTLD_NOW)) {
+                if (auto fn = reinterpret_cast<SetDataSpaceFn>(
+                        dlsym(handle, "ANativeWindow_setBuffersDataSpace")))
+                    return fn;
+            }
+        }
+        return SetDataSpaceFn(nullptr);
+    }();
+    int32_t result = fn ? fn(window, dataspace) : -3;
+    ANativeWindow_release(window);
+    return result;
 }
 
 extern "C" JNIEXPORT jint JNICALL Java_com_particlesdevs_photoncamera_app_PhotonCamera_prepareVulkanPipelines(

@@ -188,12 +188,16 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private int uSharpOrigin;
     private int uSnapshotAlpha;
     private int uSnapshotSampler;
+    private int uSharpHdrSurface;
+    private int uSharpPqScale;
     private int uEdgeViewSize;
     private int uEdgeSharpOrigin;
     private int uEdgeSharpSize;
     private int uEdgeCornerRadius;
     private int uEdgeScrimColor;
     private int uEdgeScrimAlpha;
+    private int uEdgeHdrSurface;
+    private int uEdgePqScale;
     /** Blur-pass uniform locations, resolved once per program build. */
     private int uOesViewSize;
     private int uOesFboSize;
@@ -218,6 +222,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private int uPanelPillTop;
     private int uPanelDomeHeight;
     private int uPanelShoulderRadius;
+    private int uPanelHdrSurface;
+    private int uPanelPqScale;
     /** Clamp rect for the separable blur passes, in FBO UV space. */
     private float mBlurClampMinX;
     private float mBlurClampMinY = 1f;
@@ -611,8 +617,23 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             }
             boolean llfOn = llfActive && llfDone;
             GLES20.glUniform1f(uBlitLlfOn, llfOn ? 1f : 0f);
+            GLES20.glUniform1f(uBlitHdrSurface, mHdrSurfaceActive ? 1f : 0f);
+            GLES20.glUniform1f(uBlitPqScale, mPqScale);
+            // Upload pending tone textures (incl. the inverse curve) before
+            // the LLF binds below clobber units 3/5; normally already done
+            // by the fused pass, this also covers the legacy render path.
+            uploadPendingToneTextures();
+            if (mHdrSurfaceActive && mLastHdrBlitLogMs + 1000 < System.currentTimeMillis()) {
+                mLastHdrBlitLogMs = System.currentTimeMillis();
+                android.util.Log.i("HdrPreview", "blit llfOn=" + llfOn + " llfActive=" + llfActive
+                        + " llfDone=" + llfDone + " llfEnabled=" + mLlfEnabled
+                        + " llfTex=" + (mLlfTex != 0) + " gainMax=" + mGainMax
+                        + " anchor=" + mGainAnchor + " invTex=" + (mInvCurveTex != 0)
+                        + " awp=" + mAdaptiveWhitePoint + " srf=" + mHdrSurfaceActive);
+            }
             GLES20.glUniform1f(uBlitDenoiseAmt, llfOn || hwRendered ? mDenoiseAmt : 0f);
             GLES20.glUniform1f(uBlitDenoiseSigma, mDenoiseSigma);
+            int g0Tex = 0;
             if (llfOn) {
                 GLES20.glUniform1i(uBlitLlfRecon, 1);
                 GLES20.glActiveTexture(GLES30.GL_TEXTURE1);
@@ -630,11 +651,37 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
                 GLES20.glUniform1i(uBlitLlfG2, 5);
                 GLES20.glActiveTexture(GLES30.GL_TEXTURE5);
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, g2Tex);
+                // Full-res luma for Ultra HDR gain localization (speculars).
+                g0Tex = (mLlfLevels >= 1 && mLlfGTex != null && mLlfGTex[0] != 0)
+                        ? mLlfGTex[0] : 0;
+                if (g0Tex != 0) {
+                    GLES20.glUniform1i(uBlitLlfG0, 6);
+                    GLES20.glActiveTexture(GLES30.GL_TEXTURE6);
+                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, g0Tex);
+                }
                 GLES20.glUniform1f(uBlitLlfEps, mLlfEps);
                 GLES20.glUniform1f(uBlitLlfPreserve, mLlfPreserve ? 1f : 0f);
                 GLES20.glUniform1f(uBlitLlfChromaCap, mLlfChromaCap);
                 GLES20.glUniform1f(uBlitLlfChromaFade, mLlfChromaFade);
                 GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+            }
+            // Ultra HDR gain: independent of LLF (the shader falls back to
+            // the sampled luma when no pyramid denominator is available).
+            if (mHdrSurfaceActive && mInvCurveTex != 0) {
+                GLES20.glUniform1f(uBlitAdaptiveWP, mAdaptiveWhitePoint);
+                GLES20.glUniform1f(uBlitGainAnchor, mGainAnchor);
+                GLES20.glUniform1f(uBlitGainMax, mGainMax);
+                GLES20.glUniform1f(uBlitPqScale, mPqScale);
+                GLES20.glUniform1f(uBlitGainOn, mGainMax > 0.001f ? 1f : 0f);
+                GLES20.glUniform1f(uBlitGainG0, g0Tex != 0 ? 1f : 0f);
+                GLES20.glUniform1i(uBlitInvCurve, 4);
+                GLES20.glActiveTexture(GLES30.GL_TEXTURE4);
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mInvCurveTex);
+                GLES20.glActiveTexture(GLES30.GL_TEXTURE0);
+            } else {
+                GLES20.glUniform1f(uBlitGainOn, 0f);
+                GLES20.glUniform1f(uBlitGainMax, 0f);
+                GLES20.glUniform1f(uBlitGainG0, 0f);
             }
             bindQuadAttributes(mBlitProgram);
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
@@ -648,6 +695,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         GLES20.glUniform1i(enablePeak, getPeakEnabled());
         GLES20.glUniform1i(mirror, mMirrorPreview ? 1 : 0);
         GLES20.glUniform1f(uQuadFixEnabled, mQuadFixEnabled ? 1f : 0f);
+        if (uSharpHdrSurface >= 0) GLES20.glUniform1f(uSharpHdrSurface, mHdrSurfaceActive ? 1f : 0f);
+        if (uSharpPqScale >= 0) GLES20.glUniform1f(uSharpPqScale, mPqScale);
         if (mQuadFixEnabled && uQuadFix >= 0) {
             GLES20.glUniformMatrix3fv(uQuadFix, 1, false, mQuadFixMatrix, 0);
         }
@@ -860,6 +909,11 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     /** UI thread: RGBA bytes -> ARGB Bitmap (GL rows flipped), then callback. */
     private void deliverSnapshotPixels(java.util.function.Consumer<android.graphics.Bitmap> callback,
                                        java.nio.ByteBuffer pixels, int rw, int rh) {
+        // With the Ultra HDR preview surface active the snapshot holds
+        // PQ-encoded BT2020 pixels; decode back to encoded BT709 here so
+        // the gallery thumbnail is not washed out.
+        final boolean hdr = mHdrSurfaceActive;
+        final float pqScale = mPqScale;
         mView.post(() -> {
             int[] argb = new int[rw * rh];
             pixels.asIntBuffer().get(argb);
@@ -869,13 +923,42 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
                 int dstRow = y * rw;
                 for (int x = 0; x < rw; x++) {
                     int px = argb[srcRow + x];
-                    flipped[dstRow + x] = (px & 0xFF000000) | ((px & 0xFF) << 16) | (px & 0xFF00) | ((px >>> 16) & 0xFF);
+                    if (hdr) {
+                        // Little-endian RGBA int: R is the low byte.
+                        double r2020 = pqDecodeNits(px & 0xFF) / pqScale;
+                        double g2020 = pqDecodeNits((px >>> 8) & 0xFF) / pqScale;
+                        double b2020 = pqDecodeNits((px >>> 16) & 0xFF) / pqScale;
+                        int r = srgbEncodeByte(Math.max(0.0,
+                                1.660490 * r2020 - 0.587641 * g2020 - 0.072850 * b2020));
+                        int g = srgbEncodeByte(Math.max(0.0,
+                                -0.124550 * r2020 + 1.132900 * g2020 - 0.008349 * b2020));
+                        int b = srgbEncodeByte(Math.max(0.0,
+                                -0.018150 * r2020 - 0.100579 * g2020 + 1.118730 * b2020));
+                        flipped[dstRow + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                    } else {
+                        flipped[dstRow + x] = (px & 0xFF000000) | ((px & 0xFF) << 16) | (px & 0xFF00) | ((px >>> 16) & 0xFF);
+                    }
                 }
             }
             android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(flipped, rw, rh,
                     android.graphics.Bitmap.Config.ARGB_8888);
             callback.accept(bmp);
         });
+    }
+
+    /** PQ EOTF for an 8-bit code value, returns absolute nits. */
+    private static double pqDecodeNits(int code8) {
+        double e = code8 / 255.0;
+        double lm = Math.pow(Math.max(e, 0.0), 1.0 / 78.84375);
+        double l = Math.pow(Math.max((lm - 0.8359375) / 18.8515625, 0.0), 1.0 / 0.1593017578125);
+        return l * 10000.0;
+    }
+
+    /** Linear BT709 -> sRGB-encoded byte (clamped). */
+    private static int srgbEncodeByte(double lin) {
+        double v = lin <= 0.0031308 ? lin * 12.92 : 1.055 * Math.pow(lin, 1.0 / 2.4) - 0.055;
+        int b = (int) Math.round(Math.max(0.0, Math.min(1.0, v)) * 255.0);
+        return Math.max(0, Math.min(255, b));
     }
 
     private void deliverSnapshot(java.util.function.Consumer<android.graphics.Bitmap> callback,
@@ -906,6 +989,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         GLES20.glUniform1f(uEdgeCornerRadius, mRoundCorners ? mRoundCornerRadiusPx : 0f);
         GLES20.glUniform3f(uEdgeScrimColor, mEdgeScrimR, mEdgeScrimG, mEdgeScrimB);
         GLES20.glUniform1f(uEdgeScrimAlpha, mEdgeScrimA);
+        if (uEdgeHdrSurface >= 0) GLES20.glUniform1f(uEdgeHdrSurface, mHdrSurfaceActive ? 1f : 0f);
+        if (uEdgePqScale >= 0) GLES20.glUniform1f(uEdgePqScale, mPqScale);
         bindQuadAttributes(mEdgeBlurProgram);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mBlurTexB);
@@ -999,6 +1084,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         GLES20.glUniform2f(uPanelSampleMin, sharpLeft / viewW, sharpBottom / viewH);
         GLES20.glUniform2f(uPanelSampleMax,
                 (sharpLeft + sharpWidth) / viewW, (sharpBottom + sharpHeight) / viewH);
+        if (uPanelHdrSurface >= 0) GLES20.glUniform1f(uPanelHdrSurface, mHdrSurfaceActive ? 1f : 0f);
+        if (uPanelPqScale >= 0) GLES20.glUniform1f(uPanelPqScale, mPqScale);
         bindQuadAttributes(mPanelBlurProgram);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mBlurTexB);
@@ -1148,12 +1235,13 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             uFusedSaturation, uFusedContrast, uFusedShadows, uFusedBaseContrast, uFusedHighlightRange,
             uFusedTonemapX, uFusedToneMapCoeffs, uFusedSaturationRed,
             uFusedHSVMap, uFusedHsvOn, uFusedPostLut, uFusedLutOn, uFusedPostLutSize, uFusedPostLutTiles;
-    private int mCurveTex, mHsvTex, mLutTex;
+    private int mCurveTex, mHsvTex, mLutTex, mInvCurveTex;
     private volatile float[] mPendingHsv;
     private volatile int mPendingHsvW, mPendingHsvH;
     private volatile android.graphics.Bitmap mPendingLutBitmap;
     private volatile int mPendingLutTiles;
     private volatile float[] mPendingCurve;
+    private volatile float[] mPendingInvCurve;
     private volatile int mLutTiles;
     private volatile float[] mRawHwBlack3 = new float[]{64f, 64f, 64f};
     private volatile float[] mRawHwBlack4 = new float[]{64f, 64f, 64f, 64f};
@@ -1197,8 +1285,15 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private int mBlitProgram, uBlitTex, uBlitCornerRadius, uBlitSharpOrigin, uBlitResolution,
             uBlitSnapshot, uBlitSnapshotAlpha, uBlitLlfRecon, uBlitLlfG1, uBlitLlfG2, uBlitLlfEps, uBlitLlfOn,
             uBlitLlfPreserve, uBlitLlfChromaCap, uBlitLlfChromaFade,
+            uBlitInvCurve, uBlitGainAnchor, uBlitGainMax, uBlitGainOn, uBlitHdrSurface, uBlitAdaptiveWP, uBlitPqScale,
+            uBlitLlfG0, uBlitGainG0,
             uBlitDenoiseAmt, uBlitDenoiseSigma;
     private volatile float mLlfEps = 1f / 4096f;
+    private volatile float mGainAnchor = 1f;
+    private volatile float mPqScale = 203f;
+    private volatile float mGainMax;
+    private volatile boolean mHdrSurfaceActive;
+    private long mLastHdrBlitLogMs;
     private volatile boolean mLlfPreserve;
     private volatile float mLlfChromaCap = 4f;
     private volatile float mLlfChromaFade = 0.02f;
@@ -1257,6 +1352,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         mLinearPbos = null; mLinearFences = null; mLinearPending = null; mLinearNextSlot = 0;
         mCurveTex = 0; mHsvTex = 0; mLutTex = 0; mPendingHsv = null;
         mPendingLutBitmap = null; mPendingCurve = null; mExposureOn = 0;
+        mInvCurveTex = 0; mPendingInvCurve = null;
         mBlurOesProgram = 0;
         mBlur2dProgram = 0;
         mPanelBlurProgram = 0;
@@ -1301,6 +1397,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
                 uSnapshotSampler = GLES20.glGetUniformLocation(mSharpProgram, "sSnapshot");
                 uQuadFixEnabled = GLES20.glGetUniformLocation(mSharpProgram, "uQuadFixEnabled");
                 uQuadFix = GLES20.glGetUniformLocation(mSharpProgram, "uQuadFix");
+                uSharpHdrSurface = GLES20.glGetUniformLocation(mSharpProgram, "uHdrSurface");
+                uSharpPqScale = GLES20.glGetUniformLocation(mSharpProgram, "uPqScale");
                 // The snapshot sampler must live on its own texture unit: two
                 // sampler types sharing a unit makes the driver reject the draw
                 // (the sharp pass would silently stop rendering, leaving only
@@ -1354,6 +1452,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
                     uPanelPillTop = GLES20.glGetUniformLocation(mPanelBlurProgram, "uPillTop");
                     uPanelDomeHeight = GLES20.glGetUniformLocation(mPanelBlurProgram, "uDomeHeight");
                     uPanelShoulderRadius = GLES20.glGetUniformLocation(mPanelBlurProgram, "uShoulderRadius");
+                    uPanelHdrSurface = GLES20.glGetUniformLocation(mPanelBlurProgram, "uHdrSurface");
+                    uPanelPqScale = GLES20.glGetUniformLocation(mPanelBlurProgram, "uPqScale");
                 }
             }
         }
@@ -1368,6 +1468,8 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
                 uEdgeCornerRadius = GLES20.glGetUniformLocation(mEdgeBlurProgram, "uCornerRadius");
                 uEdgeScrimColor = GLES20.glGetUniformLocation(mEdgeBlurProgram, "uScrimColor");
                 uEdgeScrimAlpha = GLES20.glGetUniformLocation(mEdgeBlurProgram, "uScrimAlpha");
+                uEdgeHdrSurface = GLES20.glGetUniformLocation(mEdgeBlurProgram, "uHdrSurface");
+                uEdgePqScale = GLES20.glGetUniformLocation(mEdgeBlurProgram, "uPqScale");
                 int scrim = ContextCompat.getColor(mView.getContext(), R.color.cam_panel_scrim);
                 mEdgeScrimR = Color.red(scrim) / 255f;
                 mEdgeScrimG = Color.green(scrim) / 255f;
@@ -1789,6 +1891,28 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         }
         mExposureOn = 1f;
         mHwConfigVersion++;
+    }
+
+    /** Inverse exposure-curve LUT for the Ultra HDR preview gain estimate. */
+    public void setRawHwInvCurve(float[] inv1024) {
+        if (inv1024 == null || inv1024.length < 1024) return;
+        mPendingInvCurve = inv1024;
+    }
+
+    /** Ultra HDR preview gain parameters (anchor scale + max gain in EV). */
+    public void setRawHwGainParams(float anchor, float maxGain) {
+        mGainAnchor = Math.max(0.05f, Math.min(20f, anchor));
+        mGainMax = Math.max(0f, Math.min(3f, maxGain));
+    }
+
+    /** True when the window surface was created as extended-range HDR. */
+    public void setRawHwHdrSurfaceActive(boolean active) {
+        mHdrSurfaceActive = active;
+    }
+
+    /** PQ encode scale (203 nits / display HDR/SDR ratio) for the blit. */
+    public void setRawHwPqScale(float scale) {
+        mPqScale = Math.max(1f, scale);
     }
 
     /** LLF remap LUT (512x24 floats) + enable flag for the Tier-B pyramid. */
@@ -2231,6 +2355,15 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             uBlitLlfG2 = GLES20.glGetUniformLocation(mBlitProgram, "uLlfG2");
             uBlitLlfEps = GLES20.glGetUniformLocation(mBlitProgram, "uLlfEps");
             uBlitLlfOn = GLES20.glGetUniformLocation(mBlitProgram, "uLlfOn");
+            uBlitInvCurve = GLES20.glGetUniformLocation(mBlitProgram, "uInvCurve");
+            uBlitGainAnchor = GLES20.glGetUniformLocation(mBlitProgram, "uGainAnchor");
+            uBlitGainMax = GLES20.glGetUniformLocation(mBlitProgram, "uGainMax");
+            uBlitGainOn = GLES20.glGetUniformLocation(mBlitProgram, "uGainOn");
+            uBlitHdrSurface = GLES20.glGetUniformLocation(mBlitProgram, "uHdrSurface");
+            uBlitAdaptiveWP = GLES20.glGetUniformLocation(mBlitProgram, "uAdaptiveWP");
+            uBlitPqScale = GLES20.glGetUniformLocation(mBlitProgram, "uPqScale");
+            uBlitLlfG0 = GLES20.glGetUniformLocation(mBlitProgram, "uLlfG0");
+            uBlitGainG0 = GLES20.glGetUniformLocation(mBlitProgram, "uGainG0");
             uBlitLlfPreserve = GLES20.glGetUniformLocation(mBlitProgram, "uLlfPreserve");
             uBlitLlfChromaCap = GLES20.glGetUniformLocation(mBlitProgram, "uLlfChromaCap");
             uBlitLlfChromaFade = GLES20.glGetUniformLocation(mBlitProgram, "uLlfChromaFade");
@@ -2423,6 +2556,28 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
                 GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf);
     }
 
+    /** Creates the identity inverse curve once (replaced by setRawHwInvCurve). */
+    private void ensureInvCurveTexture() {
+        if (mInvCurveTex != 0) return;
+        int[] tex = new int[1];
+        GLES20.glGenTextures(1, tex, 0);
+        mInvCurveTex = tex[0];
+        GLES20.glActiveTexture(GLES30.GL_TEXTURE4);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mInvCurveTex);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+        byte[] identity = new byte[1024 * 4];
+        for (int i = 0; i < 1024; i++) {
+            byte v = (byte) Math.round(i * 255f / 1023f);
+            identity[i * 4] = v; identity[i * 4 + 1] = v; identity[i * 4 + 2] = v; identity[i * 4 + 3] = (byte) 255;
+        }
+        java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(identity);
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, 1024, 1, 0,
+                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf);
+    }
+
     private void uploadPendingToneTextures() {
         float[] hsv = mPendingHsv;
         if (hsv != null) {
@@ -2485,6 +2640,20 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             }
             GLES20.glActiveTexture(GLES30.GL_TEXTURE5);
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mCurveTex);
+            GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, 1024, 1,
+                    GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, java.nio.ByteBuffer.wrap(rgba));
+        }
+        float[] invCurve = mPendingInvCurve;
+        if (invCurve != null) {
+            mPendingInvCurve = null;
+            ensureInvCurveTexture();
+            byte[] rgba = new byte[1024 * 4];
+            for (int i = 0; i < 1024; i++) {
+                byte v = (byte) Math.round(Math.max(0f, Math.min(1f, invCurve[i])) * 255f);
+                rgba[i * 4] = v; rgba[i * 4 + 1] = v; rgba[i * 4 + 2] = v; rgba[i * 4 + 3] = (byte) 255;
+            }
+            GLES20.glActiveTexture(GLES30.GL_TEXTURE4);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mInvCurveTex);
             GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, 1024, 1,
                     GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, java.nio.ByteBuffer.wrap(rgba));
         }

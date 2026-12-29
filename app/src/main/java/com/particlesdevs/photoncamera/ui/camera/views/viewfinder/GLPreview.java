@@ -7,13 +7,23 @@ import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Point;
 import android.graphics.SurfaceTexture;
+import android.hardware.display.DisplayManager;
 import android.opengl.GLSurfaceView;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.AttributeSet;
+import android.view.Display;
+import android.view.SurfaceControl;
 import android.view.SurfaceHolder;
 import android.view.TextureView;
 import com.particlesdevs.photoncamera.circularbarlib.api.ManualModeConsole;
+import com.particlesdevs.photoncamera.api.Settings;
+import com.particlesdevs.photoncamera.app.PhotonCamera;
+
+import javax.microedition.khronos.egl.EGL10;
+import javax.microedition.khronos.egl.EGLConfig;
+import javax.microedition.khronos.egl.EGLDisplay;
 
 public class GLPreview extends GLSurfaceView {
     MainRenderer mRenderer;
@@ -31,6 +41,12 @@ public class GLPreview extends GLSurfaceView {
     // re-armed from every surface callback, not just from the renderer's
     // onSurfaceCreated (which only runs when the EGL context itself is new).
     private volatile boolean surfaceAlive = false;
+
+    // Ultra HDR preview surface (opt-in): extended-range linear surface.
+    private boolean mHdrSurfaceWanted;
+    private boolean mHdrConfigFound;
+    private float mHdrMaxLuminance;
+    private float mHdrSdrRatio = 1f;
 
     public GLPreview(Context context) {
         super(context);
@@ -57,9 +73,143 @@ public class GLPreview extends GLSurfaceView {
         // Opaque RGBA8, no depth/stencil: the finder is fullscreen quads
         // only (no depth is ever tested), and a compositor-friendly
         // format keeps the layer eligible for hardware composition.
-        setEGLConfigChooser(8, 8, 8, 8, 0, 0);
+        // Ultra HDR preview (opt-in) swaps in an RGBA16F linear-colorspace
+        // config so the blit can output extended-range values.
+        mHdrSurfaceWanted = probeHdrSurface();
+        if (mHdrSurfaceWanted) {
+            setEGLConfigChooser(new HdrEglConfigChooser());
+        } else {
+            setEGLConfigChooser(8, 8, 8, 8, 0, 0);
+        }
         setRenderer(mRenderer);
         setRenderMode(GLSurfaceView.RENDERMODE_WHEN_DIRTY);
+    }
+
+    /** Ultra HDR preview surface is opt-in and capability-gated. */
+    private boolean probeHdrSurface() {
+        try {
+            Settings s = PhotonCamera.getSettings();
+            boolean prefs = s != null && s.ultraHdr && s.ultraHdrPreview;
+            if (Build.VERSION.SDK_INT < 31) {
+                android.util.Log.i("HdrPreview", "probe: sdk<31 prefs=" + prefs);
+                return false;
+            }
+            DisplayManager dm = (DisplayManager) getContext().getSystemService(Context.DISPLAY_SERVICE);
+            Display d = dm == null ? null : dm.getDisplay(Display.DEFAULT_DISPLAY);
+            Display.HdrCapabilities caps = d == null ? null : d.getHdrCapabilities();
+            mHdrMaxLuminance = caps == null ? 0f : caps.getDesiredMaxLuminance();
+            if (d != null && Build.VERSION.SDK_INT >= 34 && d.isHdrSdrRatioAvailable()) {
+                float r = d.getHdrSdrRatio();
+                if (r >= 1f && r <= 20f) mHdrSdrRatio = r;
+            }
+            android.util.Log.i("HdrPreview", "hdrSdrRatio=" + mHdrSdrRatio
+                    + " pqScale=" + (203f / mHdrSdrRatio));
+            // The display ratio tracks panel brightness; keep the PQ
+            // encode scale anchored as it changes.
+            if (d != null && Build.VERSION.SDK_INT >= 34) {
+                try {
+                    d.registerHdrSdrRatioChangedListener(getContext().getMainExecutor(), disp -> {
+                        try {
+                            if (disp.isHdrSdrRatioAvailable()) {
+                                float r = disp.getHdrSdrRatio();
+                                if (r >= 1f && r <= 20f) {
+                                    mHdrSdrRatio = r;
+                                    final float scale = 203f / r;
+                                    if (mRenderer != null) queueEvent(() -> mRenderer.setRawHwPqScale(scale));
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    });
+                } catch (Throwable ignored) {
+                }
+            }
+            boolean ok = prefs && caps != null && mHdrMaxLuminance >= 300f;
+            android.util.Log.i("HdrPreview", "probe: prefs=" + prefs + " caps=" + (caps != null)
+                    + " maxLum=" + mHdrMaxLuminance + " wanted=" + ok);
+            return ok;
+        } catch (Throwable t) {
+            android.util.Log.i("HdrPreview", "probe failed: " + t);
+            return false;
+        }
+    }
+
+    /** Picks an RGBA16F linear-colorspace config for extended-range output. */
+    private class HdrEglConfigChooser implements GLSurfaceView.EGLConfigChooser {
+        @Override
+        public EGLConfig chooseConfig(EGL10 egl, EGLDisplay display) {
+            int[] count = new int[1];
+            if (!egl.eglGetConfigs(display, null, 0, count) || count[0] == 0) {
+                mHdrConfigFound = false;
+                return null;
+            }
+            EGLConfig[] configs = new EGLConfig[count[0]];
+            egl.eglGetConfigs(display, configs, count[0], count);
+            android.util.Log.i("HdrPreview", "chooser: " + count[0] + " configs");
+            int[] value = new int[1];
+            // This driver does not expose EGL_GL_COLORSPACE_KHR via attrib
+            // query; accept the 16-bit config and set the buffer dataspace
+            // explicitly (scRGB) from applyHdrSurfaceConfig instead.
+            for (EGLConfig c : configs) {
+                if (!egl.eglGetConfigAttrib(display, c, EGL10.EGL_RED_SIZE, value) || value[0] < 16) continue;
+                if (!egl.eglGetConfigAttrib(display, c, EGL10.EGL_GREEN_SIZE, value) || value[0] < 16) continue;
+                if (!egl.eglGetConfigAttrib(display, c, EGL10.EGL_BLUE_SIZE, value) || value[0] < 16) continue;
+                mHdrConfigFound = true;
+                android.util.Log.i("HdrPreview", "chooser: 16-bit config found");
+                // Holder callbacks fired before the chooser ran; re-apply
+                // the surface config now that the choice is known.
+                if (handler != null) handler.post(GLPreview.this::applyHdrSurfaceConfig);
+                return c;
+            }
+            mHdrConfigFound = false;
+            android.util.Log.i("HdrPreview", "chooser: no HDR config, falling back");
+            return configs[0];
+        }
+    }
+
+    /** Applies extended-range brightness/headroom once the surface exists. */
+    private void applyHdrSurfaceConfig() {
+        boolean active = false;
+        if (mHdrSurfaceWanted && mHdrConfigFound) {
+            try {
+                if (Build.VERSION.SDK_INT >= 31) {
+                    SurfaceControl sc = getSurfaceControl();
+                    if (sc != null && sc.isValid()) {
+                        // scRGB dataspace first (compositor engages HDR only
+                        // for linear extended-range buffers).
+                        try {
+                            if (Build.VERSION.SDK_INT >= 28 && getHolder() != null
+                                    && getHolder().getSurface() != null) {
+                                System.loadLibrary("ncnnMl");
+                                int rc = nativeSetDataSpace(getHolder().getSurface(), 163971072); // ADATASPACE_BT2020_PQ (HDR10 path; scRGB was clipped by SDM DEVICE composition)
+                                android.util.Log.i("HdrPreview", "setDataSpace rc=" + rc);
+                            }
+                        } catch (Throwable t) {
+                            android.util.Log.i("HdrPreview", "setDataSpace failed: " + t);
+                        }
+                        SurfaceControl.Transaction tx = new SurfaceControl.Transaction();
+                        float ratio = Math.max(1f, mHdrMaxLuminance / 203f);
+                        // scRGB recipe: tell SF the buffer's own HDR/SDR ratio
+                        // (1.0 = SDR white at value 1.0, FP16 headroom above)
+                        // and the desired display range. setDesiredHdrHeadroom
+                        // alone left SF clipping values >1 to SDR white.
+                        tx.setExtendedRangeBrightness(sc, 1.0f, ratio); // PQ buffers: current=1.0 per docs
+                        tx.apply();
+                        active = true;
+                    }
+                }
+            } catch (Throwable t) {
+                android.util.Log.i("HdrPreview", "surface config failed: " + t);
+            }
+        }
+        android.util.Log.i("HdrPreview", "surface active=" + active + " wanted=" + mHdrSurfaceWanted
+                + " configFound=" + mHdrConfigFound);
+        final boolean on = active;
+        final float pqScale = 203f / mHdrSdrRatio;
+        if (mRenderer != null) queueEvent(() -> {
+            mRenderer.setRawHwHdrSurfaceActive(on);
+            mRenderer.setRawHwPqScale(pqScale);
+        });
     }
 
     @Override
@@ -113,7 +263,21 @@ public class GLPreview extends GLSurfaceView {
 
     public void surfaceCreated(SurfaceHolder holder) {
         surfaceAlive = true;
+        // Set dataspace before super creates the EGL surface: the driver
+        // tags window buffers from the window dataspace at surface
+        // creation when the config carries no explicit colorspace.
+        if (mHdrSurfaceWanted && Build.VERSION.SDK_INT >= 28 && holder != null
+                && holder.getSurface() != null) {
+            try {
+                System.loadLibrary("ncnnMl");
+                int rc = nativeSetDataSpace(holder.getSurface(), 163971072); // ADATASPACE_BT2020_PQ (HDR10 path; scRGB was clipped by SDM DEVICE composition)
+                android.util.Log.i("HdrPreview", "setDataSpace(pre-create) rc=" + rc);
+            } catch (Throwable t) {
+                android.util.Log.i("HdrPreview", "setDataSpace(pre-create) failed: " + t);
+            }
+        }
         super.surfaceCreated(holder);
+        applyHdrSurfaceConfig();
     }
 
     public void surfaceDestroyed(SurfaceHolder holder) {
@@ -121,6 +285,7 @@ public class GLPreview extends GLSurfaceView {
         // background, or the view was resized off the window); the old
         // SurfaceTexture can no longer receive frames.
         surfaceAlive = false;
+        if (mRenderer != null) queueEvent(() -> mRenderer.setRawHwHdrSurfaceActive(false));
         super.surfaceDestroyed(holder);
     }
 
@@ -130,6 +295,7 @@ public class GLPreview extends GLSurfaceView {
         // Renderer.onSurfaceCreated may not fire for this EGL context.
         surfaceAlive = true;
         super.surfaceChanged(holder, format, w, h);
+        applyHdrSurfaceConfig();
         handler.post(() -> {
             if (surfaceTextureListener != null)
                 surfaceTextureListener.onSurfaceTextureSizeChanged(getSurfaceTexture(), w, h);
@@ -283,6 +449,24 @@ public class GLPreview extends GLSurfaceView {
     public void setRawHwLlf(boolean enabled, float[] lut512x24) {
         if (mRenderer != null) {
             queueEvent(() -> mRenderer.setRawHwLlf(enabled, lut512x24));
+            requestRender();
+        }
+    }
+
+    private static native int nativeSetDataSpace(android.view.Surface surface, int dataspace);
+
+    /** Inverse exposure-curve LUT for the Ultra HDR preview gain estimate. */
+    public void setRawHwInvCurve(float[] inv1024) {
+        if (mRenderer != null) {
+            queueEvent(() -> mRenderer.setRawHwInvCurve(inv1024));
+            requestRender();
+        }
+    }
+
+    /** Ultra HDR preview gain parameters (anchor scale + max gain in EV). */
+    public void setRawHwGainParams(float anchor, float maxGain) {
+        if (mRenderer != null) {
+            queueEvent(() -> mRenderer.setRawHwGainParams(anchor, maxGain));
             requestRender();
         }
     }
