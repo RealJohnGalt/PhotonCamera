@@ -73,6 +73,9 @@ class MergeQueue {
     void wait();
     void finishPhased(float sensorS, float sensorO, CaptureTimings* wall, CaptureTimings* device);
     std::vector<float> effectiveCounts();
+    // GPU-resident effective counts when the merge mode produced them on
+    // device (guard plane or rapid reduce); null on the CPU fallback path.
+    MergeImage effectiveImage();
     PackedStaging readAccumulator(CaptureTimings* timings = nullptr);
     // Fused post handoff: select (and if needed pack-convert) the final
     // accumulator image without host readback; the returned image must

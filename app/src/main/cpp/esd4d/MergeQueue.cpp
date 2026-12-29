@@ -418,19 +418,15 @@ void MergeQueue::finishPhased(float sensorS, float sensorO, CaptureTimings* wall
     accumulator[i] = aligned;
 }
 
-std::vector<float> MergeQueue::effectiveCounts() {
+MergeImage MergeQueue::effectiveImage() {
     wait();
     if (!frames || !trackSupport) throw std::logic_error("Missing robust support planes");
-    auto sequence = gpu.sequence();
-    if (guardSupport) {
-        auto result = stageRead<float>(gpu, *sequence, guardSupport);
-        sequence->eval();
-        return std::vector<float>(result->data(), result->data() + result->size());
-    }
+    if (guardSupport) return guardSupport;
     if (rapid.reference) {
         using Reduce = shaders::rapid_support;
         const auto w = support->getX(), h = support->getY();
         auto counts = gpu.postImage(w, h, 1, Type::eFloat);
+        auto sequence = gpu.sequence();
         betweenDispatches(*sequence, {support, squaredSupport});
         sequence->record<kp::OpMemoryBarrier>(Objects{counts}, Access{}, shaderAccess,
                                                Stage::eTopOfPipe, Stage::eComputeShader);
@@ -439,10 +435,20 @@ std::vector<float> MergeQueue::effectiveCounts() {
         reduce.setVar(Reduce::rawHalf, {geometry.rawHalfWidth, geometry.rawHalfHeight});
         reduce.setVar(Reduce::cfaShift, {geometry.shiftX, geometry.shiftY});
         reduce.bindInputs(Reduce::Mass(support), Reduce::Squares(squaredSupport)).writeTo(Reduce::Effective(counts));
-        auto result = stageRead<float>(gpu, *sequence, counts);
+        sequence->evalAsync();
+        return counts;
+    }
+    return nullptr;
+}
+
+std::vector<float> MergeQueue::effectiveCounts() {
+    if (auto image = effectiveImage()) {
+        auto sequence = gpu.sequence();
+        auto result = stageRead<float>(gpu, *sequence, image);
         sequence->eval();
         return std::vector<float>(result->data(), result->data() + result->size());
     }
+    auto sequence = gpu.sequence();
     const auto mass = stageRead<float>(gpu, *sequence, support);
     const auto squares = stageRead<float>(gpu, *sequence, squaredSupport);
     sequence->eval();

@@ -353,7 +353,12 @@ void MergeFrames::run(BurstState& state) {
         info->height = geometry.rawHalfHeight + geometry.shiftY;
         info->frames = int(state.frames.size());
         info->singleFrameNoise = {float(noise.s), float(noise.o)};
-        info->effective = queue->effectiveCounts();
+        // Fused skip-host saves hand post the GPU plane directly; the host
+        // vector is only materialized when a host consumer needs it (RAW
+        // attach) or no GPU image exists.
+        if (options.fusedPostInput && options.fusedSkipHost)
+            info->effectiveImage = queue->effectiveImage();
+        if (!info->effectiveImage) info->effective = queue->effectiveCounts();
         state.result.denoiseSupport = std::move(info);
         state.mark("exportDenoiseSupport");
     }

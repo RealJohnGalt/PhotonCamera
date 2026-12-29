@@ -2,6 +2,7 @@
 #include "kernel_sparse_nlm.hpp"
 #include "kernel_sparse_scatter.hpp"
 #include <algorithm>
+#include <cstring>
 
 namespace photon::post {
 namespace {
@@ -9,7 +10,7 @@ constexpr int tileSize = 16;
 
 // A deficient quad can affect output pixels four positions away after feathering.
 // Build a compact tile list before dispatch. Atlas coordinates are independent of CFA phase.
-std::vector<Size> sparseTiles(const DenoiseSupport& info, Size image, Size shift) {
+std::vector<Size> sparseTiles(const DenoiseSupport& info, const float* effective, Size image, Size shift) {
     const int tilesX = (image.x + tileSize - 1) / tileSize;
     const int tilesY = (image.y + tileSize - 1) / tileSize;
     std::vector<uint8_t> active(size_t(tilesX) * tilesY);
@@ -33,7 +34,7 @@ std::vector<Size> sparseTiles(const DenoiseSupport& info, Size image, Size shift
         tileY1[y] = bottom / tileSize;
     }
     for (int y = 0; y < info.height; ++y) {
-        const float* row = info.effective.data() + size_t(y) * info.width;
+        const float* row = effective + size_t(y) * info.width;
         for (int x = 0; x < info.width; ++x) {
             if (row[x] >= cutoff) continue;
             if (tileX0[x] > tileX1[x] || tileY0[y] > tileY1[y]) continue;
@@ -57,9 +58,22 @@ std::vector<Size> sparseTiles(const DenoiseSupport& info, Size image, Size shift
 void PostState::sparseNlm(const DenoiseSupport& info, const std::array<float, 3>& gains) {
     using namespace shaders;
     const auto shift = kernelOrigin;
-    auto tiles = sparseTiles(info, image, shift);
+    // Fused handoff may carry counts GPU-resident; tile selection needs
+    // host rows, so read the plane back (only on this node's path).
+    std::vector<float> effectiveHost;
+    const float* effectiveData = info.effective.data();
+    if (info.effective.empty() && info.effectiveImage) {
+        const size_t samples = size_t(info.width) * info.height;
+        auto tensor = readbackImage<uint32_t>(info.effectiveImage, samples, true);
+        effectiveHost.resize(samples);
+        std::memcpy(effectiveHost.data(), tensor->data(), samples * sizeof(float));
+        effectiveData = effectiveHost.data();
+    }
+    auto tiles = sparseTiles(info, effectiveData, image, shift);
     if (tiles.empty()) return;
-    const auto effective = uploadR32f(info.effective, {info.width, info.height});
+    const auto effective = info.effectiveImage
+                               ? Plane<Format::r32f>{info.effectiveImage, {info.width, info.height}}
+                               : uploadR32f(info.effective, {info.width, info.height});
     const int tileCount = static_cast<int>(tiles.size());
     const int columns = std::min(tileCount, (image.x + tileSize - 1) / tileSize);
     const Size atlasSize{columns * tileSize, tileSize * ((tileCount + columns - 1) / columns)};

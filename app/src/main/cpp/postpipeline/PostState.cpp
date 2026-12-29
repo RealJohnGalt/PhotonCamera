@@ -96,7 +96,13 @@ const DenoiseSupport* PostState::validDenoiseSupport() const {
     if (!denoiseSupport || denoiseSupport->frames < 2 || denoiseSupport->width < 1 || denoiseSupport->height < 1)
         return nullptr;
     const auto samples = std::uint64_t(denoiseSupport->width) * denoiseSupport->height;
-    return denoiseSupport->effective.size() == samples ? denoiseSupport : nullptr;
+    if (denoiseSupport->effective.size() == samples) return denoiseSupport;
+    // Fused handoff may carry the counts GPU-resident instead of on host.
+    if (denoiseSupport->effectiveImage &&
+        denoiseSupport->effectiveImage->getX() == size_t(denoiseSupport->width) &&
+        denoiseSupport->effectiveImage->getY() == size_t(denoiseSupport->height))
+        return denoiseSupport;
+    return nullptr;
 }
 
 std::shared_ptr<kp::Image> PostState::uploadHalf(const void* data, Size size, unsigned channels) const {

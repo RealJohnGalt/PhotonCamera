@@ -24,8 +24,10 @@ void TangentDetail::run(PostState& s) {
     // each noise estimate divides the single-frame variance by its local count.
     const auto* support = s.validDenoiseSupport();
     const auto noise = s.settings.denoiseVariance(support);
-    const auto counts = support ? s.uploadR32f(support->effective, {support->width, support->height})
-                                : s.uploadR32f({1.f}, {1, 1});
+    const auto counts = support && support->effectiveImage
+                            ? Plane<Format::r32f>{support->effectiveImage, {support->width, support->height}}
+                            : support ? s.uploadR32f(support->effective, {support->width, support->height})
+                                      : s.uploadR32f({1.f}, {1, 1});
 
     const auto clean = s.nextRgb();
     auto impulse = s.passes.useProgram<tangent_impulse>();

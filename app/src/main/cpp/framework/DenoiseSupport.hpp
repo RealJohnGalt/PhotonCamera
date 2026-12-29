@@ -1,7 +1,10 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <vector>
+
+namespace kp { class Image; }
 
 namespace photon {
 // Effective independent-frame count at each packed Bayer quad of an equal-exposure burst.
@@ -9,5 +12,8 @@ struct DenoiseSupport {
     int width = 0, height = 0, frames = 0;
     std::array<float, 2> singleFrameNoise{};
     std::vector<float> effective;
+    // GPU-resident effective counts (fused merge->post handoff): when set,
+    // effective may be empty and post consumes this plane directly.
+    std::shared_ptr<kp::Image> effectiveImage;
 };
 }
