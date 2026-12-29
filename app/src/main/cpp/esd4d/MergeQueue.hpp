@@ -71,7 +71,7 @@ class MergeQueue {
     Recording beginFrame(const Warp*, float noiseS, float noiseO, float exposure, CaptureTimings* gpuTimings);
     void submit(Recording&);
     void wait();
-    void finishPhased(float sensorS, float sensorO, CaptureTimings* wall, CaptureTimings* device);
+    void finishFusion(float sensorS, float sensorO, bool cleanup, CaptureTimings* wall, CaptureTimings* device);
     std::vector<float> effectiveCounts();
     // GPU-resident effective counts when the merge mode produced them on
     // device (guard plane or rapid reduce); null on the CPU fallback path.
@@ -105,7 +105,8 @@ class MergeQueue {
     MergeImage aligned, kernelMap, support, sourceFrame, alignedCoverage, laneSupport, squaredSupport;
     RapidCache rapid;
     std::array<MergeImage, 2> guarded;
-    MergeImage guardSupport, guardSquares;
+    MergeImage guardSupport, guardSquares, finalCounts;
+    MergeImage recordRapidCounts(kp::Sequence&, TensorPass&);
     std::array<Slot, 2> slots;
     // Async constructor uploads (reference staging + rapid cache), awaited
     // lazily at the first beginFrame so transfers overlap matching.

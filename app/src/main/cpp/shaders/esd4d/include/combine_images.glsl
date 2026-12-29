@@ -5,6 +5,7 @@
 #include "workgroup.glsl"
 
 #include "merge_inputs.glsl"
+#include "warp_validity.glsl"
 
 #define supportInitialized (frameIndex > 1u)
 ivec2 outputSize() { return rawHalf + cfaShift; }
@@ -22,8 +23,19 @@ void supportTexture(ivec2 p, vec4 v) {
     imageStore(Support,p,v);
 }
 void writeMerged(ivec2 p, vec4 v) { imageStore(Output,p,v); }
-vec4 kernelTexel(ivec2 p) { return imageLoad(KernelMap,clamp(p,ivec2(0),kernelSize-1)); }
-// Bilinear sampling with clamp-to-edge on the storage image.
+// Support is in-place; only the first alternate must seed the reference.
+bool skipMissingWarp(ivec2 p) {
+#if !CFA_COVERAGE
+    if (unavailable(texelFetch(Aligned,p,0))) {
+        if (!supportInitialized) supportTexture(p,vec4(1));
+        writeMerged(p,readBase(p));
+        return true;
+    }
+#endif
+    return false;
+}
+vec4 kernelTexel(ivec2 p) { return texelFetch(KernelMap,clamp(p,ivec2(0),kernelSize-1),0); }
+// Explicit bilinear sampling with clamp-to-edge.
 vec4 sampleKernel(vec2 uv) {
     vec2 pos = uv*vec2(kernelSize) - 0.5;
     ivec2 i = ivec2(floor(pos));
