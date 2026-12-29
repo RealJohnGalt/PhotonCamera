@@ -1,11 +1,11 @@
 uniform bool preserveLuma;
 uniform float chromaGainCap;
 uniform float chromaFadeLuma;
+uniform float llfEps;
 
 vec4 transferColor(vec4 source, float luma, float rebuilt) {
     if (!preserveLuma) {
-        const float eps = 1.0 / 4096.0;
-        float gain = (rebuilt + eps) / (luma + eps);
+        float gain = (rebuilt + llfEps) / (luma + llfEps);
         return vec4(max(source.rgb * gain, vec3(0.0)), source.a);
     }
 

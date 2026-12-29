@@ -116,13 +116,23 @@ template <class Params> void setColor(Params& params, const Settings& t) {
     params.chromaFadeLuma = std::clamp(t.chromaFadeLuma, .001f, .1f);
 }
 
+// Noise-adaptive gain epsilon for the classic transfer (mirrors the
+// viewfinder guard): bounds near-black gain spikes at high ISO while
+// leaving the low-ISO ratio untouched.
+float llfEpsilon(const LinearSettings& settings) {
+    return std::clamp(0.5f * std::sqrt(std::max(settings.noiseO, 0.f)), 1.f / 4096.f, 0.015f);
+}
+
 template <class Pass, Format F>
 void reconstruct(PostState& s, Plane<F> fine, Scalar coarse, Scalar previous, const SampledR16f& lut,
                  const Settings& t, Plane<F> out) {
     typename Pass::Parameters params;
     params.coarseSize = coarse.size;
     params.lutTexel = 1.f / lut.size.x;
-    if constexpr (F == Format::rgba16f) setColor(params, t);
+    if constexpr (F == Format::rgba16f) {
+        setColor(params, t);
+        params.llfEps = llfEpsilon(s.settings);
+    }
     s.passes.dispatch(params, Pass::FineBuffer(fine), Pass::CoarseBuffer(coarse), Pass::ReconstructedBuffer(previous),
                       Pass::RemapLut(lut), Pass::Output(out));
 }
@@ -139,6 +149,7 @@ void reconstructExact(PostState& s, Scalar fine, Scalar coarse, Scalar previous,
     params.detail = t.detail;
     if constexpr (F == Format::rgba16f) {
         setColor(params, t);
+        params.llfEps = llfEpsilon(s.settings);
         s.passes.dispatch(params, Pass::FineBuffer(fine), Pass::CoarseBuffer(coarse), Pass::ReconstructedBuffer(previous),
                           Pass::Source(s.rgb), Pass::Output(out));
     } else {
