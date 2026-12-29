@@ -37,7 +37,7 @@ struct PlanePool {
 // shots instead of evicting each other every shot. System RAM only.
 constexpr size_t maxRetainedHostBytes = 64ull * 1024 * 1024;
 
-constexpr size_t maxRetainedBytes = 64ull * 1024 * 1024;
+constexpr size_t maxRetainedBytes = 768ull * 1024 * 1024;
 constexpr size_t maxPerKey = 4;
 
 std::mutex& registryMutex() {
