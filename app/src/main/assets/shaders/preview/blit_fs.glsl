@@ -16,6 +16,12 @@ uniform sampler2D uLlfG1;
 uniform sampler2D uLlfG2;
 uniform float uLlfEps;
 uniform float uLlfOn;
+// Color-protection transfer (stills vv/color modes): lift toward the
+// rebuilt luma as a neutral target instead of scaling noisy source
+// pixels by a near-black gain ratio.
+uniform float uLlfPreserve;
+uniform float uLlfChromaCap;
+uniform float uLlfChromaFade;
 // Shadow denoise-lite: 4-tap luma-similarity bilateral, masked to deep
 // shadows, strength/sigma from the noise model (0 = off, uniform branch).
 uniform float uDenoiseAmt;
@@ -43,7 +49,25 @@ void main() {
         denomLuma = denom;
         haveDenom = true;
         llfGain = clamp((recon + uLlfEps) / (denom + uLlfEps), 0.25, 4.0);
-        sampled.rgb *= llfGain;
+        if (uLlfPreserve > 0.5) {
+            // Mirrors stills color.glsl preserveLuma branch; the gain
+            // denominator stays the denoised level-1 luma (VF-adapted).
+            // llfGain above still drives the denoise-lite estimates below.
+            float target = clamp(recon, 0.0, 1.0);
+            float level = max(denom, 0.0);
+            float pgain = level > 0.0 ? target / level : 1.0;
+            float pscale = pgain <= 1.0 ? pgain
+                                        : mix(1.0, min(pgain, uLlfChromaCap),
+                                              smoothstep(0.0, uLlfChromaFade, level));
+            vec3 chroma = sampled.rgb - dot(sampled.rgb, vec3(0.2126, 0.7152, 0.0722));
+            float hi = max(max(chroma.r, chroma.g), chroma.b);
+            float lo = min(min(chroma.r, chroma.g), chroma.b);
+            if (hi * pscale > 1.0 - target) pscale = (1.0 - target) / hi;
+            if (lo * pscale < -target) pscale = -target / lo;
+            sampled.rgb = clamp(target + chroma * pscale, 0.0, 1.0);
+        } else {
+            sampled.rgb *= llfGain;
+        }
     }
     if (uDenoiseAmt > 0.001) {
         const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);

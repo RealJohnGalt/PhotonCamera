@@ -271,6 +271,14 @@ public class GLPreview extends GLSurfaceView {
         }
     }
 
+    /** LLF color-protection transfer (mode-derived; see RawVfToneSettings). */
+    public void setRawHwLlfMode(boolean preserveLuma, float chromaGainCap, float chromaFadeLuma) {
+        if (mRenderer != null) {
+            queueEvent(() -> mRenderer.setRawHwLlfMode(preserveLuma, chromaGainCap, chromaFadeLuma));
+            requestRender();
+        }
+    }
+
     /** LLF Tier-A LUT (512x24) + enable flag for the blit pass. */
     public void setRawHwLlf(boolean enabled, float[] lut512x24) {
         if (mRenderer != null) {

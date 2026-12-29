@@ -41,6 +41,10 @@ public final class RawVfToneSettings {
     public float llfHighlights = 0f;
     public float llfShadows = 0f;
     public float llfMidtone = 0.5f;
+    /** LLF mode: 0 original, 1 vv, 2 exact, 3 color (matches stills enum). */
+    public int llfMode = 0;
+    public float llfChromaGainCap = 4f;
+    public float llfChromaFadeLuma = 0.02f;
 
     /** True when the LLF remap is the identity curve (pyramid can be skipped). */
     public boolean llfIsIdentity() {
@@ -117,6 +121,9 @@ public final class RawVfToneSettings {
             t.llfHighlights = num(prefs, "pref_tunable_locallaplacian2_highlights", t.llfHighlights);
             t.llfShadows = num(prefs, "pref_tunable_locallaplacian2_shadows", t.llfShadows);
             t.llfMidtone = num(prefs, "pref_tunable_locallaplacian2_midtone", t.llfMidtone);
+            t.llfMode = llfMode(prefs.get("pref_tunable_locallaplacian2_algorithm"), t.llfMode);
+            t.llfChromaGainCap = num(prefs, "pref_tunable_locallaplacian2_chromagaincap", t.llfChromaGainCap);
+            t.llfChromaFadeLuma = num(prefs, "pref_tunable_locallaplacian2_chromafadeluma", t.llfChromaFadeLuma);
             t.ablcEnable = bool(prefs, "pref_tunable_ablc_enable", t.ablcEnable);
             t.ablcHistSize = Math.max(16, (int) num(prefs, "pref_tunable_ablc_histsize", t.ablcHistSize));
             t.ablcNoiseEV = num(prefs, "pref_tunable_ablc_noiseexposurecompensationev", t.ablcNoiseEV);
@@ -144,6 +151,25 @@ public final class RawVfToneSettings {
             Log.w(TAG, "tone settings read failed, using defaults", e);
         }
         return t;
+    }
+
+    private static int llfMode(Object v, int dflt) {
+        if (v instanceof Number) {
+            int n = ((Number) v).intValue();
+            return n >= 0 && n <= 3 ? n : dflt;
+        }
+        if (v != null) {
+            String s = String.valueOf(v).trim().toLowerCase(Locale.ROOT);
+            try {
+                int n = Integer.parseInt(s);
+                return n >= 0 && n <= 3 ? n : dflt;
+            } catch (NumberFormatException ignored) {
+            }
+            if (s.contains("color protection")) return s.contains("low halo") ? 1 : 3;
+            if (s.contains("low halo")) return 2;
+            if (s.contains("classic")) return 0;
+        }
+        return dflt;
     }
 
     private static int toneModel(Object v) {

@@ -631,6 +631,9 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
                 GLES20.glActiveTexture(GLES30.GL_TEXTURE5);
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, g2Tex);
                 GLES20.glUniform1f(uBlitLlfEps, mLlfEps);
+                GLES20.glUniform1f(uBlitLlfPreserve, mLlfPreserve ? 1f : 0f);
+                GLES20.glUniform1f(uBlitLlfChromaCap, mLlfChromaCap);
+                GLES20.glUniform1f(uBlitLlfChromaFade, mLlfChromaFade);
                 GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             }
             bindQuadAttributes(mBlitProgram);
@@ -1193,8 +1196,12 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private int mHwFbo, mHwFboTex, mHwFboW, mHwFboH;
     private int mBlitProgram, uBlitTex, uBlitCornerRadius, uBlitSharpOrigin, uBlitResolution,
             uBlitSnapshot, uBlitSnapshotAlpha, uBlitLlfRecon, uBlitLlfG1, uBlitLlfG2, uBlitLlfEps, uBlitLlfOn,
+            uBlitLlfPreserve, uBlitLlfChromaCap, uBlitLlfChromaFade,
             uBlitDenoiseAmt, uBlitDenoiseSigma;
     private volatile float mLlfEps = 1f / 4096f;
+    private volatile boolean mLlfPreserve;
+    private volatile float mLlfChromaCap = 4f;
+    private volatile float mLlfChromaFade = 0.02f;
     private volatile float mDenoiseAmt;
     private volatile float mDenoiseSigma = 0.05f;
     private volatile boolean mLlfEnabled;
@@ -1796,6 +1803,13 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         mLlfEps = Math.max(1f / 4096f, Math.min(0.015f, eps));
     }
 
+    /** LLF color-protection transfer (mirrors stills mode; see RawVfToneSettings). */
+    public void setRawHwLlfMode(boolean preserveLuma, float chromaGainCap, float chromaFadeLuma) {
+        mLlfPreserve = preserveLuma;
+        mLlfChromaCap = Math.max(1f, Math.min(8f, chromaGainCap));
+        mLlfChromaFade = Math.max(0.001f, Math.min(0.1f, chromaFadeLuma));
+    }
+
     /** Stills-ABLC residual black floor (raw domain, per channel). */
     public void setRawHwBlackFloor(float[] floor3) {
         if (floor3 != null && floor3.length >= 3) {
@@ -2217,6 +2231,9 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             uBlitLlfG2 = GLES20.glGetUniformLocation(mBlitProgram, "uLlfG2");
             uBlitLlfEps = GLES20.glGetUniformLocation(mBlitProgram, "uLlfEps");
             uBlitLlfOn = GLES20.glGetUniformLocation(mBlitProgram, "uLlfOn");
+            uBlitLlfPreserve = GLES20.glGetUniformLocation(mBlitProgram, "uLlfPreserve");
+            uBlitLlfChromaCap = GLES20.glGetUniformLocation(mBlitProgram, "uLlfChromaCap");
+            uBlitLlfChromaFade = GLES20.glGetUniformLocation(mBlitProgram, "uLlfChromaFade");
             uBlitDenoiseAmt = GLES20.glGetUniformLocation(mBlitProgram, "uDenoiseAmt");
             uBlitDenoiseSigma = GLES20.glGetUniformLocation(mBlitProgram, "uDenoiseSigma");
         }

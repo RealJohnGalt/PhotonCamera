@@ -1070,6 +1070,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     private float mLastVfIsoCap = 1f;
     private int mRawVfIsoCapLevel;
     private float mLastLlfEps = -1f;
+    private int mLastLlfMode = -1;
+    private float mLastLlfChromaCap = -1f;
+    private float mLastLlfChromaFade = -1f;
     private float mLastDenoiseAmt = -1f;
     private long mLlfLutSig;
     private float[] mLastHsvUploaded;
@@ -1689,6 +1692,16 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 llfLut = mLlfLutCache;
             }
             mTextureView.setRawHwLlf(llfOn, llfLut);
+            // LLF mode transfer (color protection for vv/color), mirroring
+            // stills; VF reconstruction stays packed-pyramid for all modes.
+            if (t.llfMode != mLastLlfMode || t.llfChromaGainCap != mLastLlfChromaCap
+                    || t.llfChromaFadeLuma != mLastLlfChromaFade) {
+                mLastLlfMode = t.llfMode;
+                mLastLlfChromaCap = t.llfChromaGainCap;
+                mLastLlfChromaFade = t.llfChromaFadeLuma;
+                boolean preserveLuma = t.llfMode == 1 || t.llfMode == 3;
+                mTextureView.setRawHwLlfMode(preserveLuma, t.llfChromaGainCap, t.llfChromaFadeLuma);
+            }
             // LLF gain epsilon from the noise model (gamma-domain sigma
             // approx): guards near-black gain spikes on noisy luma.
             {
