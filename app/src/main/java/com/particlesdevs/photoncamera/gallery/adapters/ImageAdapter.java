@@ -48,6 +48,7 @@ import com.davemorrissey.labs.subscaleview.decoder.SkiaPooledImageRegionDecoder;
 import com.particlesdevs.photoncamera.gallery.compare.SSIVListener;
 import com.particlesdevs.photoncamera.R;
 import com.particlesdevs.photoncamera.gallery.helper.GalleryExecutors;
+import com.particlesdevs.photoncamera.gallery.helper.GainmapTileDecoder;
 import com.particlesdevs.photoncamera.gallery.helper.P3TiledRegionDecoder;
 import com.particlesdevs.photoncamera.gallery.helper.UltraHdrGalleryUtil;
 import com.particlesdevs.photoncamera.gallery.model.GalleryItem;
@@ -196,6 +197,11 @@ public class ImageAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
                     pendingHeaderTasks.remove(pos);
                     hdrChecked[pos] = true;
                     hdrAvailable[pos] = state.ultraHdr;
+                    if (state.ultraHdr) {
+                        // Expand the gainmap now (off tile threads) so the
+                        // page's first tiles never wait on the probe decode.
+                        GainmapTileDecoder.prewarm(context, uri);
+                    }
                     if (state.wideGamut != wideGamut[pos]) {
                         wideGamut[pos] = state.wideGamut;
                         CustomSSIV bound = activeViews.get(pos);
@@ -625,8 +631,12 @@ public class ImageAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
      */
     private void applyDecoder(CustomSSIV view, int position, boolean hdr) {
         if (!inBounds(position)) return;
-        if (wideGamut[position] || hdr) {
-            view.setRegionDecoderFactory(() -> new P3TiledRegionDecoder(hdr));
+        if (hdr) {
+            // Gainmap premultiplied into FP16 tiles at decode time: no
+            // per-tile HWUI gainmap application on the render thread.
+            view.setRegionDecoderFactory(GainmapTileDecoder::new);
+        } else if (wideGamut[position]) {
+            view.setRegionDecoderFactory(() -> new P3TiledRegionDecoder(false));
         } else {
             view.setRegionDecoderClass(SkiaPooledImageRegionDecoder.class);
         }
