@@ -5,6 +5,7 @@
 #pragma once
 
 #include "Burst.hpp"
+#include <atomic>
 #include <condition_variable>
 #include <future>
 #include <mutex>
@@ -71,7 +72,15 @@ class BurstAlignment {
     bool stop_ = false;
     std::exception_ptr error_;
     std::future<void> worker_, prefetch_;
-    CaptureTimings::Duration bufferWait_{}, planeTime_{}, decodeTime_{};
+    // Worker timing accumulators (nanoseconds; parallel matcher threads add
+    // concurrently, hence atomic).
+    std::atomic<int64_t> bufferWaitNs_{0}, planeTimeNs_{0}, decodeTimeNs_{0};
+    std::atomic<int64_t> matchTimeNs_{0}, repairTimeNs_{0};
+    // Parallel matching: positions are claimed atomically and completion is
+    // tracked per position (out-of-order finish), not by count.
+    std::atomic<size_t> nextClaim_{0};
+    std::vector<char> matchedFlags_;
+    std::mutex repairMutex_;
 
     void run(AlignmentPreview preview, FrameRepair repair);
     bool prepare(std::size_t position);

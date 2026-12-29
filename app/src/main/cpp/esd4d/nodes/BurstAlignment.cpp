@@ -2,6 +2,8 @@
 #include "normalizeRaw.hpp"
 #include "Alignment.hpp"
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <utility>
 
 namespace photon::esd4d {
@@ -39,6 +41,7 @@ BurstAlignment::BurstAlignment(BurstState& state, std::vector<std::size_t> order
     if (order_.empty() || !state.streamAlternates) return;
     slots_.resize(std::min(order_.size(), std::size_t(std::clamp(state.options.tunables.frameBuffers, 2, 4))));
     freePlanes_.reserve(slots_.size());
+    matchedFlags_.assign(order_.size(), 0);
     if (!preview.repairs.valid() && !motion_) preview.reference = std::move(frames_.front().pixels);
     worker_ = std::async(std::launch::async, [this, preview = std::move(preview),
                                              repair = std::move(state.repairFrame)]() mutable {
@@ -89,7 +92,7 @@ bool BurstAlignment::prepare(std::size_t position) {
         }
     }
     const auto acquired = Clock::now();
-    bufferWait_ += acquired - start;
+    bufferWaitNs_ += std::chrono::duration_cast<std::chrono::nanoseconds>(acquired - start).count();
     if (!slot.recycle) return true;
     if (cached) {
         // Already normalized by the detector; repair is still pending.
@@ -99,10 +102,10 @@ bool BurstAlignment::prepare(std::size_t position) {
     const auto& sensor = state_.options.sensor;
     if (slot.plane.empty()) slot.plane.resize(std::size_t(sensor.width) * sensor.height);
     const auto decode = Clock::now();
-    planeTime_ += decode - acquired;
+    planeTimeNs_ += std::chrono::duration_cast<std::chrono::nanoseconds>(decode - acquired).count();
     if (state_.loader) state_.loadNormalized(index, slot.plane);
     else slot.plane = frame.unpackRaw(sensor, std::move(slot.plane));
-    decodeTime_ += Clock::now() - decode;
+    decodeTimeNs_ += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - decode).count();
     return true;
 }
 
@@ -141,6 +144,56 @@ void BurstAlignment::run(AlignmentPreview preview, FrameRepair repair) {
         });
     }
     CaptureTimings::Duration loadWait{}, matchTime{}, repairTime{}, repairWait{};
+    // Parallel matcher workers for the on-device path: one shared matcher
+    // (estimate() keeps all scratch thread_local over a read-only State)
+    // serves several threads claiming positions atomically; completion is
+    // tracked per position so delivery stays in schedule order. The
+    // preview/repair-future path (VF streaming) and the loader-prefetch
+    // path keep the sequential loop below untouched.
+    const bool parallel = !prefetch && !preview.repairs.valid() && order_.size() > 1;
+    if (parallel) {
+        auto matchLoop = [&]() {
+            normalizeRowThreads() = 1;
+            CaptureTimings::Duration matchLocal{}, repairLocal{};
+            try {
+                for (;;) {
+                    const size_t i = nextClaim_.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= order_.size()) break;
+                    if (!prepare(i)) break;
+                    const auto index = order_[i];
+                    auto& frame = frames_[index];
+                    auto& slot = slots_[i % slots_.size()];
+                    if (slot.recycle) frame.useDecodedRaw(std::move(slot.plane));
+                    const auto before = Clock::now();
+                    if (repair) {
+                        std::lock_guard repairLock(repairMutex_);
+                        repair(frame, index);
+                    }
+                    const auto match = Clock::now();
+                    repairLocal += match - before;
+#ifdef ESD4D_HAS_PRECISE_ALIGNMENT
+                    if (matcher) slot.warp = matcher->estimate(frame, options, noise);
+#endif
+                    matchLocal += Clock::now() - match;
+                    {
+                        std::lock_guard lock(mutex_);
+                        matchedFlags_[i] = 1;
+                        ++matched_;
+                    }
+                    changed_.notify_all();
+                }
+            } catch (...) {
+                stop(std::current_exception());
+            }
+            matchTimeNs_ += matchLocal.count();
+            repairTimeNs_ += repairLocal.count();
+        };
+        constexpr size_t workers = 2;
+        std::vector<std::thread> extra;
+        for (size_t w = 1; w < workers; ++w) extra.emplace_back(matchLoop);
+        matchLoop();
+        for (auto& thread : extra) thread.join();
+    } else {
     for (std::size_t i = 0; i < order_.size(); ++i) {
         if (prefetch) {
             const auto wait = Clock::now();
@@ -177,19 +230,22 @@ void BurstAlignment::run(AlignmentPreview preview, FrameRepair repair) {
         matchTime += Clock::now() - match;
         {
             std::lock_guard lock(mutex_);
+            matchedFlags_[i] = 1;
             ++matched_;
         }
         changed_.notify_all();
     }
+    }
     if (auto* timings = options.alignmentWorkerTimings) {
         timings->add("referencePyramid", pyramid - start);
-        timings->add("prepareRawPlane", planeTime_);
-        timings->add("decodeRaw", decodeTime_);
-        timings->add("decodeBufferWait", bufferWait_);
+        timings->add("prepareRawPlane", CaptureTimings::Duration{planeTimeNs_.load()});
+        timings->add("decodeRaw", CaptureTimings::Duration{decodeTimeNs_.load()});
+        timings->add("decodeBufferWait", CaptureTimings::Duration{bufferWaitNs_.load()});
         if (prefetch) timings->add("frameLoadWait", loadWait);
         if (repairWait.count()) timings->add("hotPixelWait", repairWait);
-        timings->add("repairRaw", repairTime);
-        timings->add("matchFrames", matchTime);
+        // Parallel path reports summed CPU time across matcher threads.
+        timings->add("repairRaw", parallel ? CaptureTimings::Duration{repairTimeNs_.load()} : repairTime);
+        timings->add("matchFrames", parallel ? CaptureTimings::Duration{matchTimeNs_.load()} : matchTime);
     }
 }
 
@@ -227,7 +283,7 @@ std::optional<MatchedFrame> BurstAlignment::awaitNextFrame() {
     Warp warp;
     if (!slots_.empty()) {
         std::unique_lock lock(mutex_);
-        changed_.wait(lock, [&] { return error_ || matched_ > nextPosition_; });
+        changed_.wait(lock, [&] { return error_ || matchedFlags_[nextPosition_]; });
         if (error_) std::rethrow_exception(error_);
         // With no matcher, keep a fresh identity field even after a ring wrap.
         if (state_.useHalide) warp = std::move(slots_[nextPosition_ % slots_.size()].warp);
