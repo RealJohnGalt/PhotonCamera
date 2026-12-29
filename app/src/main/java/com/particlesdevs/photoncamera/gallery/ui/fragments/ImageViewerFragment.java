@@ -288,8 +288,20 @@ public class ImageViewerFragment extends Fragment
     private final int[] exifSsivLocation = new int[2];
     private String mode;
     private int seek_position = 0;
-    private int lastHdrPosition = -1;
-    private int deferredReleasePos = -1;
+
+    /** Post-settle work, debounced so continuous swiping never triggers it mid-gesture. */
+    private final Runnable idleWork = new Runnable() {
+        @Override public void run() {
+            int pos = seek_position;
+            rememberTransitionImage(pos);
+            if (linearRecyclerView != null) linearRecyclerView.smoothScrollToPosition(pos);
+            onPageHdrSelected(pos);
+            if (adapter != null) adapter.setHdrWindowCenter(pos);
+            if (adapter != null) adapter.preloadPreviews(pos);
+            updateExif(true);
+        }
+    };
+
     private SSIVListener ssivListener = new SSIVListener() {
         @Override public void onScaleChanged(float newScale, int origin) {
             updateScaleText();
@@ -624,9 +636,21 @@ public class ImageViewerFragment extends Fragment
             SystemBarsHelper.padBottomForNavBar(miniExif);
         }
         viewPager.setPageTransformer(null);
-        // D: O(viewport) ~10-12 MB per page at 160dpi; keep baseline low on 4GB: offscreen=1 and cache=1 (was 2/2).
-        // Still pre-warms ±1 tile via preview placeholder, without extra native tile retention.
-        viewPager.setOffscreenPageLimit(1);
+        // Pages are O(viewport) tiled (~12MB each): retaining +-1 neighbor
+        // avoids SSIV cold-restart on every swipe-back. RAM-tiered like the
+        // plane pool: full retention on >=7GiB devices, minimal below.
+        int offscreenLimit = 1;
+        try {
+            android.app.ActivityManager am = (android.app.ActivityManager)
+                    requireContext().getSystemService(android.content.Context.ACTIVITY_SERVICE);
+            android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
+            if (am != null) {
+                am.getMemoryInfo(mi);
+                if (mi.totalMem >= 7L * 1024 * 1024 * 1024) offscreenLimit = 2;
+            }
+        } catch (Exception ignored) {
+        }
+        viewPager.setOffscreenPageLimit(offscreenLimit);
         viewPager.setUserInputEnabled(true);
         try {
             RecyclerView rv = (RecyclerView) viewPager.getChildAt(0);
@@ -634,17 +658,17 @@ public class ImageViewerFragment extends Fragment
                 // A photo page must be opaque on its first draw over the launch thumbnail.
                 rv.setItemAnimator(null);
                 rv.setHasFixedSize(true);
-                rv.setItemViewCacheSize(1);
+                rv.setItemViewCacheSize(offscreenLimit);
             }
         } catch (Exception ignored) {}
         pageCallback = new ViewPager2.OnPageChangeCallback() {
             @Override public void onPageSelected(int position) {
+                if (viewPager != null) viewPager.removeCallbacks(idleWork);
                 if (position != seek_position) clearLaunchPreview();
                 seek_position = position;
-                // Swipes must update the return tile just like opening a photo does.
-                // Updating only thumbnail clicks leaves system Back targeting the
-                // originally opened tile while the snapshot shows a different image.
-                rememberTransitionImage(position);
+                // Keep the gesture path near-empty: transition image, strip
+                // scroll, EXIF, HDR activation, and preloads all defer to
+                // SCROLL_STATE_IDLE below so the swipe itself never janks.
                 if (vibration != null) vibration.pageSnap();
                 updateChromeForPosition(position);
                 boolean isVideo = adapter != null && adapter.isVideoPosition(position);
@@ -657,20 +681,15 @@ public class ImageViewerFragment extends Fragment
                 }
                 updateFileActions();
                 if (isCompareMode() && ssivListener != null) ssivListener.onPageSwitched();
-                linearRecyclerView.smoothScrollToPosition(position);
-                onPageHdrSelected(position);
                 viewPager.setUserInputEnabled(true);
-                // Re-arm preview preload for the new window so neighbors remain instant.
-                if (adapter != null) adapter.preloadPreviews(position);
-                updateExif(true);
             }
             @Override public void onPageScrollStateChanged(int state) {
-                if (state == ViewPager2.SCROLL_STATE_IDLE && deferredReleasePos != -1) {
-                    CustomSSIV prev = adapter != null ? adapter.getActiveSsiv(deferredReleasePos) : null;
-                    if (prev == null) prev = getSsivAt(deferredReleasePos);
-                    if (adapter != null) adapter.releaseHdrForPosition(prev, deferredReleasePos);
-                    deferredReleasePos = -1;
-                    updateWindowColorMode();
+                if (state == ViewPager2.SCROLL_STATE_DRAGGING) {
+                    if (viewPager != null) viewPager.removeCallbacks(idleWork);
+                } else if (state == ViewPager2.SCROLL_STATE_IDLE) {
+                    // Schedule the secondary per-page work debounced: a
+                    // follow-up gesture cancels it before it ever fires.
+                    if (viewPager != null) viewPager.postDelayed(idleWork, 250);
                 }
             }
         };
@@ -717,12 +736,6 @@ public class ImageViewerFragment extends Fragment
             updateHdrToggleUi(adapter.isHdrAvailable(position), false);
         }
         if (viewPager != null) viewPager.setUserInputEnabled(true);
-        if (deferredReleasePos != -1 && adapter != null) {
-            CustomSSIV prev = adapter.getActiveSsiv(deferredReleasePos);
-            if (prev == null) prev = getSsivAt(deferredReleasePos);
-            adapter.releaseHdrForPosition(prev, deferredReleasePos);
-            deferredReleasePos = -1;
-        }
         // C: trim caches when backgrounded to drop baseline quickly on 4GB
     }
 
@@ -731,10 +744,8 @@ public class ImageViewerFragment extends Fragment
         // A decoder/window-mode switch during the shared image morph changes its
         // pixels underneath the snapshot. onResume enables HDR after enter finishes.
         if (adapter == null || !isResumed()) return;
-        if (lastHdrPosition >= 0 && lastHdrPosition != position) {
-            deferredReleasePos = lastHdrPosition;
-        }
-        lastHdrPosition = position;
+        // Previous pages keep their HDR tiles until recycled: releasing
+        // them to SDR here forced a second full tile decode per swipe.
         CustomSSIV cur = adapter.getActiveSsiv(position);
         if (cur == null) cur = getSsivAt(position);
         if (cur != null) adapter.loadHdrForPosition(cur, position);
@@ -747,10 +758,6 @@ public class ImageViewerFragment extends Fragment
         int current = viewPager.getCurrentItem();
         boolean needHdr = adapter.isHdrActive(current);
         boolean needWide = adapter.isWideGamut(current);
-        if (!isCompareMode() && deferredReleasePos != -1) {
-            needHdr |= adapter.isHdrActive(deferredReleasePos);
-            needWide |= adapter.isWideGamut(deferredReleasePos);
-        }
         if (needHdr) {
             UltraHdrGalleryUtil.setWindowColorMode(
                     getActivity(), ActivityInfo.COLOR_MODE_HDR);

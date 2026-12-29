@@ -424,7 +424,14 @@ public class ImageAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
         Object tag = imageHolder.ssiv.getTag();
         if (tag instanceof Integer) activeViews.remove((Integer) tag, imageHolder.ssiv);
         int pos = imageHolder.getBindingAdapterPosition();
-        if (pos != RecyclerView.NO_POSITION) activeViews.remove(pos, imageHolder.ssiv);
+        if (pos != RecyclerView.NO_POSITION) {
+            activeViews.remove(pos, imageHolder.ssiv);
+            // Outside the retention window: free native tiles now instead
+            // of when the pooled holder happens to be rebound.
+            if (hdrWindowCenter >= 0 && Math.abs(pos - hdrWindowCenter) > 2) {
+                imageHolder.ssiv.recycleIfNeeded();
+            }
+        }
     }
 
     @Nullable
@@ -662,6 +669,31 @@ public class ImageAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
                 });
             }
             if (hdrStateListener != null) hdrStateListener.onHdrStateChanged(position, false);
+        }
+    }
+
+    private int hdrWindowCenter = -1;
+
+    /**
+     * Bounds retained HDR state to +-2 pages around the settled page.
+     * Pages beyond the window lose their HDR flags and have any live SSIV
+     * recycled immediately (native tile memory returns promptly instead
+     * of accumulating across a long swipe session); rebind re-decodes
+     * lazily through the normal path.
+     */
+    public void setHdrWindowCenter(int center) {
+        hdrWindowCenter = center;
+        for (int p = 0; p < hdrActive.length; p++) {
+            if (Math.abs(p - center) <= 2) continue;
+            if (hdrActive[p] || hdrRequested[p]) {
+                Future<?> f = pendingHdrTasks.remove(p);
+                if (f != null) f.cancel(true);
+                hdrActive[p] = false;
+                hdrRequested[p] = false;
+            }
+            // Flags only here: tile memory is freed on detach/rebind
+            // (spread out), never in a main-thread burst loop at idle.
+            activeViews.remove(p);
         }
     }
 

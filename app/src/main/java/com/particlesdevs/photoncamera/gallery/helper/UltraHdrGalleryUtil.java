@@ -289,10 +289,16 @@ public final class UltraHdrGalleryUtil {
      * hardware canvas; WIDE_COLOR_GAMUT lets SDR Display P3 surfaces show
      * their full gamut on capable panels.
      */
+    private static volatile int sLastColorMode = Integer.MIN_VALUE;
+
     public static void setWindowColorMode(Activity activity, int colorMode) {
         if (activity == null) {
             return;
         }
+        // Page selection fires this several times per swipe; re-setting the
+        // same mode still forces a window relayout/recomposite.
+        if (colorMode == sLastColorMode) return;
+        sLastColorMode = colorMode;
         try {
             activity.getWindow().setColorMode(colorMode);
         } catch (Exception e) {

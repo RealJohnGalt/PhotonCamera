@@ -15,6 +15,8 @@ import com.bumptech.glide.load.engine.DiskCacheStrategy;
 import com.bumptech.glide.load.engine.Resource;
 import com.bumptech.glide.load.model.UnitModelLoader;
 import com.bumptech.glide.load.resource.bitmap.BitmapResource;
+import com.bumptech.glide.GlideBuilder;
+import com.bumptech.glide.load.engine.executor.GlideExecutor;
 import com.bumptech.glide.module.AppGlideModule;
 import com.bumptech.glide.request.target.Target;
 import com.particlesdevs.photoncamera.gallery.files.MediaFile;
@@ -33,6 +35,14 @@ public final class CrawGlideModule extends AppGlideModule {
         return requests.asBitmap().load(new Preview(file.getFileUri(), file.getLastModified(), file.getSize()))
                 .override(Target.SIZE_ORIGINAL).dontTransform().disallowHardwareConfig()
                 .diskCacheStrategy(DiskCacheStrategy.RESOURCE);
+    }
+
+    @Override public void applyOptions(Context context, GlideBuilder builder) {
+        // Cap Glide decode concurrency: SSIV tile decoding (3 threads via
+        // GalleryExecutors.tiles) is the swipe critical path and must not
+        // be starved by thumbnail/preview decodes on all cores.
+        builder.setSourceExecutor(GlideExecutor.newSourceExecutor(2, "GalleryDecode",
+                GlideExecutor.UncaughtThrowableStrategy.DEFAULT));
     }
 
     @Override public void registerComponents(Context context, Glide glide, Registry registry) {
