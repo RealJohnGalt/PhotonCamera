@@ -168,6 +168,12 @@ public class CameraActivity extends BaseActivity {
         }
     }
 
+    /** Launcher shortcut extras (see res/xml/shortcuts.xml). */
+    public static final String EXTRA_SHORTCUT_MODE =
+            "com.particlesdevs.photoncamera.extra.SHORTCUT_MODE";
+    public static final String EXTRA_SHORTCUT_FACING =
+            "com.particlesdevs.photoncamera.extra.SHORTCUT_FACING";
+
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
@@ -177,6 +183,12 @@ public class CameraActivity extends BaseActivity {
             Fragment fragment = getSupportFragmentManager().findFragmentById(R.id.container);
             if (fragment instanceof CameraFragment) {
                 ((CameraFragment) fragment).ensureStillModeForScan();
+            }
+        }
+        if (intent != null && intent.hasExtra(EXTRA_SHORTCUT_MODE)) {
+            Fragment fragment = getSupportFragmentManager().findFragmentById(R.id.container);
+            if (fragment instanceof CameraFragment) {
+                ((CameraFragment) fragment).applyShortcut(intent);
             }
         }
         boolean nowSecure = SecureCameraHelper.isSecureSession(this);

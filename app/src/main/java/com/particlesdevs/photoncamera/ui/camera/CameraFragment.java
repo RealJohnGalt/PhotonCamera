@@ -420,9 +420,12 @@ public class CameraFragment extends Fragment {
                 cameraFragmentBinding.scanDismiss,
                 this::updatePanelBlurSpecs);
         if (requireActivity().getIntent() != null && requireActivity().getIntent()
+                .hasExtra(CameraActivity.EXTRA_SHORTCUT_MODE)) {
+            view.post(() -> applyShortcut(requireActivity().getIntent()));
+        } else if (requireActivity().getIntent() != null && requireActivity().getIntent()
                 .hasExtra(com.particlesdevs.photoncamera.ui.qr.QrScannerActivity.EXTRA_OPEN_SCAN)) {
             // Trampoline launch: keep the user's still mode if they have one,
-            // otherwise fall back to PHOTO. The scanner is always on in
+            // otherwise fall back to MOTION. The scanner is always on in
             // still modes; activate for the resolved initial mode here since
             // no mode-switch event necessarily fires on cold start.
             view.post(this::ensureStillModeForScan);
@@ -872,6 +875,38 @@ public class CameraFragment extends Fragment {
      * Scanner activation itself is always-on in still modes (see
      * CameraUIController.onCameraModeChanged + the cold-start post above).
      */
+    /**
+     * Launcher shortcut entry (Photo/Selfie/Video): applies the requested
+     * mode + facing through the same paths as the mode picker and the flip
+     * button, so persistence and restart semantics match manual use.
+     */
+    public void applyShortcut(android.content.Intent intent) {
+        if (intent == null || mCameraUIView == null) return;
+        String modeName = intent.getStringExtra(CameraActivity.EXTRA_SHORTCUT_MODE);
+        String facing = intent.getStringExtra(CameraActivity.EXTRA_SHORTCUT_FACING);
+        String targetId = null;
+        if ("front".equals(facing)) {
+            targetId = sActiveFrontCamId;
+        } else if ("back".equals(facing)) {
+            targetId = sActiveBackCamId;
+        }
+        if (targetId != null && !targetId.equals(PreferenceKeys.getCameraID())) {
+            PreferenceKeys.setCameraID(targetId);
+        }
+        CameraMode mode = null;
+        if (modeName != null) {
+            try {
+                mode = CameraMode.valueOf(modeName);
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+        if (mode != null) {
+            mCameraUIView.selectMode(mode);
+        } else if (captureController != null) {
+            captureController.restartCamera();
+        }
+    }
+
     public void ensureStillModeForScan() {
         if (mCameraUIView != null) {
             if (!isStillModeOrdinal(PreferenceKeys.getCameraModeOrdinal())) {

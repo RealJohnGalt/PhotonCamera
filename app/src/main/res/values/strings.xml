@@ -190,6 +190,10 @@
     <string name="mode_photo">Photo</string>
     <string name="mode_night">Night</string>
     <string name="mode_video">Video</string>
+    <string name="shortcut_photo">Photo</string>
+    <string name="shortcut_selfie">Selfie</string>
+    <string name="shortcut_video">Video</string>
+    <string name="shortcut_gallery">Gallery</string>
     <string name="mode_scan">Scan</string>
     <string name="qr_scan_hint">Align a QR code within the frame</string>
     <string name="qr_copy">Copy</string>

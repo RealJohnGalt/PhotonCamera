@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <shortcut
+        android:shortcutId="photo"
+        android:enabled="true"
+        android:icon="@mipmap/ic_shortcut_photo"
+        android:shortcutShortLabel="@string/shortcut_photo"
+        android:shortcutLongLabel="@string/shortcut_photo">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="${applicationId}"
+            android:targetClass="com.particlesdevs.photoncamera.ui.SplashActivity">
+            <extra
+                android:name="com.particlesdevs.photoncamera.extra.SHORTCUT_MODE"
+                android:value="PHOTO" />
+            <extra
+                android:name="com.particlesdevs.photoncamera.extra.SHORTCUT_FACING"
+                android:value="back" />
+        </intent>
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="selfie"
+        android:enabled="true"
+        android:icon="@mipmap/ic_shortcut_selfie"
+        android:shortcutShortLabel="@string/shortcut_selfie"
+        android:shortcutLongLabel="@string/shortcut_selfie">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="${applicationId}"
+            android:targetClass="com.particlesdevs.photoncamera.ui.SplashActivity">
+            <extra
+                android:name="com.particlesdevs.photoncamera.extra.SHORTCUT_MODE"
+                android:value="PHOTO" />
+            <extra
+                android:name="com.particlesdevs.photoncamera.extra.SHORTCUT_FACING"
+                android:value="front" />
+        </intent>
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="video"
+        android:enabled="true"
+        android:icon="@mipmap/ic_shortcut_video"
+        android:shortcutShortLabel="@string/shortcut_video"
+        android:shortcutLongLabel="@string/shortcut_video">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="${applicationId}"
+            android:targetClass="com.particlesdevs.photoncamera.ui.SplashActivity">
+            <extra
+                android:name="com.particlesdevs.photoncamera.extra.SHORTCUT_MODE"
+                android:value="VIDEO" />
+            <extra
+                android:name="com.particlesdevs.photoncamera.extra.SHORTCUT_FACING"
+                android:value="back" />
+        </intent>
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="gallery"
+        android:enabled="true"
+        android:icon="@mipmap/ic_shortcut_gallery"
+        android:shortcutShortLabel="@string/shortcut_gallery"
+        android:shortcutLongLabel="@string/shortcut_gallery">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="${applicationId}"
+            android:targetClass="com.particlesdevs.photoncamera.gallery.ui.GalleryActivity" />
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+
+</shortcuts>
