@@ -182,6 +182,15 @@ public final class KomputeBurst {
             java.nio.ByteBuffer out, int w, int h, int phase, float gainR, float gainG, float gainB,
             String cacheDir);
 
+    // Pipelined remosaic stages over two native tensor sessions (slots):
+    // submitAB records+submits A+B without waiting, finishC awaits and runs
+    // C, copyOut copies the mosaic into the output buffer.
+    private static native boolean nativeRemosaicQuadSubmitAB(int slot, java.nio.ByteBuffer in, int bits,
+            boolean fp16, int w, int h, int phase, String cacheDir);
+    private static native boolean nativeRemosaicQuadFinishC(int slot, int phase,
+            float gainR, float gainG, float gainB, String cacheDir);
+    private static native boolean nativeRemosaicQuadCopyOut(java.nio.ByteBuffer out, int slot, int w, int h);
+
     // 0 = untried, 1 = GPU ok, -1 = GPU failed (CPU kernel permanently).
     private static int sGpuRemosaicState = 0;
 
@@ -221,6 +230,45 @@ public final class KomputeBurst {
         return HotPixelStore.profileDirectory(params.physicalID, ref.sourceWidth, ref.sourceHeight);
     }
 
+    // Pipelined remosaic work item handed from producer to collect thread.
+    // slot >= 0: native session whose C stage is done; copy-out pending.
+    // slot < 0: rem buffer already filled (CPU remosaic).
+    private static final class RemWork {
+        java.nio.ByteBuffer rem;
+        int slot;
+        final ImageFrame src;
+        final int phase;
+        RemWork(java.nio.ByteBuffer rem, int slot, ImageFrame src, int phase) {
+            this.rem = rem;
+            this.slot = slot;
+            this.src = src;
+            this.phase = phase;
+        }
+    }
+
+    // Producer-side: run stage C for a submitted pipelined frame. On any
+    // failure the frame is redone with the CPU kernel (slot cleared).
+    private RemWork finishRemWork(RemWork pending,
+                                  java.util.concurrent.ArrayBlockingQueue<Integer> freeSlots) {
+        boolean ok = false;
+        try {
+            ok = nativeRemosaicQuadFinishC(pending.slot, pending.phase,
+                    params.quadDetailGainR, params.quadDetailGainG, params.quadDetailGainB,
+                    PhotonCamera.getAppContext().getCacheDir().getAbsolutePath());
+        } catch (Throwable ignored) {
+        }
+        if (!ok) {
+            nativeRemosaicQuad(pending.src.buffer, pending.src.packedBits, pending.src.fp16,
+                    pending.rem, pending.src.width, pending.src.height, pending.phase,
+                    params.quadDetailGainR, params.quadDetailGainG,
+                    params.quadDetailGainB);
+            freeSlots.offer(pending.slot);
+            pending.slot = -1;
+            sGpuRemosaicState = -1;
+        }
+        return pending;
+    }
+
     private void collect(long burst, boolean useGyro) {
         ImageFrame ref = frames.get(0);
         // Packed10 frames are borrowed by native code as spans (zero-copy);
@@ -234,53 +282,65 @@ public final class KomputeBurst {
         // while this thread add()s frame i (the JNI remosaic is
         // synchronous, so without this the two costs serialize). GPU
         // submission stays serialized by the native remosaic mutex.
-        final java.util.concurrent.ArrayBlockingQueue<java.nio.ByteBuffer> remQueue =
+        final java.util.concurrent.ArrayBlockingQueue<RemWork> remQueue =
                 (quad && preRem == null && frames.size() > 1)
                         ? new java.util.concurrent.ArrayBlockingQueue<>(2) : null;
-        final java.nio.ByteBuffer remPoison = java.nio.ByteBuffer.allocate(0);
+        final RemWork remPoison = new RemWork(null, -1, null, 0);
+        // Free native remosaic sessions (submitAB slots) for the pipelined
+        // producer/consumer below.
+        final java.util.concurrent.ArrayBlockingQueue<Integer> freeSlots =
+                new java.util.concurrent.ArrayBlockingQueue<>(2);
+        freeSlots.add(0);
+        freeSlots.add(1);
         final java.util.concurrent.atomic.AtomicReference<Throwable> remError =
                 new java.util.concurrent.atomic.AtomicReference<>();
         Thread remProducer = null;
         if (remQueue != null) {
             remProducer = new Thread(() -> {
+                RemWork pending = null;
                 try {
                     for (ImageFrame f : frames) {
                         java.nio.ByteBuffer rem = Allocator.allocate(
                                 Math.multiplyExact(f.width, f.height) * 2);
-                        boolean gpuOk = false;
+                        int phase = Parameters.quadPhaseForCrop(params.effectiveSensorMode,
+                                f.cropOriginX, f.cropOriginY);
+                        boolean submitted = false;
                         if (sGpuRemosaicState >= 0) {
+                            Integer slotBox = freeSlots.take();
+                            boolean gpuOk = false;
                             try {
-                                gpuOk = nativeRemosaicQuadGpu(f.buffer, f.packedBits, f.fp16, rem,
-                                        f.width, f.height,
-                                        Parameters.quadPhaseForCrop(params.effectiveSensorMode,
-                                                f.cropOriginX, f.cropOriginY),
-                                        params.quadDetailGainR, params.quadDetailGainG,
-                                        params.quadDetailGainB,
+                                gpuOk = nativeRemosaicQuadSubmitAB(slotBox, f.buffer, f.packedBits, f.fp16,
+                                        f.width, f.height, phase,
                                         PhotonCamera.getAppContext().getCacheDir().getAbsolutePath());
                             } catch (Throwable t) {
                                 gpuOk = false;
                             }
                             if (gpuOk) {
                                 sGpuRemosaicState = 1;
+                                submitted = true;
+                                // Frame i's A+B is queued on the GPU behind
+                                // frame i-1's; finish i-1 now so its C runs
+                                // right after its own A+B completes.
+                                if (pending != null) remQueue.put(finishRemWork(pending, freeSlots));
+                                pending = new RemWork(rem, slotBox, f, phase);
                             } else {
+                                freeSlots.put(slotBox);
                                 sGpuRemosaicState = -1;
-                                nativeRemosaicQuad(f.buffer, f.packedBits, f.fp16, rem,
-                                        f.width, f.height,
-                                        Parameters.quadPhaseForCrop(params.effectiveSensorMode,
-                                                f.cropOriginX, f.cropOriginY),
-                                        params.quadDetailGainR, params.quadDetailGainG,
-                                        params.quadDetailGainB);
                             }
-                        } else {
+                        }
+                        if (!submitted) {
                             nativeRemosaicQuad(f.buffer, f.packedBits, f.fp16, rem,
-                                    f.width, f.height,
-                                    Parameters.quadPhaseForCrop(params.effectiveSensorMode,
-                                            f.cropOriginX, f.cropOriginY),
+                                    f.width, f.height, phase,
                                     params.quadDetailGainR, params.quadDetailGainG,
                                     params.quadDetailGainB);
+                            if (pending != null) {
+                                remQueue.put(finishRemWork(pending, freeSlots));
+                                pending = null;
+                            }
+                            remQueue.put(new RemWork(rem, -1, f, phase));
                         }
-                        remQueue.put(rem);
                     }
+                    if (pending != null) remQueue.put(finishRemWork(pending, freeSlots));
                 } catch (Throwable t) {
                     remError.set(t);
                 } finally {
@@ -312,14 +372,31 @@ public final class KomputeBurst {
                 java.nio.ByteBuffer rem;
                 boolean gpuOk = false;
                 if (remQueue != null) {
+                    RemWork item;
                     try {
-                        rem = remQueue.take();
+                        item = remQueue.take();
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                         throw new IllegalStateException("remosaic producer interrupted", e);
                     }
-                    if (rem == remPoison) {
+                    if (item == remPoison) {
                         throw new IllegalStateException("remosaic producer failed", remError.get());
+                    }
+                    rem = item.rem;
+                    if (item.slot >= 0) {
+                        boolean copied = false;
+                        try {
+                            copied = nativeRemosaicQuadCopyOut(rem, item.slot,
+                                    item.src.width, item.src.height);
+                        } catch (Throwable ignored) {
+                        }
+                        freeSlots.offer(item.slot);
+                        if (!copied) {
+                            nativeRemosaicQuad(item.src.buffer, item.src.packedBits, item.src.fp16, rem,
+                                    item.src.width, item.src.height, item.phase,
+                                    params.quadDetailGainR, params.quadDetailGainG,
+                                    params.quadDetailGainB);
+                        }
                     }
                 } else if (sGpuRemosaicState >= 0) {
                     rem = Allocator.allocate(Math.multiplyExact(frame.width, frame.height) * 2);
@@ -364,7 +441,7 @@ public final class KomputeBurst {
             try {
                 boolean done = false;
                 while (!done) {
-                    java.nio.ByteBuffer r = remQueue.poll(100, java.util.concurrent.TimeUnit.MILLISECONDS);
+                    RemWork r = remQueue.poll(100, java.util.concurrent.TimeUnit.MILLISECONDS);
                     if (r == remPoison || (r == null && !remProducer.isAlive())) done = true;
                 }
             } catch (InterruptedException e) {

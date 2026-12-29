@@ -233,6 +233,9 @@ SdrReadback renderPostReadback(gpu::ComputeContext& context, Size image, const u
     // every outstanding chunk before timestamps and host data are read.
     s.awaitChunks();
     stamps.collect();
+    // Release cached passes so their planes return to the pool for the next
+    // shot instead of staying pinned (rebuild cost measured trivial).
+    clearPassCache(gpu);
     return {oriented, std::shared_ptr<const uint32_t>(host, host->data()), p.tenBitOutput};
 }
 std::vector<uint32_t> renderLinear(gpu::ComputeContext& context, Size image, const std::vector<float>& cfa,

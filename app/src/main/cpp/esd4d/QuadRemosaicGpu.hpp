@@ -20,6 +20,16 @@ bool remosaicQuadGpu(gpu::ComputeContext& context, const uint8_t* src, size_t sr
                      uint32_t packedMode, uint16_t* dst, int w, int h, int phase,
                      float gainR, float gainG, float gainB);
 
+// Pipelined variant: submitAB records+submits stages A+B into one of two
+// burst-scoped sessions (slot 0/1) without waiting; finishC awaits them,
+// scans the residual sigma and runs stage C; copyOut copies the finished
+// mosaic to dst. Slots must be used in order and finished before reuse.
+bool remosaicQuadSubmitAB(gpu::ComputeContext& context, int slot, const uint8_t* src, size_t srcBytes,
+                          uint32_t packedMode, int w, int h, int phase);
+bool remosaicQuadFinishC(gpu::ComputeContext& context, int slot, int phase,
+                         float gainR, float gainG, float gainB);
+bool remosaicQuadCopyOut(int slot, uint16_t* dst, size_t pixels);
+
 // Release the burst-scoped tensor cache (call at burst end; see .cpp).
 void releaseRemosaicQuadTensorCache();
 

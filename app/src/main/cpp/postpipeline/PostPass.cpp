@@ -82,6 +82,14 @@ std::shared_ptr<PassCacheState> passCacheFor(kp::Manager& gpu) {
     return state;
 }
 
+void clearPassCache(kp::Manager& gpu) {
+    auto cache = passCacheFor(gpu);
+    std::lock_guard lock(cache->mutex);
+    cache->entries.clear();
+    cache->retainedBytesByBuffer.clear();
+    cache->retainedBytes = 0;
+}
+
 PassCacheKey passCacheKey(const char* shader, const std::array<uint32_t, 3>& groups,
                           const Resources& buffers, bool tileVariant) {
     PassCacheKey key;

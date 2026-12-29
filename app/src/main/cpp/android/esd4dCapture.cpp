@@ -416,6 +416,57 @@ Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemo
     }
 }
 
+// Pipelined remosaic stages (see QuadRemosaicGpu.hpp): submitAB records
+// and submits stages A+B into a slot without waiting.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemosaicQuadSubmitAB(
+        JNIEnv* env, jclass, jint slot, jobject in, jint bits, jboolean fp16,
+        jint w, jint h, jint phase, jstring cacheDir) {
+    try {
+        if (w < 4 || h < 4 || (w & 1) || (h & 1)) return JNI_FALSE;
+        const bool packed10 = bits == 10;
+        if ((bits != 0 && !packed10) || (packed10 && fp16)) return JNI_FALSE;
+        const size_t pixels = size_t(w) * size_t(h);
+        const size_t inBytes = packed10 ? (pixels * 10 + 7) / 8 : pixels * 2;
+        const uint8_t* src = static_cast<const uint8_t*>(buffer(env, in, inBytes));
+        auto ctx = photon::gpu::ComputeContext::shared(directory(env, cacheDir));
+        const uint32_t mode = packed10 ? 2u : (fp16 ? 1u : 0u);
+        return photon::esd4d::remosaicQuadSubmitAB(*ctx, slot, src, inBytes, mode, w, h, phase)
+                ? JNI_TRUE : JNI_FALSE;
+    } catch (const std::exception& e) {
+        __android_log_print(ANDROID_LOG_ERROR, "ESD4D", "GPU remosaic submit failed: %s", e.what());
+        return JNI_FALSE;
+    }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemosaicQuadFinishC(
+        JNIEnv* env, jclass, jint slot, jint phase, jfloat gainR, jfloat gainG, jfloat gainB,
+        jstring cacheDir) {
+    try {
+        auto ctx = photon::gpu::ComputeContext::shared(directory(env, cacheDir));
+        return photon::esd4d::remosaicQuadFinishC(*ctx, slot, phase, gainR, gainG, gainB)
+                ? JNI_TRUE : JNI_FALSE;
+    } catch (const std::exception& e) {
+        __android_log_print(ANDROID_LOG_ERROR, "ESD4D", "GPU remosaic finish failed: %s", e.what());
+        return JNI_FALSE;
+    }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeRemosaicQuadCopyOut(
+        JNIEnv* env, jclass, jobject out, jint slot, jint w, jint h) {
+    try {
+        if (w < 4 || h < 4 || (w & 1) || (h & 1)) return JNI_FALSE;
+        const size_t pixels = size_t(w) * size_t(h);
+        auto* dst = static_cast<uint16_t*>(buffer(env, out, pixels * 2));
+        return photon::esd4d::remosaicQuadCopyOut(slot, dst, pixels) ? JNI_TRUE : JNI_FALSE;
+    } catch (const std::exception& e) {
+        __android_log_print(ANDROID_LOG_ERROR, "ESD4D", "GPU remosaic copy-out failed: %s", e.what());
+        return JNI_FALSE;
+    }
+}
+
 // Burst end: free the GPU remosaic tensor cache (no cross-shot retention).
 extern "C" JNIEXPORT void JNICALL
 Java_com_particlesdevs_photoncamera_processing_processor_KomputeBurst_nativeReleaseRemosaicQuadTensors(

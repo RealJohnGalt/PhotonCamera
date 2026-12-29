@@ -124,6 +124,10 @@ struct PassCacheState {
     size_t retainedBytes = 0;
 };
 std::shared_ptr<PassCacheState> passCacheFor(kp::Manager& gpu);
+// Drop every cached pass so its buffers return to the plane pool between
+// shots instead of staying pinned (and forcing fresh allocations) for the
+// process lifetime. Call only once no submitted work references them.
+void clearPassCache(kp::Manager& gpu);
 std::shared_ptr<CachedPass> passCacheFind(const std::shared_ptr<PassCacheState>& cache,
                                           const PassCacheKey& key);
 std::shared_ptr<CachedPass> passCacheInsert(const std::shared_ptr<PassCacheState>& cache,
