@@ -3,8 +3,10 @@
 //
 
 #pragma once
+#include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <string>
 
 namespace kp { class Manager; class Memory; }
 
@@ -42,4 +44,15 @@ std::shared_ptr<kp::Memory> pooledDeviceWords(kp::Manager& gpu, size_t elements)
 std::shared_ptr<kp::Memory> pooledHostWords(kp::Manager& gpu, size_t elements);
 std::shared_ptr<kp::Memory> pooledHostHalfs(kp::Manager& gpu, size_t elements);
 std::shared_ptr<kp::Memory> pooledHostFloats(kp::Manager& gpu, size_t elements);
+
+// Diagnostic counters for the scratch-plane pool (hit/miss, planes dropped
+// at the retention cap, time spent creating Vk images on misses). Used to
+// size allocation-overlap work; safe to call from any thread.
+struct PoolDiagnostics {
+    uint64_t hits = 0, misses = 0, destroyed = 0;
+    double createMs = 0;
+    size_t retainedBytes = 0;
+};
+PoolDiagnostics poolDiagnostics();
+std::string poolDiagnosticsDelta(const PoolDiagnostics& before);
 } // namespace photon::gpu

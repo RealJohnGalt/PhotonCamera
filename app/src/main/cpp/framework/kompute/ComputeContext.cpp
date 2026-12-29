@@ -6,6 +6,9 @@
 #include "PipelineCache.hpp"
 #include <kompute/Kompute.hpp>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <map>
 #include <mutex>
 #include <utility>
@@ -54,6 +57,18 @@ std::shared_ptr<PlanePool> poolFor(kp::Manager& gpu) {
     return it == registry().end() ? nullptr : it->second;
 }
 
+// Diagnostic counters (pool sizing; see poolDiagnostics()).
+std::atomic<uint64_t> diagHits{0}, diagMisses{0}, diagDestroyed{0};
+std::atomic<int64_t> diagCreateNs{0}, diagRetainedBytes{0};
+
+template <class F> auto timedCreate(F&& make) -> decltype(make()) {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto result = make();
+    diagCreateNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - t0).count();
+    return result;
+}
+
 std::shared_ptr<kp::Memory> wrapPooled(std::shared_ptr<PlanePool> pool,
                                        std::array<uint64_t, 3> key, size_t bytes,
                                        std::shared_ptr<kp::Memory> memory) {
@@ -68,6 +83,9 @@ std::shared_ptr<kp::Memory> wrapPooled(std::shared_ptr<PlanePool> pool,
             if (retained + bytes <= limit && planes.size() < maxPerKey) {
                 planes.push_back({memory, bytes});
                 retained += bytes;
+                diagRetainedBytes += int64_t(bytes);
+            } else {
+                diagDestroyed++;
             }
         });
 }
@@ -77,11 +95,16 @@ std::shared_ptr<kp::Memory> checkout(const std::shared_ptr<PlanePool>& pool,
     if (!pool) return nullptr;
     std::lock_guard lock(pool->mutex);
     auto it = pool->freePlanes.find(key);
-    if (it == pool->freePlanes.end() || it->second.empty()) return nullptr;
+    if (it == pool->freePlanes.end() || it->second.empty()) {
+        diagMisses++;
+        return nullptr;
+    }
     auto entry = it->second.back();
     it->second.pop_back();
     if (key[0] >= 4 && key[0] <= 6) pool->retainedHostBytes -= entry.bytes;
     else pool->retainedBytes -= entry.bytes;
+    diagHits++;
+    diagRetainedBytes -= int64_t(entry.bytes);
     return entry.memory;
 }
 
@@ -126,7 +149,8 @@ std::shared_ptr<kp::Memory> pooledHalfImage(kp::Manager& gpu, int width, int hei
     const std::array<uint64_t, 3> key{1, uint64_t(width), uint64_t(height) * uint64_t(channels)};
     const size_t bytes = size_t(width) * size_t(height) * size_t(channels) * 2;
     if (auto memory = checkout(pool, key)) return wrapPooled(pool, key, bytes, memory);
-    return wrapPooled(pool, key, bytes, gpu.postImage(width, height, channels, kp::Memory::DataTypes::eUnsignedShort));
+    return wrapPooled(pool, key, bytes,
+                      timedCreate([&] { return gpu.postImage(width, height, channels, kp::Memory::DataTypes::eUnsignedShort); }));
 }
 
 std::shared_ptr<kp::Memory> pooledFloatImage(kp::Manager& gpu, int width, int height, int channels) {
@@ -135,7 +159,7 @@ std::shared_ptr<kp::Memory> pooledFloatImage(kp::Manager& gpu, int width, int he
     const size_t bytes = size_t(width) * size_t(height) * size_t(channels) * sizeof(float);
     if (auto memory = checkout(pool, key)) return wrapPooled(pool, key, bytes, memory);
     return wrapPooled(pool, key, bytes,
-                      gpu.postImage(width, height, channels, kp::Memory::DataTypes::eFloat));
+                      timedCreate([&] { return gpu.postImage(width, height, channels, kp::Memory::DataTypes::eFloat); }));
 }
 
 std::shared_ptr<kp::Memory> pooledWordsImage(kp::Manager& gpu, int width, int height) {
@@ -144,7 +168,7 @@ std::shared_ptr<kp::Memory> pooledWordsImage(kp::Manager& gpu, int width, int he
     const size_t bytes = size_t(width) * size_t(height) * sizeof(uint32_t);
     if (auto memory = checkout(pool, key)) return wrapPooled(pool, key, bytes, memory);
     return wrapPooled(pool, key, bytes,
-                      gpu.postImage(width, height, 1, kp::Memory::DataTypes::eUnsignedInt));
+                      timedCreate([&] { return gpu.postImage(width, height, 1, kp::Memory::DataTypes::eUnsignedInt); }));
 }
 
 std::shared_ptr<kp::Memory> pooledTensorWords(kp::Manager& gpu, size_t elements) {
@@ -153,7 +177,7 @@ std::shared_ptr<kp::Memory> pooledTensorWords(kp::Manager& gpu, size_t elements)
     const size_t bytes = elements * sizeof(uint32_t);
     if (auto memory = checkout(pool, key)) return wrapPooled(pool, key, bytes, memory);
     return wrapPooled(pool, key, bytes,
-                      gpu.tensorT<uint32_t>(elements, kp::Memory::MemoryTypes::eStorage));
+                      timedCreate([&] { return gpu.tensorT<uint32_t>(elements, kp::Memory::MemoryTypes::eStorage); }));
 }
 
 std::shared_ptr<kp::Memory> pooledHostWords(kp::Manager& gpu, size_t elements) {
@@ -162,7 +186,7 @@ std::shared_ptr<kp::Memory> pooledHostWords(kp::Manager& gpu, size_t elements) {
     const size_t bytes = elements * sizeof(uint32_t);
     if (auto memory = checkout(pool, key)) return wrapPooled(pool, key, bytes, memory);
     return wrapPooled(pool, key, bytes,
-                      gpu.tensorT<uint32_t>(elements, kp::Memory::MemoryTypes::eHost));
+                      timedCreate([&] { return gpu.tensorT<uint32_t>(elements, kp::Memory::MemoryTypes::eHost); }));
 }
 
 std::shared_ptr<kp::Memory> pooledHostHalfs(kp::Manager& gpu, size_t elements) {
@@ -171,7 +195,7 @@ std::shared_ptr<kp::Memory> pooledHostHalfs(kp::Manager& gpu, size_t elements) {
     const size_t bytes = elements * sizeof(uint16_t);
     if (auto memory = checkout(pool, key)) return wrapPooled(pool, key, bytes, memory);
     return wrapPooled(pool, key, bytes,
-                      gpu.tensorT<uint16_t>(elements, kp::Memory::MemoryTypes::eHost));
+                      timedCreate([&] { return gpu.tensorT<uint16_t>(elements, kp::Memory::MemoryTypes::eHost); }));
 }
 
 std::shared_ptr<kp::Memory> pooledHostFloats(kp::Manager& gpu, size_t elements) {
@@ -180,7 +204,7 @@ std::shared_ptr<kp::Memory> pooledHostFloats(kp::Manager& gpu, size_t elements) 
     const size_t bytes = elements * sizeof(float);
     if (auto memory = checkout(pool, key)) return wrapPooled(pool, key, bytes, memory);
     return wrapPooled(pool, key, bytes,
-                      gpu.tensorT<float>(elements, kp::Memory::MemoryTypes::eHost));
+                      timedCreate([&] { return gpu.tensorT<float>(elements, kp::Memory::MemoryTypes::eHost); }));
 }
 
 std::shared_ptr<kp::Memory> pooledDeviceWords(kp::Manager& gpu, size_t elements) {
@@ -189,7 +213,7 @@ std::shared_ptr<kp::Memory> pooledDeviceWords(kp::Manager& gpu, size_t elements)
     const size_t bytes = elements * sizeof(uint32_t);
     if (auto memory = checkout(pool, key)) return wrapPooled(pool, key, bytes, memory);
     return wrapPooled(pool, key, bytes,
-                      gpu.tensorT<uint32_t>(elements, kp::Memory::MemoryTypes::eDevice));
+                      timedCreate([&] { return gpu.tensorT<uint32_t>(elements, kp::Memory::MemoryTypes::eDevice); }));
 }
 
 std::shared_ptr<kp::Memory> pooledTensorFloats(kp::Manager& gpu, size_t elements) {
@@ -198,6 +222,29 @@ std::shared_ptr<kp::Memory> pooledTensorFloats(kp::Manager& gpu, size_t elements
     const size_t bytes = elements * sizeof(float);
     if (auto memory = checkout(pool, key)) return wrapPooled(pool, key, bytes, memory);
     return wrapPooled(pool, key, bytes,
-                      gpu.tensorT<float>(elements, kp::Memory::MemoryTypes::eStorage));
+                      timedCreate([&] { return gpu.tensorT<float>(elements, kp::Memory::MemoryTypes::eStorage); }));
+}
+
+PoolDiagnostics poolDiagnostics() {
+    PoolDiagnostics d;
+    d.hits = diagHits.load();
+    d.misses = diagMisses.load();
+    d.destroyed = diagDestroyed.load();
+    d.createMs = double(diagCreateNs.load()) / 1e6;
+    const int64_t retained = diagRetainedBytes.load();
+    d.retainedBytes = retained > 0 ? size_t(retained) : 0;
+    return d;
+}
+
+std::string poolDiagnosticsDelta(const PoolDiagnostics& before) {
+    const auto now = poolDiagnostics();
+    char buf[160];
+    std::snprintf(buf, sizeof(buf),
+                  " hits=%llu misses=%llu destroyed=%llu createMs=%.1f retainedMB=%.1f",
+                  (unsigned long long)(now.hits - before.hits),
+                  (unsigned long long)(now.misses - before.misses),
+                  (unsigned long long)(now.destroyed - before.destroyed),
+                  now.createMs - before.createMs, double(now.retainedBytes) / 1048576.0);
+    return buf;
 }
 } // namespace photon::gpu

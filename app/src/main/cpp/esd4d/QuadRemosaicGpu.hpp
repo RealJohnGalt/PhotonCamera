@@ -1,6 +1,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace photon::gpu {
 class ComputeContext;
@@ -21,4 +22,8 @@ bool remosaicQuadGpu(gpu::ComputeContext& context, const uint8_t* src, size_t sr
 
 // Release the burst-scoped tensor cache (call at burst end; see .cpp).
 void releaseRemosaicQuadTensorCache();
+
+// Diagnostic: per-phase wall times accumulated since the last call
+// (reset on read). Empty when no remosaic ran.
+std::string takeRemosaicPhaseSummary();
 } // namespace photon::esd4d

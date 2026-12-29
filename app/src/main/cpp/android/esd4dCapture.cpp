@@ -184,6 +184,7 @@ static jstring mergeImpl(JNIEnv* env, jobject self, jint w, jint h, jint cfa, ji
     if (handleOut) *handleOut = 0;
     try {
         photon::CaptureTimings timing, gpu, alignmentWorker;
+        const auto poolBefore = photon::gpu::poolDiagnostics();
         Capture shot;
         auto& opt = shot.options;
         opt.timings = &timing;
@@ -336,6 +337,9 @@ static jstring mergeImpl(JNIEnv* env, jobject self, jint w, jint h, jint cfa, ji
             if (!gpuStages.empty()) summary += "\n VulkanMergeGpuMs=" + gpuStages;
             const auto worker = alignmentWorker.summary();
             if (!worker.empty()) summary += "\n HalideWorkerOverlapMs=" + worker;
+            summary += "\n PoolDiagMs=" + photon::gpu::poolDiagnosticsDelta(poolBefore);
+            if (auto remPhases = photon::esd4d::takeRemosaicPhaseSummary(); !remPhases.empty())
+                summary += "\n RemosaicPhasesMs=" + remPhases;
             if (fused) {
                 if (handleOut) *handleOut = photon::esd4d::registerFusedResult(std::move(result), summary);
                 return env->NewStringUTF(summary.c_str());
