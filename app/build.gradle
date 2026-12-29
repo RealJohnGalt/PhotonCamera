@@ -7,7 +7,7 @@ def localPropertiesFile = rootProject.file('local.properties')
 if (localPropertiesFile.isFile()) {
     localPropertiesFile.withInputStream { localSigning.load(it) }
 }
-def optimizePostSpirv = providers.gradleProperty("photonOptimizePostSpirv").getOrElse("false").toBoolean()
+def optimizePostSpirv = providers.gradleProperty("photonOptimizePostSpirv").getOrElse("true").toBoolean()
 android {
     dependenciesInfo {
         includeInApk = false
@@ -62,7 +62,7 @@ android {
             }
         }
         compileSdk 36
-        applicationId 'com.particlesdevs.photoncamera.app'
+        applicationId 'com.particlesdevs.photoncamera3'
         minSdkVersion 26
         targetSdkVersion 36
         versionCode versionBuild

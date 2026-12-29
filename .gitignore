@@ -102,3 +102,6 @@ lint/tmp/
 # Python tooling artifacts
 __pycache__/
 .venv/
+
+# key
+key
