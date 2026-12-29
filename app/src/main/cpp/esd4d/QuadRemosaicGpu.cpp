@@ -113,6 +113,7 @@ struct TensorCache {
 struct Session {
     TensorCache tensors;
     std::shared_ptr<kp::Sequence> seqAB;
+    std::shared_ptr<kp::Sequence> seqC;
     int w = 0, h = 0;
 };
 Session sessions[2];
@@ -253,11 +254,17 @@ bool remosaicQuadFinishC(gpu::ComputeContext& context, int slot, int phase,
                 .writeTo(ShaderC::Output(tcache.outT));
         }
         seq2->record<kp::OpMemoryBarrier>(Buffers{tcache.outT}, Access::eShaderWrite, Access::eHostRead,
-                                          Stage::eComputeShader, Stage::eHost)->eval();
-        phaseAccum().evalC += msSince(phaseT0);
+                                          Stage::eComputeShader, Stage::eHost);
+        // Async C: the caller (copy-out) awaits it, so the producer can
+        // stay ahead submitting the next frame's A+B instead of draining
+        // the GPU queue on a synchronous eval here.
+        seq2->evalAsync();
+        phaseAccum().evalC += msSince(phaseT0); // Record+submit; wait charged in copyOut.
+        session.seqC = seq2;
         return true;
     } catch (const std::exception&) {
         sessions[slot].seqAB.reset();
+        sessions[slot].seqC.reset();
         return false;
     }
 }
@@ -265,15 +272,23 @@ bool remosaicQuadFinishC(gpu::ComputeContext& context, int slot, int phase,
 bool remosaicQuadCopyOut(int slot, uint16_t* dst, size_t pixels) {
     if (slot < 0 || slot > 1 || !dst) return false;
     std::shared_ptr<kp::TensorT<uint32_t>> outT;
+    std::shared_ptr<kp::Sequence> seqC;
     {
         std::lock_guard<std::mutex> lock(remosaicMutex());
         outT = sessions[slot].tensors.outT;
+        seqC = sessions[slot].seqC;
+        sessions[slot].seqC.reset();
     }
-    if (!outT) return false;
-    const auto t0 = PhaseClock::now();
+    if (!outT || !seqC) return false;
+    auto t0 = PhaseClock::now();
+    seqC->evalAwait(); // GPU completion of stage C for this frame.
+    const double waitMs = msSince(t0);
+    t0 = PhaseClock::now();
     std::memcpy(dst, outT->data(), pixels * 2);
+    const double copyMs = msSince(t0);
     std::lock_guard<std::mutex> lock(remosaicMutex());
-    phaseAccum().memcpyOut += msSince(t0);
+    phaseAccum().evalC += waitMs;
+    phaseAccum().memcpyOut += copyMs;
     phaseAccum().frames++;
     return true;
 }
