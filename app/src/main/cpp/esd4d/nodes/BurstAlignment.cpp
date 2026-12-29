@@ -1,6 +1,12 @@
 #include "BurstPipeline.hpp"
 #include "normalizeRaw.hpp"
 #include "Alignment.hpp"
+#ifdef __ANDROID__
+#include <android/log.h>
+#define BALOG(...) __android_log_print(ANDROID_LOG_INFO, "ESD4D", __VA_ARGS__)
+#else
+#define BALOG(...)
+#endif
 #ifdef ESD4D_HAS_PRECISE_ALIGNMENT
 #include "alignburst_f16.h" // halide_set_num_threads
 #endif
@@ -45,7 +51,9 @@ BurstAlignment::BurstAlignment(BurstState& state, std::vector<std::size_t> order
     slots_.resize(std::min(order_.size(), std::size_t(std::clamp(state.options.tunables.frameBuffers, 2, 4))));
     freePlanes_.reserve(slots_.size());
     matchedFlags_.assign(order_.size(), 0);
-    if (!preview.repairs.valid() && !motion_) preview.reference = std::move(frames_.front().pixels);
+    // Copy (not move): PackReference runs after StartAlignment and still
+    // needs the front frame's pixels.
+    if (!preview.repairs.valid() && !motion_) preview.reference = frames_.front().pixels;
     worker_ = std::async(std::launch::async, [this, preview = std::move(preview),
                                              repair = std::move(state.repairFrame)]() mutable {
         try {
@@ -66,6 +74,11 @@ void BurstAlignment::stop(std::exception_ptr error) {
         stop_ = true;
     }
     changed_.notify_all();
+    {
+        std::lock_guard lock(matcherReadyMutex_);
+        matcherReady_.store(true, std::memory_order_relaxed);
+    }
+    matcherReadyCv_.notify_all();
 }
 
 BurstAlignment::~BurstAlignment() {
@@ -116,21 +129,41 @@ void BurstAlignment::run(AlignmentPreview preview, FrameRepair repair) {
     using Clock = CaptureTimings::Clock;
     const auto& options = state_.options;
     const auto start = Clock::now();
+    BALOG("alignment workers=%d halideThreads=%d useHalide=%d", options.tunables.alignWorkers,
+          options.tunables.halideThreads, int(state_.useHalide));
 #ifdef ESD4D_HAS_PRECISE_ALIGNMENT
     auto noise = state_.result.appliedNoise;
     noise.s *= options.alignmentNoiseScale;
     noise.o *= options.alignmentNoiseScale;
     std::optional<PreciseAlignment> matcher;
     if (options.tunables.halideThreads > 0) halide_set_num_threads(options.tunables.halideThreads);
-    if (state_.useHalide) matcher.emplace(options, preview.reference, noise);
 #endif
-    const auto pyramid = Clock::now();
-    // Don't first-touch several sensor-sized buffers alongside Vulkan image
-    // allocation. The pyramid's input can feed the first decode immediately.
-    if (!preview.reference.empty() && state_.result.frameCacheHits < slots_.size())
-        freePlanes_.push_back(std::move(preview.reference));
-    else std::vector<std::uint16_t>().swap(preview.reference);
     const bool prefetch = state_.loader && state_.useHalide && options.tunables.prefetchCraw;
+    const bool parallel = !prefetch && !preview.repairs.valid() && order_.size() > 1;
+    Clock::time_point pyramid{};
+    auto constructMatcher = [&]() {
+#ifdef ESD4D_HAS_PRECISE_ALIGNMENT
+        if (state_.useHalide) matcher.emplace(options, preview.reference, noise);
+#endif
+        pyramid = Clock::now();
+        {
+            std::lock_guard lock(matcherReadyMutex_);
+            matcherReady_.store(true, std::memory_order_relaxed);
+        }
+        matcherReadyCv_.notify_all();
+    };
+    auto publishPreviewPlane = [&]() {
+        std::lock_guard lock(mutex_);
+        // Don't first-touch several sensor-sized buffers alongside Vulkan image
+        // allocation. The pyramid's input can feed the first decode immediately.
+        if (!preview.reference.empty() && state_.result.frameCacheHits < slots_.size())
+            freePlanes_.push_back(std::move(preview.reference));
+        else std::vector<std::uint16_t>().swap(preview.reference);
+    };
+    if (!parallel) {
+        constructMatcher();
+        publishPreviewPlane();
+    }
     if (prefetch) {
         prefetch_ = std::async(std::launch::async, [this] {
             try {
@@ -154,7 +187,6 @@ void BurstAlignment::run(AlignmentPreview preview, FrameRepair repair) {
     // tracked per position so delivery stays in schedule order. The
     // preview/repair-future path (VF streaming) and the loader-prefetch
     // path keep the sequential loop below untouched.
-    const bool parallel = !prefetch && !preview.repairs.valid() && order_.size() > 1;
     if (parallel) {
         auto matchLoop = [&]() {
             normalizeRowThreads() = 1;
@@ -175,6 +207,10 @@ void BurstAlignment::run(AlignmentPreview preview, FrameRepair repair) {
                     }
                     const auto match = Clock::now();
                     repairLocal += match - before;
+                    if (!matcherReady_.load(std::memory_order_relaxed)) {
+                        std::unique_lock lock(matcherReadyMutex_);
+                        matcherReadyCv_.wait(lock, [&] { return matcherReady_.load(std::memory_order_relaxed); });
+                    }
 #ifdef ESD4D_HAS_PRECISE_ALIGNMENT
                     if (matcher) slot.warp = matcher->estimate(frame, options, noise);
 #endif
@@ -195,6 +231,10 @@ void BurstAlignment::run(AlignmentPreview preview, FrameRepair repair) {
         const size_t workers = std::clamp<size_t>(size_t(options.tunables.alignWorkers), 1, 4);
         std::vector<std::thread> extra;
         for (size_t w = 1; w < workers; ++w) extra.emplace_back(matchLoop);
+        // Extra workers decode ahead while the coordinator builds the
+        // reference pyramid; publishing afterwards unblocks matching.
+        constructMatcher();
+        publishPreviewPlane();
         matchLoop();
         for (auto& thread : extra) thread.join();
     } else {

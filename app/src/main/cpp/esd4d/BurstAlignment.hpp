@@ -80,6 +80,10 @@ class BurstAlignment {
     // tracked per position (out-of-order finish), not by count.
     std::atomic<size_t> nextClaim_{0};
     std::vector<char> matchedFlags_;
+    // Set once the matcher exists; parallel workers decode ahead of it.
+    std::atomic<bool> matcherReady_{false};
+    std::mutex matcherReadyMutex_;
+    std::condition_variable matcherReadyCv_;
     std::mutex repairMutex_;
 
     void run(AlignmentPreview preview, FrameRepair repair);
