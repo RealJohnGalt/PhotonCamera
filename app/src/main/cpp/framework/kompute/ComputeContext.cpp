@@ -6,6 +6,7 @@
 #include "PipelineCache.hpp"
 #include <kompute/Kompute.hpp>
 #include <array>
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <utility>
@@ -37,7 +38,14 @@ struct PlanePool {
 // shots instead of evicting each other every shot. System RAM only.
 constexpr size_t maxRetainedHostBytes = 64ull * 1024 * 1024;
 
-constexpr size_t maxRetainedBytes = 768ull * 1024 * 1024;
+// Device-plane retention cap, tiered by total RAM (set from Java via
+// ActivityManager totalMem; see setPlanePoolCapForRam below). Default is
+// the small-RAM tier until the setter runs.
+constexpr size_t kRetainedBytesLargeRam = 768ull * 1024 * 1024;
+constexpr size_t kRetainedBytesSmallRam = 64ull * 1024 * 1024;
+constexpr int64_t kLargeRamThresholdBytes = 7ll * 1024 * 1024 * 1024;
+std::atomic<size_t> gMaxRetainedBytes{kRetainedBytesSmallRam};
+size_t maxRetainedBytes() { return gMaxRetainedBytes.load(std::memory_order_relaxed); }
 constexpr size_t maxPerKey = 4;
 
 std::mutex& registryMutex() {
@@ -64,7 +72,7 @@ std::shared_ptr<kp::Memory> wrapPooled(std::shared_ptr<PlanePool> pool,
             std::lock_guard lock(pool->mutex);
             auto& planes = pool->freePlanes[key];
             size_t& retained = host ? pool->retainedHostBytes : pool->retainedBytes;
-            const size_t limit = host ? maxRetainedHostBytes : maxRetainedBytes;
+            const size_t limit = host ? maxRetainedHostBytes : maxRetainedBytes();
             if (retained + bytes <= limit && planes.size() < maxPerKey) {
                 planes.push_back({memory, bytes});
                 retained += bytes;
@@ -145,6 +153,12 @@ std::shared_ptr<ComputeContext> ComputeContext::shared(const std::filesystem::pa
     auto context = std::make_shared<ComputeContext>(directory, priority);
     contexts.emplace(key, context);
     return context;
+}
+
+void setPlanePoolCapForRam(int64_t totalRamBytes) {
+    gMaxRetainedBytes.store(
+            totalRamBytes >= kLargeRamThresholdBytes ? kRetainedBytesLargeRam : kRetainedBytesSmallRam,
+            std::memory_order_relaxed);
 }
 
 std::shared_ptr<kp::Memory> pooledHalfImage(kp::Manager& gpu, int width, int height, int channels) {

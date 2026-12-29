@@ -3,6 +3,7 @@
 //
 
 #pragma once
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 
@@ -35,6 +36,11 @@ class ComputeContext {
     void* perfQueue_ = nullptr;
     void* perfHintFn_ = nullptr;
 };
+
+// Sets the device-plane pool retention cap from total device RAM:
+// >= 7 GiB -> 768 MB, below -> 64 MB. Native default (before any call)
+// is 64 MB. Called once from Java with ActivityManager totalMem.
+void setPlanePoolCapForRam(int64_t totalRamBytes);
 
 // Scratch-plane factories backed by a bounded per-context pool (see
 // ComputeContext.cpp). Planes are returned to the pool on release instead

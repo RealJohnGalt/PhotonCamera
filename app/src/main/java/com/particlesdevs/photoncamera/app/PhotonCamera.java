@@ -240,6 +240,7 @@ public class PhotonCamera extends Application {
         initModules();
     }
     private static native int prepareVulkanPipelines(String cacheDirectory);
+    private static native void nativeSetPlanePoolCap(long totalRamBytes);
     private static native void preparePlanePool(String cacheDirectory, int width, int height, int cfa);
     private static native boolean prepareBurstKernelNet(int rawWidth, int rawHeight, int cfa);
     private final CompletableFuture<Boolean> vulkanPipelinesReady = new CompletableFuture<>();
@@ -295,6 +296,23 @@ public class PhotonCamera extends Application {
             boolean ready = false;
             try {
                 System.loadLibrary("ncnnMl");
+                // PlanePool retention tier from total RAM (<7 GiB -> 64MB,
+                // else 768MB). Native default is 64MB if this fails.
+                try {
+                    android.app.ActivityManager am =
+                            (android.app.ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+                    android.app.ActivityManager.MemoryInfo mi =
+                            new android.app.ActivityManager.MemoryInfo();
+                    if (am != null) {
+                        am.getMemoryInfo(mi);
+                        nativeSetPlanePoolCap(mi.totalMem);
+                        long capMb = mi.totalMem >= 7L * 1024 * 1024 * 1024 ? 768 : 64;
+                        Log.d("PhotonCamera", "PlanePool cap: totalMem=" + mi.totalMem
+                                + " bytes, retention=" + capMb + "MB");
+                    }
+                } catch (Throwable t) {
+                    Log.w("PhotonCamera", "PlanePool cap detection failed, keeping 64MB default", t);
+                }
                 long start = System.nanoTime();
                 int prepared = prepareVulkanPipelines(getCacheDir().getAbsolutePath());
                 Log.d("PhotonCamera", "Prepared " + prepared + " Vulkan merge/post pipelines in "

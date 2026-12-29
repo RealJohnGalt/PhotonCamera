@@ -38,6 +38,11 @@ extern "C" JNIEXPORT void JNICALL Java_com_particlesdevs_photoncamera_app_Photon
     }
 }
 
+extern "C" JNIEXPORT void JNICALL Java_com_particlesdevs_photoncamera_app_PhotonCamera_nativeSetPlanePoolCap(
+    JNIEnv* env, jclass, jlong totalRamBytes) {
+    photon::gpu::setPlanePoolCapForRam(static_cast<int64_t>(totalRamBytes));
+}
+
 extern "C" JNIEXPORT jint JNICALL Java_com_particlesdevs_photoncamera_ui_camera_views_viewfinder_GLPreview_nativeSetDataSpace(
     JNIEnv* env, jclass, jobject surface, jint dataspace) {
     if (!surface) return -1;
