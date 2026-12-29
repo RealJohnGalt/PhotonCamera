@@ -7,7 +7,7 @@ import argparse
 import re
 import subprocess
 from pathlib import Path
-from image_bindings import binding_list, image_resource
+from image_bindings import packed_fetch, binding_list, image_resource
 from shader_includes import expand, write_if_changed
 
 TYPES = {
@@ -152,6 +152,7 @@ uint packRGBA1010102(vec4 v) {
         unorm = (args.unorm_output and key == output) or key in args.unorm
         unorm10 = key in args.unorm10 or (args.unorm10_output and key == output)
         fmt = ('rgba32f' if key in args.float_image else 'rgba10' if unorm10 else 'rgba8' if unorm else 'r32f' if key in args.r32f else
+               'packed4' if key in args.packed4 else 'packed2' if key in args.packed2 else
                'r16f' if key in args.scalar else 'rg16f' if key in args.rg16f else 'rgba16f')
         writable = key == output or key in images
         cpp.append(f'    static constexpr ImageBinding<{shader}, {i}, Format::{fmt}, {str(writable).lower()}> {key}{{}};')
@@ -173,7 +174,16 @@ uint packRGBA1010102(vec4 v) {
         else:
             gl.append(f'const int {key} = {i};')
             value = f'texelFetch({name}, p, 0)'
-            if fmt == 'rgba8':
+            if fmt == 'packed4':
+                value = packed_fetch(name)
+                # Aligned vector loads can bypass the single-sample accessor.
+                gl.append(f'vec4 block_{key}(ivec2 q) {{ return texelFetch({name}, q, 0); }}')
+            elif fmt == 'packed2':
+                # postFetch clamps p in logical coordinates before selecting the RG/BA pair.
+                gl.append(f'vec4 pair_{key}(ivec2 p) {{ vec4 v = texelFetch({name}, ivec2(p.x >> 1, p.y), 0); '
+                          'return vec4((p.x & 1) == 0 ? v.rg : v.ba, 0, 1); }')
+                value = f'pair_{key}(p)'
+            elif fmt == 'rgba8':
                 value = f'unpackUnorm4x8({value}.r)'
             elif fmt == 'rgba10':
                 value = f'unpackRGBA1010102({value}.r)'
@@ -222,7 +232,7 @@ if __name__ == '__main__':
         parser.add_argument(key, type=Path)
     parser.add_argument('name')
     parser.add_argument('compiler')
-    for key in ('define','scalar','rg16f','unorm','gather-sampler','linear-sampler'):
+    for key in ('define','scalar','rg16f','packed4','packed2','unorm','gather-sampler','linear-sampler'):
         parser.add_argument('--'+key, action='append', default=[])
     parser.add_argument('--float-image', action='append', default=[])
     parser.add_argument('--r32f', action='append', default=[])

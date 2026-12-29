@@ -68,6 +68,10 @@ struct PostState {
     // 1x1 chroma/presence plane from Bayer2Float (DeconvolutionSharpening
     // clip level). Empty when Bayer2Float did not publish one.
     Rgba chromaPlane{};
+    // Max 1/whitePoint over channels, published by Bayer2Float's
+    // constrained highlight path (kept for upstream parity; production
+    // clip derivation is in-shader from whitePoint + chromaPlane).
+    float rawClipLevel = 1.f;
     float sharpenScale = 1.f;
     float adaptiveWhitePoint = 1;
 

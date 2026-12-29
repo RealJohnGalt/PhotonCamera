@@ -546,7 +546,7 @@ int main(int argc, char** argv) try {
     checkFinite(renderLinear(context, image, cfa, s));
     s.demosaicing = Demosaicing::quad;
     checkFinite(renderMergedLinear(context, image, raw, sensor, s));
-    // Exercise the clipped-cell mask, row readback and highlight shader.
+    // Exercise the highlight switch through white balance and AMaZE.
     s.demosaicing = Demosaicing::amaze;
     s.denoise = false;
     s.whitePoint = {.35f, 1.f, .8f};
@@ -555,7 +555,7 @@ int main(int argc, char** argv) try {
     checkFinite(repaired);
     sensor.hlInpaintOpposed = false;
     require(repaired != renderMergedLinear(context, image, raw, sensor, s),
-            "opposed highlight switch had no effect");
+            "Bayer highlight switch had no effect");
     PostPipelineSettings options;
     require(options.linearSettings().demosaicing == Demosaicing::tca3fast, "default Bayer demosaicing");
     options.linear.noiseS = .0001f;

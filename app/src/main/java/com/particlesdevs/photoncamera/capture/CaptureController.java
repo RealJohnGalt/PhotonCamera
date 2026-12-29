@@ -1765,7 +1765,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             mTextureView.setRawHwTone(t.toneModel, t.saturation, t.contrast, t.shadows,
                     t.baseContrast, t.highlightRange, t.tonemapX1, t.tonemapX2, t.tonemapX3,
                     t.saturationRed, t.toneMix);
-            mTextureView.setRawHwHighlightInpaint(t.hlInpaintOpposed ? 0.987f * t.hlClip : 0f);
+            // Stills now recover clipped Bayer highlights with the
+            // Constrained path (all BayerMethods), which replaced Opposed
+            // inpainting there. Retire VF opposed inpainting to match
+            // (quad VF uses its own vfquad path, unaffected).
+            mTextureView.setRawHwHighlightInpaint(0f);
             // LLF Tier-B: identity tunables skip the pyramid entirely.
             // Cache the generated LUT (12k exp evaluations) across the 1Hz
             // tone pushes; regenerate only when the tunables change.

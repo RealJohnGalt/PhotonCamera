@@ -17,7 +17,11 @@
 #include <stdexcept>
 
 namespace photon::post {
-enum class Format { r32f, r16f, rgba16f, rgba32f, rgba8, r32ui, rg16f, words, rgba10 };
+enum class Format { r32f, r16f, rgba16f, rgba32f, rgba8, r32ui, rg16f, words, rgba10, packed4, packed2 };
+
+// Four scalar or two vec2 samples per RGBA texel. Only storage and writes use texel coordinates.
+constexpr Size packedPairExtent(Size pixels) { return {(pixels.x + 1) / 2, pixels.y}; }
+constexpr Size packedExtent(Size pixels) { return {(pixels.x + 3) / 4, pixels.y}; }
 
 template <Format F> struct Plane {
     std::shared_ptr<std::conditional_t<F == Format::words, kp::Tensor, kp::Image>> memory;
@@ -41,7 +45,11 @@ template <class Shader, unsigned Slot, Format F, bool Writable> struct ImageBind
     static constexpr bool writable = Writable;
     using Owner = Shader;
     static constexpr unsigned slot = Slot;
-    BoundImage<ImageBinding> operator()(const Plane<F>& image) const { return {image.memory, image.size}; }
+    BoundImage<ImageBinding> operator()(const Plane<F>& image) const {
+        if constexpr (F == Format::packed4 && Writable) return {image.memory, packedExtent(image.size)};
+        if constexpr (F == Format::packed2 && Writable) return {image.memory, packedPairExtent(image.size)};
+        return {image.memory, image.size};
+    }
 };
 
 template <class Shader, unsigned Slot> struct LinearSamplerBinding {
