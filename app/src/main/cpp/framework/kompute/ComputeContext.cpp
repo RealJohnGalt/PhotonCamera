@@ -88,11 +88,19 @@ std::shared_ptr<kp::Memory> checkout(const std::shared_ptr<PlanePool>& pool,
 } // namespace
 
 ComputeContext::ComputeContext(const std::filesystem::path &directory, QueuePriority priority)
-    : manager_(std::make_unique<kp::Manager>(0, std::vector<uint32_t>{}, std::vector<std::string>{},
+    : manager_(std::make_unique<kp::Manager>(0, std::vector<uint32_t>{},
+                                             std::vector<std::string>{"VK_QCOM_queue_perf_hint"},
                                              priority == QueuePriority::background)) {
     initializePipelineCache(*manager_, directory);
     std::lock_guard lock(registryMutex());
     registry()[manager_.get()] = std::make_shared<PlanePool>();
+    if (manager_->supportsQueuePerfHint()) {
+        if (auto queue = manager_->computeQueue()) {
+            perfQueue_ = reinterpret_cast<void*>(static_cast<VkQueue>(queue));
+            perfHintFn_ = reinterpret_cast<void*>(
+                manager_->timestampDevice().getProcAddr("vkQueueSetPerfHintQCOM"));
+        }
+    }
 }
 
 ComputeContext::~ComputeContext() {
@@ -102,6 +110,24 @@ ComputeContext::~ComputeContext() {
     registry().erase(manager_.get());
 }
 kp::Manager& ComputeContext::device() const { return *manager_; }
+
+namespace {
+// VK_QCOM_queue_perf_hint mirror (bundled headers predate extension 303).
+struct PerfHintInfoMirror {
+    VkStructureType sType;
+    const void* pNext;
+    uint32_t type;
+    uint32_t scale;
+};
+using QueueSetPerfHintFn = VkResult (VKAPI_PTR *)(VkQueue, const PerfHintInfoMirror*);
+} // namespace
+
+void ComputeContext::setPerfHintMax(bool maxClocks) {
+    if (!perfHintFn_ || !perfQueue_) return;
+    const PerfHintInfoMirror info{static_cast<VkStructureType>(1000302000), nullptr,
+                                  maxClocks ? 2u : 0u, 0};
+    reinterpret_cast<QueueSetPerfHintFn>(perfHintFn_)(static_cast<VkQueue>(perfQueue_), &info);
+}
 
 std::shared_ptr<ComputeContext> ComputeContext::shared(const std::filesystem::path& directory,
                                                        QueuePriority priority) {

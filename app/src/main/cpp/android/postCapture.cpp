@@ -194,6 +194,7 @@ SdrImage readTexture(JNIEnv* env, jobject assets, jbyteArray filename) {
 static void render(
     JNIEnv *env, jobject self, jobject raw, jobject kernels, jobject assets, jbyteArray watermark, jbyteArray lut, jobject output,
     jbyteArray dng = nullptr, jobject archive = nullptr, jlong fusedHandle = 0) {
+    std::shared_ptr<photon::gpu::ComputeContext> perfCtx;
     try {
         Shot shot{env, self, env->GetObjectClass(self)};
         Size size{shot.integer("width"), shot.integer("height")};
@@ -310,6 +311,8 @@ static void render(
         p.gpuTimings = &gpu;
         wall.mark("metadataAndAssets");
         auto ctx = ComputeContext::shared(cache, ComputeContext::QueuePriority::normal);
+        perfCtx = ctx;
+        perfCtx->setPerfHintMax(true);
         wall.mark("createContext");
         SdrImage gain{};
         auto readback = renderPostReadback(*ctx, size, input, bytes / 2, p, shot.flag("hdr") ? &gain : nullptr, gainScale);
@@ -335,10 +338,13 @@ static void render(
                             jboolean(frame->tenBit()), jboolean(p.tone.displayP3));
         check(env);
         frame.release();
+        if (perfCtx) perfCtx->setPerfHintMax(false);
     } catch (const std::exception &e) {
+        if (perfCtx) perfCtx->setPerfHintMax(false);
         if (!env->ExceptionCheck())
             env->ThrowNew(env->FindClass((dng || archive) ? "java/io/IOException" : "java/lang/IllegalStateException"), e.what());
     } catch (...) {
+        if (perfCtx) perfCtx->setPerfHintMax(false);
         if (!env->ExceptionCheck())
             env->ThrowNew(env->FindClass((dng || archive) ? "java/io/IOException" : "java/lang/IllegalStateException"), "Unknown native postprocessing failure");
     }

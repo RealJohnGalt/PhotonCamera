@@ -182,6 +182,7 @@ static jstring mergeImpl(JNIEnv* env, jobject self, jint w, jint h, jint cfa, ji
                          jdouble s, jdouble o, jboolean binned, jdoubleArray tunables, jstring cache,
                          jobject assets, jobject replay, bool fused, bool skipHost, long* handleOut) {
     if (handleOut) *handleOut = 0;
+    std::shared_ptr<photon::gpu::ComputeContext> perfCtx;
     try {
         photon::CaptureTimings timing, gpu, alignmentWorker;
         Capture shot;
@@ -209,6 +210,8 @@ static jstring mergeImpl(JNIEnv* env, jobject self, jint w, jint h, jint cfa, ji
             opt.motion = makeFlowNetMotion(opt.sensor, AAssetManager_fromJava(env, assets));
 #endif
         auto ctx = photon::gpu::ComputeContext::shared(opt.pipelineCacheDirectory);
+        perfCtx = ctx;
+        perfCtx->setPerfHintMax(true);
         checkMergeLimits(*ctx, geometry, opt.tunables.mergeType != MergeType::current);
         auto cls = env->GetObjectClass(self);
         auto method = [&](const char* name, const char* signature) {
@@ -351,6 +354,7 @@ static jstring mergeImpl(JNIEnv* env, jobject self, jint w, jint h, jint cfa, ji
             return env->NewStringUTF(summary.c_str());
         }
     } catch (const std::exception& e) {
+        if (perfCtx) perfCtx->setPerfHintMax(false);
         report(env, e);
         return nullptr;
     }

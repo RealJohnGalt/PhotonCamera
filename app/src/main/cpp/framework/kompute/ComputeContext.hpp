@@ -17,6 +17,12 @@ class ComputeContext {
     ~ComputeContext();
     kp::Manager& device() const;
 
+    // VK_QCOM_queue_perf_hint on the compute queue when the driver offers
+    // it: true pins the queue's clock floor at maximum, false restores the
+    // governor. No-op on unsupported devices. Capture-scoped; callers set
+    // it before merge/post and clear it when the capture finishes.
+    void setPerfHintMax(bool maxClocks);
+
     // Process-lifetime shared context for a (cache directory, priority) pair.
     // Kompute tracks tensors/algorithms/sequences by weak_ptr, so planes
     // still free by refcount at shot end; only the device, queue pools and
@@ -25,6 +31,9 @@ class ComputeContext {
                                                   QueuePriority priority = QueuePriority::normal);
   private:
     std::unique_ptr<kp::Manager> manager_;
+    // Type-erased queue handle + vkQueueSetPerfHintQCOM entry point.
+    void* perfQueue_ = nullptr;
+    void* perfHintFn_ = nullptr;
 };
 
 // Scratch-plane factories backed by a bounded per-context pool (see

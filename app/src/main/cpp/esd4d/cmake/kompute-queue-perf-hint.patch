@@ -1,0 +1,73 @@
+--- a/src/include/kompute/Manager.hpp
++++ b/src/include/kompute/Manager.hpp
+@@ -547,6 +547,10 @@
+     vk::PhysicalDeviceProperties getDeviceProperties() const;
+ 
+     vk::Device timestampDevice() const { return *mDevice; }
++    bool supportsQueuePerfHint() const { return mQueuePerfHint; }
++    vk::Queue computeQueue() const {
++        return mComputeQueues.empty() ? vk::Queue() : *mComputeQueues.front();
++    }
+     uint32_t timestampValidBits(uint32_t queue) const {
+         return mPhysicalDevice->getQueueFamilyProperties().at(mComputeQueueFamilyIndices.at(queue)).timestampValidBits;
+     }
+@@ -583,6 +587,7 @@
+ 
+   private:
+     bool mHalfImages = false;
++    bool mQueuePerfHint = false;
+     // -------------- OPTIONALLY OWNED RESOURCES
+     std::shared_ptr<vk::Instance> mInstance = nullptr;
+     bool mFreeInstance = false;
+--- a/src/Manager.cpp
++++ b/src/Manager.cpp
+@@ -477,6 +477,29 @@
+                      fmt::join(validExtensions, ", "));
+     }
+ 
++    // Optional VK_QCOM_queue_perf_hint: mirror structs because bundled
++    // headers predate extension 303. Query support before device creation.
++    struct QueuePerfHintFeaturesMirror {
++        VkStructureType sType;
++        void* pNext;
++        VkBool32 queuePerfHint;
++    };
++    QueuePerfHintFeaturesMirror perfHintFeatures{
++        static_cast<VkStructureType>(1000302001), nullptr, VK_FALSE};
++    bool wantQueuePerfHint = false;
++    for (const char* ext : validExtensions)
++        wantQueuePerfHint |= std::string(ext) == "VK_QCOM_queue_perf_hint";
++    if (wantQueuePerfHint) {
++        auto getFeatures2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2KHR>(
++            mInstance->getProcAddr("vkGetPhysicalDeviceFeatures2KHR"));
++        if (getFeatures2) {
++            VkPhysicalDeviceFeatures2KHR query{
++                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2_KHR, &perfHintFeatures, {}};
++            getFeatures2(physicalDevice, &query);
++            mQueuePerfHint = perfHintFeatures.queuePerfHint == VK_TRUE;
++        }
++    }
++
+     // Priority is system-wide. Only request LOW when this queue family reports support.
+     VkDeviceQueueGlobalPriorityCreateInfoKHR priority{
+         VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR, nullptr,
+@@ -536,3 +560,19 @@
++    // Enable the perf-hint feature through a features2 chain when supported.
++    // The retry below only drops the queue-priority pNext, so the chain and
++    // the extension count stay valid across it. Core features mirror the
++    // pEnabledFeatures setup above so either patch state behaves the same.
++    VkPhysicalDeviceFeatures2KHR perfHintChain{
++        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2_KHR, nullptr, {}};
++    if (mQueuePerfHint) {
++        vk::PhysicalDeviceFeatures enabledFeatures{};
++        if (mHalfImages && physicalDevice.getFeatures().shaderStorageImageExtendedFormats)
++            enabledFeatures.shaderStorageImageExtendedFormats = VK_TRUE;
++        perfHintFeatures.queuePerfHint = VK_TRUE;
++        perfHintChain.pNext = &perfHintFeatures;
++        perfHintChain.features = *reinterpret_cast<VkPhysicalDeviceFeatures*>(&enabledFeatures);
++        deviceCreateInfo.pNext = &perfHintChain;
++        deviceCreateInfo.pEnabledFeatures = nullptr;
++    }
+     this->mDevice = std::make_shared<vk::Device>();
+     auto result = physicalDevice.createDevice(&deviceCreateInfo, nullptr, this->mDevice.get());
+     if (result != vk::Result::eSuccess && deviceQueueCreateInfos.front().pNext == &priority) {
