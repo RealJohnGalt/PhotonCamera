@@ -44,7 +44,7 @@ import com.bumptech.glide.request.transition.Transition;
 import com.bumptech.glide.signature.ObjectKey;
 import com.davemorrissey.labs.subscaleview.ImageSource;
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView;
-import com.davemorrissey.labs.subscaleview.decoder.SkiaPooledImageRegionDecoder;
+import com.particlesdevs.photoncamera.gallery.helper.PooledRegionDecoder;
 import com.particlesdevs.photoncamera.gallery.compare.SSIVListener;
 import com.particlesdevs.photoncamera.R;
 import com.particlesdevs.photoncamera.gallery.helper.GalleryExecutors;
@@ -638,7 +638,7 @@ public class ImageAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
         } else if (wideGamut[position]) {
             view.setRegionDecoderFactory(() -> new P3TiledRegionDecoder(false));
         } else {
-            view.setRegionDecoderClass(SkiaPooledImageRegionDecoder.class);
+            view.setRegionDecoderFactory(PooledRegionDecoder::new);
         }
     }
 
