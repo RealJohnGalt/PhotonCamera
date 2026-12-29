@@ -90,7 +90,12 @@ int main(int argc, char** argv) try {
         std::cout << "post_context_ms=" << Milliseconds(ready - start).count()
                   << " post_render_ms=" << Milliseconds(done - ready).count()
                   << " post_total_ms=" << Milliseconds(done - start).count() << '\n';
-        pixels = mode == "gainmap" ? std::move(gain.pixels) : std::move(base.pixels);
+        if (mode == "gainmap") {
+            const size_t n = size_t(gain.size.x) * gain.size.y;
+            pixels.assign(gain.data(), gain.data() + n);
+        } else {
+            pixels = std::move(base.pixels);
+        }
     } else {
         auto checkpoint = settings.linearSettings();
         checkpoint.blackLevels.enable = false;

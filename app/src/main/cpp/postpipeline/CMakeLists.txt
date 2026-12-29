@@ -238,6 +238,8 @@ post_fragment(gather_rgba8 "${histogram_gather}" --compute 16 8 --define PIXEL_B
 post_fragment(gather_r16f "${histogram_gather}" --compute 16 8 --define PIXEL_BITS=16 --scalar InputBuffer)
 post_fragment(scene_luma "${post_shader_dir}/ultrahdr/sceneluma.glsl" --large --zero-border InputBuffer --scalar Output)
 post_fragment(hdr_gainmap "${post_shader_dir}/ultrahdr/gainmap.glsl" --scalar LBuffer --unorm InputBuffer --unorm-output)
+post_fragment(gainmap_peak "${post_shader_dir}/ultrahdr/gainmap_peak.glsl" --compute 16 8 --unorm InputBuffer)
+post_fragment(gainmap_remap "${post_shader_dir}/ultrahdr/gainmap_remap.glsl" --compute 16 8 --unorm InputBuffer --unorm OutputImage)
 # Visit exactly the shader types whose modules are embedded below.
 set(post_catalog_includes "")
 foreach(header IN LISTS headers)

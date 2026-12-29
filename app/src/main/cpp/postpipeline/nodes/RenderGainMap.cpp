@@ -4,6 +4,8 @@
 
 #include "postpipeline/PostGraph.hpp"
 #include "Histogram.hpp"
+#include "gainmap_peak.hpp"
+#include "gainmap_remap.hpp"
 #include "hdr_gainmap.hpp"
 #include <algorithm>
 #include <cmath>
@@ -60,7 +62,31 @@ void RenderGainMap::run(PostState& s) {
             : std::array<float, 3>{0.2126f, 0.7152f, 0.0722f});
     const auto output = s.sdr(base.size);
     program.bindInputs(hdr_gainmap::InputBuffer(base), hdr_gainmap::LBuffer(s.sceneLuma)).writeTo(output);
-    output_ = {base.size, s.readbackSdr(output, false)->vector()};
+    // Peak + LUT remap stay on GPU (identical math to the former CPU
+    // passes in NativeFrame::normalizeGain); pixels reach the encoder
+    // through the readback tensor without a host copy.
+    auto peakTensor = s.gpu.tensorT(std::vector<uint32_t>{0});
+    s.upload({peakTensor});
+    s.passes.useProgram<shaders::gainmap_peak>(output.size)
+        .bindInputs(shaders::gainmap_peak::InputBuffer(output))
+        .writeTo(shaders::gainmap_peak::Peak({peakTensor, {1, 1}}));
+    s.download({peakTensor});
+    const float peak = float(peakTensor->data()[0]);
+    const float boost = std::max(1e-3f, (peak / 255.f) * scale_);
+    const float peakGainMax = boost + std::max(1e-3f, boost * .02f);
+    std::vector<uint32_t> lut(256);
+    for (unsigned i = 0; i < lut.size(); ++i) {
+        const float v = std::clamp(((float(i) / 255.f) * scale_) / peakGainMax, 0.f, 1.f);
+        const auto gray = uint32_t(std::lround(v * 255.f));
+        lut[i] = 0xff000000u | gray * 0x010101u;
+    }
+    auto lutTensor = s.gpu.tensorT(lut);
+    s.upload({lutTensor});
+    s.passes.useProgram<shaders::gainmap_remap>(output.size)
+        .bindInputs(shaders::gainmap_remap::InputBuffer(output),
+                    shaders::gainmap_remap::Lut({lutTensor, {256, 1}}))
+        .writeTo(shaders::gainmap_remap::OutputImage(output));
+    output_ = {output.size, {}, s.readbackSdr(output, false), peakGainMax};
 }
 
 PHOTON_NODE(RenderGainMap, (float, SdrImage&, bool, bool));

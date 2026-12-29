@@ -64,6 +64,12 @@ struct RgbaImage {
 struct SdrImage {
     Size size;
     std::vector<std::uint32_t> pixels;
+    // GPU-readback storage when pixels were not materialized on host
+    // (gain map path); data()/empty() abstract over the two.
+    std::shared_ptr<kp::Memory> tensor;
+    float gainMax = 0;
+    const std::uint32_t* data() const;
+    bool empty() const;
 };
 
 struct DisplaySettings {

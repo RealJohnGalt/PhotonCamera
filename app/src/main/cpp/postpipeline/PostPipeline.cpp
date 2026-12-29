@@ -206,5 +206,15 @@ PostGraph buildDefaultPipeline(const LinearStages* linear, const CaptureStages* 
     return nodes;
 }
 
+const std::uint32_t* SdrImage::data() const {
+    return tensor ? const_cast<kp::TensorT<std::uint32_t>*>(static_cast<const kp::TensorT<std::uint32_t>*>(tensor.get()))->data()
+                  : pixels.data();
+}
+
+bool SdrImage::empty() const {
+    return tensor ? const_cast<kp::TensorT<std::uint32_t>*>(static_cast<const kp::TensorT<std::uint32_t>*>(tensor.get()))->size() == 0
+                  : pixels.empty();
+}
+
 } // namespace photon::post
 #endif // PHOTON_DISCOVER_TUNABLES

@@ -184,9 +184,13 @@ void NativeFrame::writeBase(int fd, int quality, const std::vector<uint8_t>& app
 
 void NativeFrame::normalizeGain() {
     if (gainMax > 0) return;
-    if (gain.pixels.empty()) throw std::runtime_error("Missing Ultra HDR gain map");
+    if (gain.empty()) throw std::runtime_error("Missing Ultra HDR gain map");
+    // The gain path normally arrives GPU-remapped with gainMax preset;
+    // this CPU pass remains for producers that hand over raw pixels.
+    auto* words = const_cast<uint32_t*>(gain.data());
+    const size_t count = size_t(gain.size.x) * gain.size.y;
     unsigned peak = 0;
-    for (auto pixel : gain.pixels) peak = std::max(peak, pixel & 255u);
+    for (size_t i = 0; i < count; ++i) peak = std::max(peak, words[i] & 255u);
     // Scale the red channel into the declared log2 boost range.
     const float boost = std::max(1e-3f, (float(peak) / 255.f) * gainScale);
     gainMax = boost + std::max(1e-3f, boost * .02f);
@@ -196,7 +200,7 @@ void NativeFrame::normalizeGain() {
         const auto gray = uint32_t(std::lround(v * 255.f));
         lut[i] = 0xff000000u | gray * 0x010101u;
     }
-    for (auto& pixel : gain.pixels) pixel = lut[pixel & 255u];
+    for (size_t i = 0; i < count; ++i) words[i] = lut[words[i] & 255u];
 }
 } // namespace photon::android
 
@@ -242,7 +246,7 @@ Java_com_particlesdevs_photoncamera_processing_encoder_NativeFrame_writeHdr(JNIE
             return encodeBytes(frame.base.size, frame.base8(), quality);
         });
         frame.normalizeGain();
-        auto gain = encodeBytes(frame.gain.size, frame.gain.pixels.data(), quality);
+        auto gain = encodeBytes(frame.gain.size, frame.gain.data(), quality);
         auto primary = primaryJob.get();
         size_t pos = 2;
         while (pos + 4 <= primary.size() && primary[pos] == 0xff) {
@@ -292,9 +296,9 @@ Java_com_particlesdevs_photoncamera_processing_encoder_NativeFrame_writeHdr(JNIE
 extern "C" JNIEXPORT jobject JNICALL
 Java_com_particlesdevs_photoncamera_processing_encoder_NativeFrame_pixels(JNIEnv* env, jclass, jlong handle, jboolean gain) {
     auto& frame = *reinterpret_cast<NativeFrame*>(handle);
-    if (gain && frame.gain.pixels.empty()) return nullptr;
+    if (gain && frame.gain.empty()) return nullptr;
     auto size = gain ? frame.gain.size : frame.base.size;
-    return env->NewDirectByteBuffer(const_cast<uint32_t*>(gain ? frame.gain.pixels.data() : frame.base.pixels.get()),
+    return env->NewDirectByteBuffer(const_cast<uint32_t*>(gain ? frame.gain.data() : frame.base.pixels.get()),
                                     jlong(size.x) * size.y * 4);
 }
 
@@ -347,7 +351,7 @@ Java_com_particlesdevs_photoncamera_processing_encoder_NativeFrame_writePixels(J
                                                                                jint fd, jboolean gain) {
     const auto& frame = *reinterpret_cast<NativeFrame*>(handle);
     const auto size = gain ? frame.gain.size : frame.base.size;
-    const auto* pixels = gain ? frame.gain.pixels.data() : frame.base.pixels.get();
+    const auto* pixels = gain ? frame.gain.data() : frame.base.pixels.get();
     if (!pixels || size.x <= 0 || size.y <= 0) {
         env->ThrowNew(env->FindClass("java/io/IOException"), "Missing render pixels");
         return;

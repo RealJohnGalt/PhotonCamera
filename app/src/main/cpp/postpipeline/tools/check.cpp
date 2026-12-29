@@ -311,7 +311,7 @@ void checkPostLifetimes(photon::gpu::ComputeContext& context) {
     SdrImage gain;
     auto hdr = renderPostPipeline(context, size, raw, shot, &gain);
     require(hdr.size.x == oriented.x && hdr.size.y == oriented.y && hdr.pixels == base &&
-            gain.pixels.size() == raw.size(), "HDR quantization replaced the 10-bit output");
+            size_t(gain.size.x) * gain.size.y == raw.size(), "HDR quantization replaced the 10-bit output");
 }
 
 void checkLocalLaplacian(photon::gpu::ComputeContext& context) {
@@ -528,10 +528,12 @@ int main(int argc, char** argv) try {
         if (tone == Graph::TonePipeline::curve)
             require(result.pixels == renderPostPipeline(context, image, raw, options).pixels,
                     "Reusing the HDR base changed the SDR output");
-        require(gain.pixels.size() == raw.size(), "HDR gain size");
-        for (auto px : gain.pixels)
+        require(size_t(gain.size.x) * gain.size.y == raw.size(), "HDR gain size");
+        for (size_t gi = 0, gn = size_t(gain.size.x) * gain.size.y; gi < gn; ++gi) {
+            const auto px = gain.data()[gi];
             require((px >> 24) == 255 && (px & 255) == ((px >> 8) & 255) && (px & 255) == ((px >> 16) & 255),
                     "HDR gain channels");
+        }
         require(result.size.x == image.y && result.size.y == image.x, "rotated output size");
         require(result.pixels.size() == raw.size(), "RGBA8 byte count");
         for (int y = 0; y < result.size.y; ++y)

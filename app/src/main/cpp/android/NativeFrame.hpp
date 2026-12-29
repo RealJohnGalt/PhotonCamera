@@ -13,7 +13,9 @@ struct NativeFrame {
 
     NativeFrame(std::shared_ptr<gpu::ComputeContext> ctx, post::SdrReadback pixels,
                post::SdrImage gainMap, float scale)
-        : context(std::move(ctx)), base(std::move(pixels)), gain(std::move(gainMap)), gainScale(scale) {}
+        : context(std::move(ctx)), base(std::move(pixels)), gain(std::move(gainMap)), gainScale(scale) {
+        if (gain.gainMax > 0) gainMax = gain.gainMax;
+    }
     void writeBase(int fd, int quality, const std::vector<uint8_t>& app1) const;
     void normalizeGain();
     bool tenBit() const { return base.tenBit; }
