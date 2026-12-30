@@ -14,7 +14,9 @@ import com.particlesdevs.photoncamera.util.Log;
 
 import java.lang.reflect.Type;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Stores and applies user-defined {@link VendorTagUtils.TunableKey}s per physical sensor.
@@ -143,6 +145,79 @@ public class TunableKeyManager {
     }
 
     /**
+     * Vendor tags that declare an active recording state to the HAL (for
+     * example OPlus EISv3's record-state gate). Sending them during idle video
+     * preview when no recorder surface is attached wedges or crashes CamX on
+     * OnePlus devices; skipping them while not recording keeps existing JSON
+     * configs untouched and applies them as soon as recording starts.
+     */
+    public static boolean isRecordOnlyVideoKey(VendorTagUtils.TunableKey key) {
+        if (key == null || key.name == null) return false;
+        return "com.oplus.eis.record.state".equals(key.name)
+                || "com.oplus.custom.video.endofstream".equals(key.name);
+    }
+
+    /**
+     * Vendor tag that makes OPlus ChiX switch from the 10-bit Dolby/HLG video
+     * pipeline to an 8-bit-only EISv2 pipeline, failing stream format
+     * negotiation (-38) and crashing CamX during RepeatingRequestEnd when a
+     * 10-bit HDR surface is configured.
+     */
+    public static boolean isIncompatibleWithHdrTenBitVideo(VendorTagUtils.TunableKey key) {
+        if (key == null || key.name == null) return false;
+        if (!"com.oplus.is.sdk.camera.package".equals(key.name)) return false;
+        return key.value != null && !"0".equals(key.value.trim());
+    }
+
+    /**
+     * True for vendor SuperSteady EIS tags that force aggressive preview/video
+     * crop even when the user's EIS toggle is OFF.
+     */
+    public static boolean isEisSuperSteadyVideoKey(VendorTagUtils.TunableKey key) {
+        if (key == null || key.name == null) return false;
+        if (!"com.oplus.eis.supersteady.enable".equals(key.name)) return false;
+        String v = key.value == null ? "" : key.value.trim();
+        return !v.isEmpty() && !"0".equals(v);
+    }
+
+    /**
+     * Filters a video tunable key list for the current recording state without
+     * mutating the backing list (returned entries are live references into
+     * {@code keys} so support flags still persist when saved).
+     */
+    public static List<VendorTagUtils.TunableKey> filterForVideoState(
+            List<VendorTagUtils.TunableKey> keys, boolean recording) {
+        return filterForVideoState(keys, recording, false);
+    }
+
+    /**
+     * Filters a video tunable key list for the current recording and HDR
+     * 10-bit state without mutating the backing list.
+     */
+    public static List<VendorTagUtils.TunableKey> filterForVideoState(
+            List<VendorTagUtils.TunableKey> keys, boolean recording, boolean hdrTenBit) {
+        return filterForVideoState(keys, recording, hdrTenBit, true);
+    }
+
+    /**
+     * Filters a video tunable key list for the current recording, HDR 10-bit,
+     * and EIS state without mutating the backing list.
+     */
+    public static List<VendorTagUtils.TunableKey> filterForVideoState(
+            List<VendorTagUtils.TunableKey> keys, boolean recording, boolean hdrTenBit,
+            boolean eisEnabled) {
+        List<VendorTagUtils.TunableKey> out = new ArrayList<>();
+        if (keys == null) return out;
+        for (VendorTagUtils.TunableKey key : keys) {
+            if (!recording && isRecordOnlyVideoKey(key)) continue;
+            if (hdrTenBit && isIncompatibleWithHdrTenBitVideo(key)) continue;
+            if (!eisEnabled && isEisSuperSteadyVideoKey(key)) continue;
+            out.add(key);
+        }
+        return out;
+    }
+
+    /**
      * Apply the video tunable list of a scope to a video-mode request builder.
      * Callers must gate on video mode; the list itself is resolved from the
      * scope so photo paths are never affected. The current {@code physicalId}
@@ -153,6 +228,27 @@ public class TunableKeyManager {
      */
     public static void applyVideoTunableKeys(CaptureRequest.Builder builder, String physicalId,
             boolean hdrActive, boolean selfie, String resolution, int fpsMode) {
+        applyVideoTunableKeys(builder, physicalId, hdrActive, selfie, resolution, fpsMode, true);
+    }
+
+    /**
+     * Apply the video tunable list of a scope to a video-mode request builder,
+     * omitting record-only vendor tags while {@code recording} is false.
+     */
+    public static void applyVideoTunableKeys(CaptureRequest.Builder builder, String physicalId,
+            boolean hdrActive, boolean selfie, String resolution, int fpsMode, boolean recording) {
+        applyVideoTunableKeys(builder, physicalId, hdrActive, selfie, resolution, fpsMode,
+                recording, true);
+    }
+
+    /**
+     * Apply the video tunable list of a scope to a video-mode request builder,
+     * omitting record-only vendor tags while {@code recording} is false and
+     * SuperSteady EIS tags while {@code eisEnabled} is false.
+     */
+    public static void applyVideoTunableKeys(CaptureRequest.Builder builder, String physicalId,
+            boolean hdrActive, boolean selfie, String resolution, int fpsMode, boolean recording,
+            boolean eisEnabled) {
         Context context = PhotonCamera.getSettingsManagerStatic() != null
                 ? PhotonCamera.getSettingsManagerStatic().getContext() : null;
         if (context == null || builder == null) return;
@@ -160,7 +256,10 @@ public class TunableKeyManager {
                 ? loadVideoHdrKeys(context, selfie, resolution, fpsMode)
                 : loadVideoKeys(context, selfie, resolution, fpsMode);
         if (keys.isEmpty()) return;
-        VendorTagUtils.applyTunableKeys(builder, keys, physicalId);
+        List<VendorTagUtils.TunableKey> toApply =
+                filterForVideoState(keys, recording, hdrActive && recording, eisEnabled);
+        if (toApply.isEmpty()) return;
+        VendorTagUtils.applyTunableKeys(builder, toApply, physicalId);
         if (hdrActive) {
             saveVideoHdrKeys(context, selfie, resolution, fpsMode, keys);
         } else {
@@ -180,6 +279,40 @@ public class TunableKeyManager {
         for (VendorTagUtils.TunableKey key : keys) {
             if (VendorTagUtils.TunableKey.isSessionInit(key)
                     && VendorTagUtils.TunableKey.isEnabled(key)) out.add(key);
+        }
+        return out;
+    }
+
+    /**
+     * Enabled keys that belong in {@code SessionConfiguration.setSessionParameters()}:
+     * all explicit {@code "Session"} keys, plus any enabled {@code CaptureRequest}
+     * key whose name is advertised in {@code availableSessionKeyNames} (deduplicated
+     * when an explicit {@code "Session"} entry for the same name is already present).
+     * Putting advertised session keys into session params prevents Camera3Device from
+     * forcing a redundant second {@code configureStreams()} after the first request.
+     */
+    public static List<VendorTagUtils.TunableKey> sessionAndMatchingKeys(
+            List<VendorTagUtils.TunableKey> keys, Set<String> availableSessionKeyNames) {
+        List<VendorTagUtils.TunableKey> out = new ArrayList<>();
+        if (keys == null) return out;
+        Set<String> seenSessionNames = new HashSet<>();
+        for (VendorTagUtils.TunableKey key : keys) {
+            if (VendorTagUtils.TunableKey.isSessionInit(key)
+                    && VendorTagUtils.TunableKey.isEnabled(key)) {
+                out.add(key);
+                if (key.name != null) seenSessionNames.add(key.name);
+            }
+        }
+        if (availableSessionKeyNames == null || availableSessionKeyNames.isEmpty()) {
+            return out;
+        }
+        for (VendorTagUtils.TunableKey key : keys) {
+            if (key == null || !VendorTagUtils.TunableKey.isEnabled(key)) continue;
+            if (VendorTagUtils.TunableKey.isSessionInit(key)) continue;
+            if (!"CaptureRequest".equals(key.type) || key.name == null) continue;
+            if (availableSessionKeyNames.contains(key.name) && seenSessionNames.add(key.name)) {
+                out.add(key);
+            }
         }
         return out;
     }

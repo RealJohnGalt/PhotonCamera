@@ -207,6 +207,16 @@ final class CameraUIController implements CameraUIEventsListener,
             cameraFragment.captureController.zoomToLogicalMember(id);
             return;
         }
+        if (cameraFragment.captureController != null
+                && cameraFragment.captureController.mIsRecordingVideo) {
+            String currentId = PreferenceKeys.getCameraID();
+            cameraFragment.auxButtonsViewModel.setActiveId(currentId);
+            if (id != null && !id.equals(currentId)) {
+                cameraFragment.showSnackBar(cameraFragment.getString(
+                        R.string.video_lens_recording_locked));
+            }
+            return;
+        }
         setID(id);
         this.restartCamera();
 
