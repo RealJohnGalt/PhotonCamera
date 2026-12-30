@@ -452,6 +452,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     // retries burn their budget blindly (device can stay vanished for
     // seconds after close, outlasting the whole poll ladder).
     private volatile boolean mCameraWanted = false;
+    /** Effective VF mirror state (front + mirror tunable), for rotation composition. */
+    private volatile boolean mVfMirror = false;
     private volatile long mLastRecoveryKickMs = 0;
     // Vanished-device parking: while the HAL provider restarts (device id
     // temporarily unknown for seconds after close), no open attempts are
@@ -1980,7 +1982,22 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             }
         } catch (Exception ignored) {
         }
-        return ((sensorOri - displayDeg) % 360 + 360) % 360;
+        int rot = ((sensorOri - displayDeg) % 360 + 360) % 360;
+        // Front camera with mirroring enabled: the shader applies its
+        // mirror flip after rotation in sensor space, which lands the
+        // mirrored preview 180 out under the back-camera compensation
+        // formula. Compensate exactly there (unmirrored and back paths
+        // unchanged).
+        try {
+            Integer facing = mCameraCharacteristics == null ? null
+                    : mCameraCharacteristics.get(CameraCharacteristics.LENS_FACING);
+            if (facing != null && facing == CameraCharacteristics.LENS_FACING_FRONT
+                    && mVfMirror) {
+                rot = (rot + 180) % 360;
+            }
+        } catch (Exception ignored) {
+        }
+        return rot;
     }
 
     private Range<Integer> FpsRangeAuto;
@@ -3375,6 +3392,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 if (disableMirror) mirror = false;
             } catch (Exception ignored) {}
         }
+        mVfMirror = mirror;
         mTextureView.setMirror(mirror);
     }
 
