@@ -9,7 +9,7 @@
         android:shortcutLongLabel="@string/shortcut_photo">
         <intent
             android:action="android.intent.action.VIEW"
-            android:targetPackage="${applicationId}"
+            android:targetPackage="com.particlesdevs.photoncamera3"
             android:targetClass="com.particlesdevs.photoncamera.ui.SplashActivity">
             <extra
                 android:name="com.particlesdevs.photoncamera.extra.SHORTCUT_MODE"
@@ -29,7 +29,7 @@
         android:shortcutLongLabel="@string/shortcut_selfie">
         <intent
             android:action="android.intent.action.VIEW"
-            android:targetPackage="${applicationId}"
+            android:targetPackage="com.particlesdevs.photoncamera3"
             android:targetClass="com.particlesdevs.photoncamera.ui.SplashActivity">
             <extra
                 android:name="com.particlesdevs.photoncamera.extra.SHORTCUT_MODE"
@@ -49,7 +49,7 @@
         android:shortcutLongLabel="@string/shortcut_video">
         <intent
             android:action="android.intent.action.VIEW"
-            android:targetPackage="${applicationId}"
+            android:targetPackage="com.particlesdevs.photoncamera3"
             android:targetClass="com.particlesdevs.photoncamera.ui.SplashActivity">
             <extra
                 android:name="com.particlesdevs.photoncamera.extra.SHORTCUT_MODE"
@@ -69,7 +69,7 @@
         android:shortcutLongLabel="@string/shortcut_gallery">
         <intent
             android:action="android.intent.action.VIEW"
-            android:targetPackage="${applicationId}"
+            android:targetPackage="com.particlesdevs.photoncamera3"
             android:targetClass="com.particlesdevs.photoncamera.gallery.ui.GalleryActivity" />
         <categories android:name="android.shortcut.conversation" />
     </shortcut>
