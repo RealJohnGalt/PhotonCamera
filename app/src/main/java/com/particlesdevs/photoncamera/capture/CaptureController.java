@@ -382,13 +382,44 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     /** Main-thread handler for deferred opens, settle delays and retries. */
     private final Handler mMainHandler = new Handler(Looper.getMainLooper());
     /**
-     * Minimum time between closing a camera device and opening the next one.
-     * Some vendor HALs crash the camera service when a device is reopened
-     * immediately after close, which is exactly what a fast pinch produces.
-     * Only back-to-back switches pay this delay; an isolated switch after idle
-     * opens immediately.
+     * Single-threaded executor for closing CameraCaptureSession / CameraDevice
+     * off the main thread so a slow or wedged HAL flush never ANRs the UI.
+     */
+    private final ExecutorService mCloseExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "CameraClose");
+        t.setDaemon(true);
+        return t;
+    });
+    /**
+     * Minimum time between closing a camera device and opening the next one
+     * during rapid zoom-driven sweeps. Some vendor HALs crash the camera
+     * service when a device is reopened immediately across fast threshold
+     * crossings.
      */
     private static final long LENS_SWITCH_SETTLE_MS = 250L;
+    /**
+     * Window within which consecutive manual lens taps count as back-to-back
+     * and receive a short settle delay; an isolated tap after idle opens
+     * immediately once close() finishes.
+     */
+    static final long MANUAL_BACK_TO_BACK_WINDOW_MS = 600L;
+    static final long MANUAL_MIN_SETTLE_MS = 100L;
+    static final long MANUAL_BACK_TO_BACK_SETTLE_MS = 150L;
+    static final long POST_RECORDING_SETTLE_MS = 350L;
+    /**
+     * Video session types that stalled or crashed the HAL in this process are
+     * bypassed at runtime (never mutating saved JSON/prefs) so video mode
+     * recovers cleanly instead of looping or freezing.
+     */
+    private static final Set<String> VIDEO_SESSION_TYPE_FALLBACK = new HashSet<>();
+    private static final long VIDEO_SESSION_WATCHDOG_MS = 2200L;
+    private static final long VIDEO_SESSION_FRAME_STALL_NS = 1_200_000_000L;
+    private static final long VIDEO_SESSION_EARLY_ERROR_NS = 5_000_000_000L;
+    private volatile String mLastVideoSessionOverrideKey;
+    private volatile int mLastVideoSessionTypeUsed = 0;
+    private volatile long mVideoSessionConfiguredAtNs = 0L;
+    private volatile long mVideoSessionLastFrameAtNs = 0L;
+    private volatile int mVideoSessionWatchdogToken = 0;
     /** Poll interval while waiting for an in-flight cold open before switching. */
     private static final long CYCLE_WAIT_MS = 50L;
     /** Give up on starting a switch if the camera stays busy this long. */
@@ -2116,6 +2147,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         public void onCaptureCompleted(@NonNull CameraCaptureSession session,
                                        @NonNull CaptureRequest request,
                                        @NonNull TotalCaptureResult result) {
+            mVideoSessionLastFrameAtNs = SystemClock.elapsedRealtimeNanos();
             Object exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
             Object iso = result.get(CaptureResult.SENSOR_SENSITIVITY);
             Object focus = result.get(CaptureResult.LENS_FOCUS_DISTANCE);
@@ -2256,6 +2288,14 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         mCameraOpening.set(false);
         if (mCameraDevice == cameraDevice) mCameraDevice = null;
         Log.e(TAG, "onError(): cameraDevice = [" + cameraDevice + "], error = [" + error + "]");
+        if (isVideoMode() && mLastVideoSessionOverrideKey != null
+                && mVideoSessionConfiguredAtNs > 0L
+                && (SystemClock.elapsedRealtimeNanos() - mVideoSessionConfiguredAtNs) < VIDEO_SESSION_EARLY_ERROR_NS) {
+            Log.w(TAG, "onError(): early video session crash (error=" + error
+                    + ", sessionType=" + mLastVideoSessionTypeUsed
+                    + "); marking fallback for " + mLastVideoSessionOverrideKey);
+            markVideoSessionFallback(mLastVideoSessionOverrideKey);
+        }
         if (!isCameraResumed) return;
         // A device error while recording must not leave the UI stuck in a
         // recording state; unwind the recorder before recovering.
@@ -2648,22 +2688,34 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         cycleStartRequestedMs = 0L;
         disconnectRecoveries.set(0);
         openToken.incrementAndGet();
-        boolean async = openingGallery && mState == STATE_PREVIEW && !isProcessing && !mIsRecordingVideo
-                && mCameraDevice != null && mCameraOpenCloseLock.tryAcquire();
-        if (!async) {
-            try {
-                mCameraOpenCloseLock.acquire();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return;
-            }
+        boolean acquired = false;
+        try {
+            acquired = mCameraOpenCloseLock.tryAcquire(1500, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return;
+        }
+        if (!acquired) {
+            // A background close is already holding the permit (e.g. a wedged
+            // HAL flush). Never block onPause() forever; openToken has already
+            // been bumped and isCameraResumed is false so nothing can reopen.
+            Log.w(TAG, "closeCamera(): lock busy (close already in flight), skipping sync wait");
+            return;
         }
 
         // Detach this session before returning to the UI. A rapid reopen acquires the same
         // permit on its worker and cannot reuse any of the handles being closed here.
         boolean handedOff = false;
         try {
-            if (mIsRecordingVideo) finishVideoRecording(true);
+            if (mIsRecordingVideo) {
+                if (mCaptureSession != null) {
+                    try {
+                        mCaptureSession.stopRepeating();
+                    } catch (Exception ignored) {
+                    }
+                }
+                finishVideoRecording(true);
+            }
             CameraCaptureSession session = mCaptureSession;
             CameraDevice device = mCameraDevice;
             MediaRecorder recorder = mMediaRecorder;
@@ -2690,14 +2742,16 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 if (recorder != null) closeResource(recorder::release);
                 if (previewSurface != null) closeResource(previewSurface::release);
             };
+            boolean async = (device != null || session != null || raw != null || preview != null);
             if (async) {
-                new Thread(() -> {
+                mCloseExecutor.execute(() -> {
                     try {
                         release.run();
+                        lastCameraCloseMs = SystemClock.elapsedRealtime();
                     } finally {
                         mCameraOpenCloseLock.release();
                     }
-                }, "CameraClose").start();
+                });
                 handedOff = true;
             } else {
                 release.run();
@@ -3074,7 +3128,15 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
      */
     public void setZoom(float ratio, float focusX, float focusY, boolean sticky) {
         cancelLogicalZoom();
-        String switchTo = zoomController.setTargetZoom(ratio, focusX, focusY, sticky && !isVideoMode());
+        boolean forceLock = mIsRecordingVideo && !isVideoLogicalActive();
+        boolean prevLocked = zoomController.isLensSwitchLocked();
+        if (forceLock && !prevLocked) zoomController.setLensSwitchLocked(true);
+        String switchTo;
+        try {
+            switchTo = zoomController.setTargetZoom(ratio, focusX, focusY, sticky && !isVideoMode());
+        } finally {
+            if (forceLock && !prevLocked) zoomController.setLensSwitchLocked(false);
+        }
         if (switchTo != null) {
             requestLensSwitch(switchTo);
             return;
@@ -3216,6 +3278,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         cancelLogicalZoom();
         if (cameraId != null && LogicalCameraResolver.isMemberId(cameraId) && isVideoLogicalActive()) {
             applyLogicalMemberSwitch(cameraId);
+            return;
+        }
+        if (mIsRecordingVideo) {
+            Log.d(TAG, "requestLensSwitch(" + cameraId + ") ignored while recording on physical camera");
             return;
         }
         Log.d(TAG, "requestLensSwitch -> " + cameraId);
@@ -3486,9 +3552,10 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     }
 
     /**
-     * Closes the current session/device and schedules the open of {@code req}
-     * after the HAL settle delay. Runs on the main thread; only one such cycle
-     * can be active because the scheduler only promotes a request when idle.
+     * Closes the current session/device on {@link #mCloseExecutor} (never
+     * blocking the UI thread on HAL flush/close) and schedules the open of
+     * {@code req} once teardown finishes. Only one cycle can be active because
+     * the scheduler only promotes a request when idle.
      */
     @SuppressLint("MissingPermission")
     private void runLensSwitchCycle(LensSwitchScheduler.Request req) {
@@ -3506,44 +3573,64 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         }
         final int token = openToken.incrementAndGet(); // invalidate callbacks of any previous open
         mCameraOpening.set(false); // the device is closed below before reopening
-        boolean locked = false;
-        try {
-            locked = mCameraOpenCloseLock.tryAcquire(2500, TimeUnit.MILLISECONDS);
-            if (!locked) {
-                // Never block the UI thread forever on a stuck open/close lock:
-                // abort this cycle and let the scheduler idle out.
-                Log.e(TAG, "runLensSwitchCycle(): lock timeout, aborting cycle");
-                lensSwitchScheduler.cancel();
+        final long prevCloseMs = lastCameraCloseMs;
+        // Refresh mode/lens chrome immediately on the main thread while the
+        // previous camera closes in the background.
+        cameraEventsListener.onCameraRestarted();
+        final boolean[] wasRecordingVideo = {false};
+        mCloseExecutor.execute(() -> {
+            boolean locked = false;
+            try {
+                locked = mCameraOpenCloseLock.tryAcquire(2500, TimeUnit.MILLISECONDS);
+                if (!locked) {
+                    Log.e(TAG, "runLensSwitchCycle(): lock timeout, aborting cycle");
+                    runOnMain(() -> {
+                        if (token == openToken.get()) lensSwitchScheduler.cancel();
+                    });
+                    return;
+                }
+                long closeStartMs = SystemClock.elapsedRealtime();
+                wasRecordingVideo[0] = mIsRecordingVideo;
+                closeCameraResourcesLocked();
+                stopBackgroundThread();
+                long closeDoneMs = SystemClock.elapsedRealtime();
+                Log.d(TAG, "runLensSwitchCycle(): close phase took "
+                        + (closeDoneMs - closeStartMs) + "ms");
+                lastCameraCloseMs = closeDoneMs;
+            } catch (Exception e) {
+                Log.e(TAG, Log.getStackTraceString(e));
+                runOnMain(() -> {
+                    if (token == openToken.get()) lensSwitchScheduler.cancel();
+                });
                 return;
-            }
-            long closeStartMs = SystemClock.elapsedRealtime();
-            closeCameraResourcesLocked();
-            stopBackgroundThread();
-            Log.d(TAG, "runLensSwitchCycle(): close phase took "
-                    + (SystemClock.elapsedRealtime() - closeStartMs) + "ms");
-            lastCameraCloseMs = SystemClock.elapsedRealtime();
-            cameraEventsListener.onCameraRestarted();
-        } catch (Exception e) {
-            Log.e(TAG, Log.getStackTraceString(e));
-            // Do not crash on a lock hiccup: abort and let the next request retry.
-            lensSwitchScheduler.cancel();
-            return;
-        } finally {
-            if (locked) {
-                try {
-                    mCameraOpenCloseLock.release();
-                } catch (Exception ignored) {
-                    showToast(R.string.camera_release_error);
+            } finally {
+                if (locked) {
+                    try {
+                        mCameraOpenCloseLock.release();
+                    } catch (Exception ignored) {
+                        showToast(R.string.camera_release_error);
+                    }
                 }
             }
-        }
-        startBackgroundThread();
-        postDelayedOpen(token, req);
+            final long currentCloseDoneMs = lastCameraCloseMs;
+            final boolean afterRecording = wasRecordingVideo[0];
+            runOnMain(() -> {
+                if (token != openToken.get() || !isCameraResumed) return;
+                startBackgroundThread();
+                postDelayedOpen(token, req, prevCloseMs, currentCloseDoneMs, afterRecording);
+            });
+        });
     }
 
     /** Closes the session, device, readers and surfaces. Caller holds the lock. */
     private void closeCameraResourcesLocked() {
         if (mIsRecordingVideo) {
+            if (mCaptureSession != null) {
+                try {
+                    mCaptureSession.stopRepeating();
+                } catch (Exception ignored) {
+                }
+            }
             finishVideoRecording(true);
         }
         if (mCaptureSession != null) {
@@ -3587,23 +3674,59 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     }
 
     /**
-     * Opens the queued target after the settle delay. The delay doubles as a
-     * debounce window: a target queued meanwhile supersedes this open, so a
-     * fast sweep across several lenses ends with a single device open.
+     * Computes the post-close settle delay before opening the next camera.
+     * Zoom-driven sweeps keep the full {@link #LENS_SWITCH_SETTLE_MS} debounce
+     * window so fast pinches coalesce into one open. Isolated manual switches
+     * keep a short {@link #MANUAL_MIN_SETTLE_MS} (100ms) floor to prevent CamX
+     * QSEE OIS teardown races ({@code CamX::NCSIntfQSEE::OisStart} SIGSEGV) on
+     * rapid OIS-sensor closes, with a slightly longer settle on back-to-back taps.
      */
-    private void postDelayedOpen(final int token, final LensSwitchScheduler.Request req) {
-        long elapsed = SystemClock.elapsedRealtime() - lastCameraCloseMs;
-        long delay = Math.max(0L, LENS_SWITCH_SETTLE_MS - elapsed);
+    static long computeLensSwitchSettleDelayMs(boolean zoomDriven, long nowMs,
+            long prevCloseMs, long currentCloseDoneMs) {
+        return computeLensSwitchSettleDelayMs(zoomDriven, false, nowMs, prevCloseMs, currentCloseDoneMs);
+    }
+
+    static long computeLensSwitchSettleDelayMs(boolean zoomDriven, boolean afterVideoRecording,
+            long nowMs, long prevCloseMs, long currentCloseDoneMs) {
+        long sinceCurrentClose = Math.max(0L, nowMs - currentCloseDoneMs);
+        if (afterVideoRecording) {
+            return Math.max(0L, POST_RECORDING_SETTLE_MS - sinceCurrentClose);
+        }
+        if (zoomDriven) {
+            return Math.max(0L, LENS_SWITCH_SETTLE_MS - sinceCurrentClose);
+        }
+        if (prevCloseMs > 0L && (nowMs - prevCloseMs) < MANUAL_BACK_TO_BACK_WINDOW_MS) {
+            return Math.max(0L, MANUAL_BACK_TO_BACK_SETTLE_MS - sinceCurrentClose);
+        }
+        return Math.max(0L, MANUAL_MIN_SETTLE_MS - sinceCurrentClose);
+    }
+
+    /**
+     * Opens the queued target after the settle delay. For zoom-driven sweeps
+     * the delay doubles as a debounce window: a target queued meanwhile
+     * supersedes this open, so a fast sweep across several lenses ends with a
+     * single device open.
+     */
+    private void postDelayedOpen(final int token, final LensSwitchScheduler.Request req,
+            long prevCloseMs, long currentCloseDoneMs, boolean afterVideoRecording) {
+        long now = SystemClock.elapsedRealtime();
+        long delay = computeLensSwitchSettleDelayMs(req.zoomDriven, afterVideoRecording, now,
+                prevCloseMs, currentCloseDoneMs);
         if (delay > 0) {
             Log.d(TAG, "postDelayedOpen(" + req.cameraId + "): settling for " + delay + "ms");
         }
         final int generation = lensSwitchScheduler.generation();
-        mMainHandler.postDelayed(() -> {
+        Runnable openRunnable = () -> {
             if (token != openToken.get() || generation != lensSwitchScheduler.generation() || !isCameraResumed) {
                 return;
             }
             issueLensSwitchOpen(token, req);
-        }, delay);
+        };
+        if (delay == 0L) {
+            openRunnable.run();
+        } else {
+            mMainHandler.postDelayed(openRunnable, delay);
+        }
     }
 
     private void issueLensSwitchOpen(final int token, final LensSwitchScheduler.Request req) {
@@ -4399,85 +4522,102 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         if (map == null) {
             return;
         }
-        ArrayList<Size> allTargets = getAllTargets();
-
-        Size preview = getCameraOutputSize(map.getOutputSizes(mPreviewTargetFormat));
-
-        // Reader pool depth follows the active burst frame count for every
-        // stills mode: frames sit in the reader while the saver copies/packs
-        // them, so a pool shallower than the burst stalls the HAL
-        // mid-sequence and large frame counts never complete. Depth is
-        // byte-capped by the RAW target size so full-res quad pools stay
-        // within a sane gralloc budget; createReaderWithRetry halves
-        // further on allocation failure. RAW video keeps its
-        // encoder-oriented depth (the encoder holds Images between
-        // admission and encode completion).
-        Size target = getCameraOutputSize(allTargets.toArray(new Size[0]), preview);
-        int poolFrameCount = PhotonCamera.getSettings().getActiveFrameCount();
-        int maxjpg = PhotonCamera.getSettings().selectedMode == CameraMode.RAWVIDEO
-                ? RAW_VIDEO_MAX_IMAGES : poolFrameCount + 10;
-        // ZSL ring holds Images open by design (plus up to 4 copy tasks
-        // during a shot): its GL-era depth (min(fc+3, 40)) is a floor here.
-        if (isZslMode()) maxjpg = Math.max(maxjpg,
-                Math.min(poolFrameCount + 3, 40));
-        if (maxjpg < 8) maxjpg = 8;
-        {
-            long frameBytes = Math.max(1L, (long) target.getWidth() * target.getHeight() * 2L);
-            long budgetFrames = Math.max(16L, 2_400_000_000L / frameBytes);
-            if (maxjpg > budgetFrames) maxjpg = (int) Math.min(Integer.MAX_VALUE, budgetFrames);
-        }
-        Size aspect = getAspect(PhotonCamera.getSettings().selectedMode);
-        if(preview.getWidth() > preview.getHeight())
-            preview = new Size(preview.getWidth(),preview.getWidth()*aspect.getWidth()/aspect.getHeight());
-        else {
-            preview = new Size(preview.getHeight()*aspect.getWidth()/aspect.getHeight(),preview.getHeight());
-        }
-        if(mImageReaderPreview != null)
-            mImageReaderPreview.close();
-
-        mImageReaderPreview = createReaderWithRetry(preview.getWidth(), preview.getHeight(), mPreviewTargetFormat, maxjpg, 0);
-        mImageReaderPreview.setOnImageAvailableListener(mOnYuvImageAvailableListener, mBackgroundHandler);
-            mBufferSize = getPreviewOutputSize(getSafeDisplay(),characteristics,PhotonCamera.getSettings().selectedMode);
-
-        if(mImageReaderRaw != null)
-            mImageReaderRaw.close();
-        int preferredRawUsage;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && (PhotonCamera.getSettings().QuadBayer
-                || !(Build.BRAND.equalsIgnoreCase("oppo")
-                || Build.BRAND.equalsIgnoreCase("vivo")
-                || Build.BRAND.equalsIgnoreCase("oneplus")
-                || Build.BRAND.equalsIgnoreCase("realme")
-                || Build.BRAND.equalsIgnoreCase("iqoo")
-                || Build.BRAND.equalsIgnoreCase("nothing")
-                || Build.BRAND.equalsIgnoreCase("google")
-        ))
-        ) {
-            // 0x100 = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE: required for
-            // EGLImage import on Mali/MediaTek gralloc (R16 buffers without
-            // it fail eglCreateImageKHR with BAD_ALLOC). Keep the legacy
-            // 0x100000 private bit Adreno allocations expect alongside it,
-            // and always request sampled-image usage (the unflagged branch
-            // previously got none, demoting the finder to HAL on such devices).
-            preferredRawUsage = 0x00100000 | 0x100;
-        } else {
-            preferredRawUsage = 0x100;
-        }
-        // Pre-flight: some MTK/Mali gralloc builds reject RAW10+HW_TEXTURE
-        // at allocation time (lapis) — never configure a doomed GPU reader.
-        int rawUsage = rawReaderUsage(mTargetFormat, target.getWidth(), target.getHeight(),
-                preferredRawUsage);
-        mImageReaderRaw = createReaderWithRetry(target.getWidth(), target.getHeight(), mTargetFormat, maxjpg, rawUsage);
-        mImageReaderRaw.setOnImageAvailableListener(mOnRawImageAvailableListener, mBackgroundHandler);
         CameraMode mode = PhotonCamera.getSettings().selectedMode;
-        if (mTargetFormat == RAW_FORMAT && PhotonCamera.getSettings().frameCount != 1
-                && (mode == CameraMode.PHOTO || mode == CameraMode.NIGHT || mode == CameraMode.MOTION)) {
-            int cfa = PhotonCamera.getSettings().cfaPattern;
-            if (cfa < 0) {
-                Integer arrangement = characteristics.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT);
-                cfa = arrangement == null ? 0 : arrangement;
+        mBufferSize = getPreviewOutputSize(getSafeDisplay(), characteristics, mode);
+        if (mode == CameraMode.VIDEO) {
+            // VIDEO mode configures only the viewfinder (and optional
+            // MediaRecorder) surfaces, so skip allocating unused 30-buffer
+            // still ImageReaders and the RAW GPU gralloc probe.
+            if (mImageReaderPreview != null && !isProcessing) {
+                mImageReaderPreview.close();
+                mImageReaderPreview = null;
             }
-            PhotonCamera.getInstance(activity).warmBurstKernelNet(target.getWidth(), target.getHeight(), cfa);
-            PhotonCamera.getInstance(activity).warmPlanePool(target.getWidth(), target.getHeight(), cfa);
+            if (mImageReaderRaw != null && !isProcessing) {
+                try {
+                    if (mTextureView != null) mTextureView.flushRawHwImports();
+                } catch (Exception ignored) {}
+                mImageReaderRaw.close();
+                mImageReaderRaw = null;
+            }
+        } else {
+            ArrayList<Size> allTargets = getAllTargets();
+
+            Size preview = getCameraOutputSize(map.getOutputSizes(mPreviewTargetFormat));
+
+            // Reader pool depth follows the active burst frame count for every
+            // stills mode: frames sit in the reader while the saver copies/packs
+            // them, so a pool shallower than the burst stalls the HAL
+            // mid-sequence and large frame counts never complete. Depth is
+            // byte-capped by the RAW target size so full-res quad pools stay
+            // within a sane gralloc budget; createReaderWithRetry halves
+            // further on allocation failure. RAW video keeps its
+            // encoder-oriented depth (the encoder holds Images between
+            // admission and encode completion).
+            Size target = getCameraOutputSize(allTargets.toArray(new Size[0]), preview);
+            int poolFrameCount = PhotonCamera.getSettings().getActiveFrameCount();
+            int maxjpg = mode == CameraMode.RAWVIDEO
+                    ? RAW_VIDEO_MAX_IMAGES : poolFrameCount + 10;
+            // ZSL ring holds Images open by design (plus up to 4 copy tasks
+            // during a shot): its GL-era depth (min(fc+3, 40)) is a floor here.
+            if (isZslMode()) maxjpg = Math.max(maxjpg,
+                    Math.min(poolFrameCount + 3, 40));
+            if (maxjpg < 8) maxjpg = 8;
+            {
+                long frameBytes = Math.max(1L, (long) target.getWidth() * target.getHeight() * 2L);
+                long budgetFrames = Math.max(16L, 2_400_000_000L / frameBytes);
+                if (maxjpg > budgetFrames) maxjpg = (int) Math.min(Integer.MAX_VALUE, budgetFrames);
+            }
+            Size aspect = getAspect(mode);
+            if(preview.getWidth() > preview.getHeight())
+                preview = new Size(preview.getWidth(),preview.getWidth()*aspect.getWidth()/aspect.getHeight());
+            else {
+                preview = new Size(preview.getHeight()*aspect.getWidth()/aspect.getHeight(),preview.getHeight());
+            }
+            if(mImageReaderPreview != null)
+                mImageReaderPreview.close();
+
+            mImageReaderPreview = createReaderWithRetry(preview.getWidth(), preview.getHeight(), mPreviewTargetFormat, maxjpg, 0);
+            mImageReaderPreview.setOnImageAvailableListener(mOnYuvImageAvailableListener, mBackgroundHandler);
+
+            if(mImageReaderRaw != null)
+                mImageReaderRaw.close();
+            int preferredRawUsage;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && (PhotonCamera.getSettings().QuadBayer
+                    || !(Build.BRAND.equalsIgnoreCase("oppo")
+                    || Build.BRAND.equalsIgnoreCase("vivo")
+                    || Build.BRAND.equalsIgnoreCase("oneplus")
+                    || Build.BRAND.equalsIgnoreCase("realme")
+                    || Build.BRAND.equalsIgnoreCase("iqoo")
+                    || Build.BRAND.equalsIgnoreCase("nothing")
+                    || Build.BRAND.equalsIgnoreCase("google")
+            ))
+            ) {
+                // 0x100 = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE: required for
+                // EGLImage import on Mali/MediaTek gralloc (R16 buffers without
+                // it fail eglCreateImageKHR with BAD_ALLOC). Keep the legacy
+                // 0x100000 private bit Adreno allocations expect alongside it,
+                // and always request sampled-image usage (the unflagged branch
+                // previously got none, demoting the finder to HAL on such devices).
+                preferredRawUsage = 0x00100000 | 0x100;
+            } else {
+                preferredRawUsage = 0x100;
+            }
+            // Pre-flight: some MTK/Mali gralloc builds reject RAW10+HW_TEXTURE
+            // at allocation time (lapis) — never configure a doomed GPU reader.
+            int rawUsage = rawReaderUsage(mTargetFormat, target.getWidth(), target.getHeight(),
+                    preferredRawUsage);
+            mImageReaderRaw = createReaderWithRetry(target.getWidth(), target.getHeight(), mTargetFormat, maxjpg, rawUsage);
+            mImageReaderRaw.setOnImageAvailableListener(mOnRawImageAvailableListener, mBackgroundHandler);
+            if (mTargetFormat == RAW_FORMAT && PhotonCamera.getSettings().frameCount != 1
+                    && (mode == CameraMode.PHOTO || mode == CameraMode.NIGHT || mode == CameraMode.MOTION)) {
+                int cfa = PhotonCamera.getSettings().cfaPattern;
+                if (cfa < 0) {
+                    Integer arrangement = characteristics.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT);
+                    cfa = arrangement == null ? 0 : arrangement;
+                }
+                PhotonCamera.getInstance(activity).warmBurstKernelNet(target.getWidth(), target.getHeight(), cfa);
+                PhotonCamera.getInstance(activity).warmPlanePool(target.getWidth(), target.getHeight(), cfa);
+            }
         }
         // Find out if we need to swap dimension to get the preview size relative to sensor
         // coordinate.
@@ -4790,7 +4930,9 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                                         .applyVideoTunableKeys(mPreviewRequestBuilder, getTunablePhysicalId(),
                                                 mVideoHdrActive && mIsRecordingVideo,
                                                 isActiveCameraFrontFacing(), getActiveVideoResolution(),
-                                                PhotonCamera.getSettings().getActiveFpsMode());
+                                                PhotonCamera.getSettings().getActiveFpsMode(),
+                                                mIsRecordingVideo,
+                                                PreferenceKeys.isEisPhotoOn());
                             }
                         } catch (Exception e) {
                             Log.w(TAG, "video tunable keys failed", e);
@@ -4811,6 +4953,14 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
 
                         // Apply dynamic OIS for preview stream
                         applyOisMode(mPreviewRequestBuilder, false);
+
+                        if (!isVideoMode()) {
+                            // Fresh session: set AF mode directly on the initial
+                            // repeating builder instead of running unlockFocus()'s
+                            // 3x one-shot CANCEL/START/CANCEL AF dance (~90ms).
+                            setAFMode(mPreviewRequestBuilder, PreferenceKeys.getAfMode());
+                            mState = STATE_PREVIEW;
+                        }
 
                         // Finally, we start displaying the camera preview.
                         mPreviewRequestBuilder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
@@ -4835,11 +4985,14 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                         } else {
                             //if(mSelectedMode != CameraMode.VIDEO)
                             submitVideoRepeating();
-                            if (!isVideoMode()) {
-                                // Photo-mode AF trigger dance; in VIDEO it would
-                                // clobber CONTINUOUS_VIDEO back to the photo pref.
-                                unlockFocus();
+                            if (!isVideoMode() && paramController != null) {
+                                // Apply any active manual ISO/shutter/EV/focus/WB
+                                // overrides (no-op when all sliders are auto).
+                                paramController.setupPreview();
                             }
+                        }
+                        if (isVideoMode()) {
+                            armVideoSessionWatchdog(sessionToken, cameraCaptureSession);
                         }
                     } catch (Exception e) {
                         Log.e(TAG, Log.getStackTraceString(e));
@@ -4856,6 +5009,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 public void onConfigureFailed(
                         @NonNull CameraCaptureSession cameraCaptureSession) {
                     Log.d(TAG, "CameraCaptureSession onConfigureFailed()");
+                    if (isVideoMode() && mLastVideoSessionOverrideKey != null) {
+                        Log.w(TAG, "onConfigureFailed: marking video session fallback for "
+                                + mLastVideoSessionOverrideKey);
+                        markVideoSessionFallback(mLastVideoSessionOverrideKey);
+                    }
                     runOnMain(() -> {
                         if (recorderSurface == mVideoRecorderSurface) {
                             onPreviewConfigureFailed(sessionToken);
@@ -4906,23 +5064,48 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
      * when there is nothing to apply. Support flags are persisted back so
      * the settings rows show honest green/red status.
      */
+    private Set<String> collectAvailableSessionKeyNames(CameraCharacteristics chars) {
+        Set<String> names = new HashSet<>();
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return names;
+        if (chars == null) chars = mCameraCharacteristics;
+        if (chars == null) return names;
+        try {
+            List<CaptureRequest.Key<?>> sessionKeys = chars.getAvailableSessionKeys();
+            if (sessionKeys != null) {
+                for (CaptureRequest.Key<?> key : sessionKeys) {
+                    if (key != null && key.getName() != null) {
+                        names.add(key.getName());
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "collectAvailableSessionKeyNames failed", e);
+        }
+        return names;
+    }
+
     private CaptureRequest buildSessionParams() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null;
         if (mCameraDevice == null) return null;
         android.content.Context context = PhotonCamera.getSettingsManagerStatic() != null
                 ? PhotonCamera.getSettingsManagerStatic().getContext() : null;
         if (context == null) return null;
+        Set<String> availableSessionKeyNames =
+                collectAvailableSessionKeyNames(getOpenDeviceCharacteristics());
         String tunablePhysicalId = getTunablePhysicalId();
         List<VendorTagUtils.TunableKey> sensorFull =
                 com.particlesdevs.photoncamera.settings.TunableKeyManager.loadKeys(
                         context, tunablePhysicalId);
         List<VendorTagUtils.TunableKey> sensorKeys =
-                com.particlesdevs.photoncamera.settings.TunableKeyManager.sessionSubset(sensorFull);
+                com.particlesdevs.photoncamera.settings.TunableKeyManager.sessionAndMatchingKeys(
+                        sensorFull, availableSessionKeyNames);
         boolean videoMode = PhotonCamera.getSettings() != null
                 && PhotonCamera.getSettings().selectedMode == CameraMode.VIDEO;
-        // Video session parameters carry the requested frame rate so the HAL
-        // selects the sensor mode during configure, before streaming starts.
-        Range<Integer> videoFpsRange = videoMode ? getSelectedFpsRange() : null;
+        boolean recordTemplate = mIsRecordingVideo || videoMode;
+        // Include the preview/video FPS range in session params for all modes
+        // so Camera3Device does not force a redundant second configureStreams()
+        // on the first repeating request.
+        Range<Integer> fpsRange = getPreviewFpsRange();
         List<VendorTagUtils.TunableKey> videoFull = null;
         boolean videoListIsHdr = false;
         // Scope for the video lists/session types: active lens + resolution + fps.
@@ -4939,16 +5122,23 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                                 .loadVideoHdrKeys(context, videoSelfie, videoResolution, videoFpsMode)
                         : com.particlesdevs.photoncamera.settings.TunableKeyManager
                                 .loadVideoKeys(context, videoSelfie, videoResolution, videoFpsMode);
-                videoKeys = com.particlesdevs.photoncamera.settings.TunableKeyManager.sessionSubset(videoFull);
+                List<VendorTagUtils.TunableKey> stateFiltered =
+                        com.particlesdevs.photoncamera.settings.TunableKeyManager.filterForVideoState(
+                                videoFull, mIsRecordingVideo, videoListIsHdr,
+                                PreferenceKeys.isEisPhotoOn());
+                videoKeys = com.particlesdevs.photoncamera.settings.TunableKeyManager
+                        .sessionAndMatchingKeys(stateFiltered, availableSessionKeyNames);
             }
         } catch (Exception e) {
             Log.w(TAG, "buildSessionParams: video list load failed", e);
         }
-        if (sensorKeys.isEmpty() && videoKeys.isEmpty() && videoFpsRange == null) return null;
+        if (sensorKeys.isEmpty() && videoKeys.isEmpty() && fpsRange == null && !recordTemplate) {
+            return null;
+        }
         CaptureRequest.Builder builder;
         try {
             builder = mCameraDevice.createCaptureRequest(
-                    (mIsRecordingVideo || videoMode)
+                    recordTemplate
                             ? CameraDevice.TEMPLATE_RECORD
                             : CameraDevice.TEMPLATE_PREVIEW);
         } catch (Exception e) {
@@ -4958,13 +5148,24 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         int applied = 0;
         applied += setSessionKeys(builder, sensorKeys);
         applied += setSessionKeys(builder, videoKeys);
-        if (videoFpsRange != null) {
+        if (fpsRange != null) {
             try {
-                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, videoFpsRange);
+                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange);
                 applied++;
-                Log.d(TAG, "buildSessionParams: fps range=" + videoFpsRange);
+                Log.d(TAG, "buildSessionParams: fps range=" + fpsRange);
             } catch (Exception e) {
                 Log.w(TAG, "buildSessionParams: fps range rejected", e);
+            }
+        }
+        if (recordTemplate) {
+            try {
+                builder.set(CONTROL_VIDEO_STABILIZATION_MODE,
+                        PreferenceKeys.isEisPhotoOn()
+                                ? CONTROL_VIDEO_STABILIZATION_MODE_ON
+                                : CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
+                applied++;
+            } catch (Exception e) {
+                Log.w(TAG, "buildSessionParams: video stabilization rejected", e);
             }
         }
         if (applied == 0) return null;
@@ -5031,6 +5232,46 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
 
     @NotNull
     private List<Surface> configureSurfaces(boolean isBurstSession) {
+        if (mIsRecordingVideo) {
+            // Resolve the 10-bit session profile BEFORE preparing the encoder
+            // so both degrade to SDR together when 10-bit output is
+            // unavailable (otherwise the file ends up Main10 with SDR
+            // transfer: BT.2020 primaries + BT.709 transfer).
+            mPendingVideoDynamicRange = 0L;
+            boolean allowHdr = true;
+            if (isVideoHdrRequested()
+                    && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                try {
+                    mPendingVideoDynamicRange = resolveVideoDynamicRangeProfile();
+                } catch (Exception e) {
+                    Log.w(TAG, "HDR dynamic range resolve failed, using SDR session", e);
+                    mPendingVideoDynamicRange = 0L;
+                }
+                if (mPendingVideoDynamicRange
+                        == android.hardware.camera2.params.DynamicRangeProfiles.STANDARD) {
+                    allowHdr = false;
+                    Log.w(TAG, "no 10-bit dynamic range profile, recording SDR");
+                    showToast(R.string.video_hdr_camera_unsupported);
+                }
+            }
+            setUpMediaRecorder(allowHdr);
+            mVideoRecorderSurface = mMediaRecorder.getSurface();
+            List<Surface> surfaces = Arrays.asList(surface, mVideoRecorderSurface);
+            if (!mRecorderTargetAdded) {
+                mPreviewRequestBuilder.addTarget(mVideoRecorderSurface);
+                mRecorderTargetAdded = true;
+            }
+            mHalStreamInSession = surfaces.contains(surface);
+            return surfaces;
+        }
+        if (isVideoMode()) {
+            // Idle VIDEO preview: record-ready session with the preview surface
+            // only. Still ImageReaders stay out so no photo bandwidth or
+            // gralloc memory is spent.
+            List<Surface> surfaces = Arrays.asList(surface);
+            mHalStreamInSession = true;
+            return surfaces;
+        }
         if (mImageReaderPreview == null || mImageReaderRaw == null) {
             throw new IllegalStateException("Preview/RAW ImageReader not ready (preview="
                     + mImageReaderPreview + ", raw=" + mImageReaderRaw + ")");
@@ -5058,41 +5299,6 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         // frames — verified via dumpsys). Removing/shrinking it changed
         // the HAL's sensor-mode selection (green finder, broken AF on
         // device), so it is deliberately kept as-is.
-        if (mIsRecordingVideo) {
-            // Resolve the 10-bit session profile BEFORE preparing the encoder
-            // so both degrade to SDR together when 10-bit output is
-            // unavailable (otherwise the file ends up Main10 with SDR
-            // transfer: BT.2020 primaries + BT.709 transfer).
-            mPendingVideoDynamicRange = 0L;
-            boolean allowHdr = true;
-            if (isVideoHdrRequested()
-                    && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                try {
-                    mPendingVideoDynamicRange = resolveVideoDynamicRangeProfile();
-                } catch (Exception e) {
-                    Log.w(TAG, "HDR dynamic range resolve failed, using SDR session", e);
-                    mPendingVideoDynamicRange = 0L;
-                }
-                if (mPendingVideoDynamicRange
-                        == android.hardware.camera2.params.DynamicRangeProfiles.STANDARD) {
-                    allowHdr = false;
-                    Log.w(TAG, "no 10-bit dynamic range profile, recording SDR");
-                    showToast(R.string.video_hdr_camera_unsupported);
-                }
-            }
-            setUpMediaRecorder(allowHdr);
-            mVideoRecorderSurface = mMediaRecorder.getSurface();
-            surfaces = Arrays.asList(surface, mVideoRecorderSurface);
-            if (!mRecorderTargetAdded) {
-                mPreviewRequestBuilder.addTarget(mVideoRecorderSurface);
-                mRecorderTargetAdded = true;
-            }
-        } else if (isVideoMode()) {
-            // Idle VIDEO preview: record-ready session with the preview surface
-            // only. Still ImageReaders stay out so no photo bandwidth is spent
-            // and starting a recording needs no session rebuild.
-            surfaces = Arrays.asList(surface);
-        }
         mHalStreamInSession = surfaces.contains(surface);
         return surfaces;
     }
@@ -6760,9 +6966,27 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         stopRecordingVideo();
     }
 
+    /**
+     * Cleanly stops repeating requests before rebuilding the capture session
+     * (e.g. preview -> record or record -> preview). Avoids calling
+     * {@code session.close()} here because Camera3Device already tears down
+     * the old session on {@code createCaptureSession()} and closing it first
+     * triggers an unnecessary intermediate {@code configure_streams(0)}.
+     */
+    private void closeSessionBeforeRebuild() {
+        CameraCaptureSession session = mCaptureSession;
+        mCaptureSession = null;
+        if (session == null) return;
+        try {
+            session.stopRepeating();
+        } catch (Exception ignored) {
+        }
+    }
+
     public void VideoStart() {
         cancelLogicalZoom();
         if (mIsRecordingVideo || mCameraDevice == null) return;
+        closeSessionBeforeRebuild();
         mIsRecordingVideo = true;
         createCameraPreviewSession(false);
     }
@@ -6820,49 +7044,139 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         return null;
     }
 
+    static String buildVideoSessionFallbackKey(String deviceId, boolean hdr, String scope, int sessionType) {
+        return (deviceId == null ? "" : deviceId) + "|" + (hdr ? "hdr" : "sdr")
+                + "|" + (scope == null ? "" : scope) + "|" + sessionType;
+    }
+
+    private static void markVideoSessionFallback(String key) {
+        if (key == null || key.isEmpty()) return;
+        synchronized (VIDEO_SESSION_TYPE_FALLBACK) {
+            VIDEO_SESSION_TYPE_FALLBACK.add(key);
+        }
+    }
+
+    /**
+     * Pure helper for selecting the effective video session type given an
+     * optional override string, per-sensor fallback, and runtime bypass set.
+     * Returned array is {@code [effectiveSessionType, usedOverride (0/1)]}.
+     */
+    static int[] selectVideoSessionType(String rawOverride, int sensorFallback,
+            String deviceId, boolean hdr, String scope, Set<String> bypassedKeys) {
+        int value = sensorFallback;
+        boolean usingOverride = false;
+        if (rawOverride != null && !rawOverride.isEmpty()) {
+            try {
+                int parsed = Integer.parseInt(rawOverride);
+                if (parsed >= 0 && parsed <= 65535) {
+                    value = parsed;
+                    usingOverride = true;
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        if (bypassedKeys != null) {
+            String key = buildVideoSessionFallbackKey(deviceId, hdr, scope, value);
+            if (usingOverride && bypassedKeys.contains(key)) {
+                value = sensorFallback;
+                usingOverride = false;
+                key = buildVideoSessionFallbackKey(deviceId, hdr, scope, value);
+            }
+            if (!usingOverride && value != SessionConfiguration.SESSION_REGULAR
+                    && bypassedKeys.contains(key)) {
+                value = SessionConfiguration.SESSION_REGULAR;
+            }
+        }
+        return new int[]{value, usingOverride ? 1 : 0};
+    }
+
+    /**
+     * Arms a frame-freshness watchdog for vendor video sessions. If the HAL
+     * stalls mid-stream (e.g. OPlus EISv3/EVA2 deadlock after frame 5), marks
+     * the vendor session type for runtime fallback and restarts cleanly without
+     * altering user JSON preferences.
+     */
+    private void armVideoSessionWatchdog(final int sessionToken,
+            final CameraCaptureSession configuredSession) {
+        final long configuredNs = SystemClock.elapsedRealtimeNanos();
+        mVideoSessionConfiguredAtNs = configuredNs;
+        mVideoSessionLastFrameAtNs = 0L;
+        final String overrideKey = mLastVideoSessionOverrideKey;
+        final int usedType = mLastVideoSessionTypeUsed;
+        if (overrideKey == null || usedType == SessionConfiguration.SESSION_REGULAR) {
+            return;
+        }
+        final int watchdogToken = ++mVideoSessionWatchdogToken;
+        mMainHandler.postDelayed(() -> {
+            if (watchdogToken != mVideoSessionWatchdogToken) return;
+            if (sessionToken != openToken.get() || !isCameraResumed || !isVideoMode()) return;
+            if (mCaptureSession != configuredSession) return;
+            long nowNs = SystemClock.elapsedRealtimeNanos();
+            long lastNs = mVideoSessionLastFrameAtNs;
+            boolean starved = (lastNs < configuredNs)
+                    || (nowNs - lastNs > VIDEO_SESSION_FRAME_STALL_NS);
+            if (!starved) return;
+            Log.w(TAG, "Video session stalled (sessionType=" + usedType
+                    + ", key=" + overrideKey + "); falling back");
+            markVideoSessionFallback(overrideKey);
+            if (mIsRecordingVideo) {
+                unwindVideoRecording("video session stalled");
+            }
+            restartCamera();
+        }, VIDEO_SESSION_WATCHDOG_MS);
+    }
+
     /**
      * Effective capture-session type for a video session. Uses the video HDR
-     * entry when HDR is engaged (or requested, for the pre-record preview),
-     * else the video SDR entry; an empty/unparsable entry falls back to the
-     * sensor-configured {@link #sessionType}, so untouched settings behave
-     * exactly as today. Applies to every VIDEO-mode session (preview and
-     * record), matching stock camcorders.
+     * entry only when 10-bit HDR recording is actually engaged (idle preview
+     * has no recorder surface and no 10-bit DynamicRangeProfile, so vendor HDR
+     * recording modes such as OPlus 0x8021 EISv3 wedge/crash CamX on preview).
+     * Falls back to the video SDR entry, then the sensor-configured
+     * {@link #sessionType}, and finally {@code SESSION_REGULAR} (0) if a vendor
+     * mode stalled or crashed the HAL during this process.
      */
     private int resolveVideoSessionType() {
         int fallback = sessionType;
+        mLastVideoSessionOverrideKey = null;
+        mLastVideoSessionTypeUsed = fallback;
         try {
             if (mIsRecordingVideo && mHighSpeedRecording
                     && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 Log.d(TAG, "video session type=HIGH_SPEED for 60fps recording");
+                mLastVideoSessionTypeUsed = SessionConfiguration.SESSION_HIGH_SPEED;
                 return SessionConfiguration.SESSION_HIGH_SPEED;
             }
             if (!isVideoMode()) return fallback;
-            // While recording, HDR is only engaged if the 10-bit session
-            // actually resolved; before recording, go by the preference so the
-            // preview session already uses the HDR vendor type like the
-            // record session will.
-            boolean hdr = mIsRecordingVideo ? mVideoHdrActive : isVideoHdrRequested();
+            boolean hdr = mIsRecordingVideo && mVideoHdrActive;
             boolean selfie = isActiveCameraFrontFacing();
             String resolution = getActiveVideoResolution();
             int fpsMode = PhotonCamera.getSettings().getActiveFpsMode();
+            String scope = (selfie ? "selfie" : "back") + "/" + resolution + "/"
+                    + com.particlesdevs.photoncamera.settings.VideoScope.fpsToken(fpsMode);
+            String deviceId = getOpenDeviceId();
             String raw = hdr
                     ? PreferenceKeys.getVideoHdrSessionType(selfie, resolution, fpsMode)
                     : PreferenceKeys.getVideoSdrSessionType(selfie, resolution, fpsMode);
-            if (raw == null || raw.isEmpty()) return fallback;
-            int value = Integer.parseInt(raw);
-            if (value < 0 || value > 65535) {
-                Log.w(TAG, "video session type out of range: " + raw);
-                return fallback;
+            int[] resolved;
+            synchronized (VIDEO_SESSION_TYPE_FALLBACK) {
+                resolved = selectVideoSessionType(raw, fallback, deviceId, hdr, scope,
+                        VIDEO_SESSION_TYPE_FALLBACK);
             }
-            Log.d(TAG, "video session type override=" + value + " (per-sensor fallback=" + fallback
-                    + ", hdr=" + hdr + ", recording=" + mIsRecordingVideo
-                    + ", scope=" + (selfie ? "selfie" : "back") + "/" + resolution + "/"
-                    + com.particlesdevs.photoncamera.settings.VideoScope.fpsToken(fpsMode)
-                    + ", device=" + getOpenDeviceId() + ")");
+            int value = resolved[0];
+            boolean usingOverride = resolved[1] != 0;
+            mLastVideoSessionTypeUsed = value;
+            mLastVideoSessionOverrideKey = value == SessionConfiguration.SESSION_REGULAR
+                    ? null : buildVideoSessionFallbackKey(deviceId, hdr, scope, value);
+            if (usingOverride) {
+                Log.d(TAG, "video session type override=" + value + " (per-sensor fallback=" + fallback
+                        + ", hdr=" + hdr + ", recording=" + mIsRecordingVideo
+                        + ", scope=" + scope + ", device=" + deviceId + ")");
+            } else {
+                Log.d(TAG, "video session type=" + value + " (per-sensor fallback=" + fallback
+                        + ", hdr=" + hdr + ", recording=" + mIsRecordingVideo
+                        + ", scope=" + scope + ", device=" + deviceId + ")");
+            }
             return value;
-        } catch (NumberFormatException e) {
-            Log.w(TAG, "video session type unparsable, using sensor value " + fallback);
-            return fallback;
         } catch (Exception e) {
             Log.w(TAG, "resolveVideoSessionType failed", e);
             return fallback;
@@ -7302,6 +7616,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
 
     private void stopRecordingVideo() {
         if (!mIsRecordingVideo) return;
+        closeSessionBeforeRebuild();
         finishVideoRecording(true);
         createCameraPreviewSession(false);
     }
