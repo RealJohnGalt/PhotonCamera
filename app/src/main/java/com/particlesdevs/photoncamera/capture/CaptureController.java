@@ -127,6 +127,7 @@ import java.util.Set;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.BooleanSupplier;
 import android.media.Image;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -2741,29 +2742,52 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             CameraDevice device = mCameraDevice;
             MediaRecorder recorder = mMediaRecorder;
             Surface previewSurface = surface;
-            ImageReader preview = isProcessing ? null : mImageReaderPreview;
-            ImageReader raw = isProcessing ? null : mImageReaderRaw;
+            ImageReader preview = mImageReaderPreview;
+            ImageReader raw = mImageReaderRaw;
             mCaptureSession = null;
             mCameraDevice = null;
             mMediaRecorder = null;
             surface = null;
-            if (preview != null) mImageReaderPreview = null;
-            if (raw != null) mImageReaderRaw = null;
+            mImageReaderPreview = null;
+            mImageReaderRaw = null;
+            // A burst may still borrow Images from these readers (arrival
+            // copy / ZSL copy / processing). Detach admission now, but defer
+            // the actual close until the capture drains: closing a reader
+            // invalidates its acquired Images.
+            boolean readerBusy = captureBusy();
+            if (readerBusy) {
+                retireImageReader(preview, false);
+                retireImageReader(raw, true);
+            } else {
+                // Idle: the release runnable below still closes them after
+                // the session/device, but stop admission right away so no
+                // late frame can land in the saver during teardown.
+                try {
+                    if (preview != null) preview.setOnImageAvailableListener(null, null);
+                } catch (Exception ignored) {
+                }
+                try {
+                    if (raw != null) raw.setOnImageAvailableListener(null, null);
+                } catch (Exception ignored) {
+                }
+            }
             mState = STATE_CLOSED;
+            final ImageReader releasePreview = readerBusy ? null : preview;
+            final ImageReader releaseRaw = readerBusy ? null : raw;
             Runnable release = () -> {
                 closeResource(session);
                 closeResource(device);
-                closeResource(preview);
-                if (raw != null) {
+                closeResource(releasePreview);
+                if (releaseRaw != null) {
                     try {
                         if (mTextureView != null) mTextureView.flushRawHwImports();
                     } catch (Exception ignored) {}
                 }
-                closeResource(raw);
+                closeResource(releaseRaw);
                 if (recorder != null) closeResource(recorder::release);
                 if (previewSurface != null) closeResource(previewSurface::release);
             };
-            boolean async = (device != null || session != null || raw != null || preview != null);
+            boolean async = (device != null || session != null || releaseRaw != null || releasePreview != null);
             if (async) {
                 mCloseExecutor.execute(() -> {
                     try {
@@ -2789,6 +2813,74 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         } catch (Exception e) {
             Log.e(TAG, "Closing camera resource", e);
         }
+    }
+
+    /** A retired reader whose close is deferred until its capture drains. */
+    private static final class RetiredReader {
+        final BooleanSupplier busy;
+        final Runnable closer;
+
+        RetiredReader(BooleanSupplier busy, Runnable closer) {
+            this.busy = busy;
+            this.closer = closer;
+        }
+    }
+
+    private static final ArrayList<RetiredReader> RETIRED_READERS = new ArrayList<>();
+
+    /** True while a still/ZSL burst may still borrow buffers from a reader. */
+    private boolean captureBusy() {
+        return isProcessing || mStillCapturePending || zslQueue.hasWork();
+    }
+
+    /**
+     * Stops admission on a reader being replaced and closes it once no
+     * capture can still borrow its Images. ImageReader.close() invalidates
+     * every acquired Image, so closing eagerly mid-burst corrupts the copy
+     * or processing that reads those buffers. The RAW closer flushes cached
+     * EGLImage imports first (they pin gralloc refs behind HAL recovery).
+     * Safe to call when idle: closes immediately.
+     */
+    private void retireImageReader(ImageReader reader, boolean raw) {
+        if (reader == null) return;
+        try {
+            reader.setOnImageAvailableListener(null, null);
+        } catch (Exception ignored) {
+        }
+        Runnable closer = () -> {
+            if (raw) {
+                try {
+                    if (mTextureView != null) mTextureView.flushRawHwImports();
+                } catch (Exception ignored) {
+                }
+            }
+            closeResource(reader);
+        };
+        if (captureBusy()) {
+            synchronized (RETIRED_READERS) {
+                RETIRED_READERS.add(new RetiredReader(this::captureBusy, closer));
+            }
+            Log.d(TAG, "reader retired, close deferred until capture drains");
+        } else {
+            closeRetiredImageReadersIfIdle();
+            closer.run();
+        }
+    }
+
+    /** Runs deferred reader closers whose capture has drained. Called from
+     *  processing completion (SaverImplementation) and lifecycle edges. */
+    public static void closeRetiredImageReadersIfIdle() {
+        ArrayList<RetiredReader> due = new ArrayList<>();
+        synchronized (RETIRED_READERS) {
+            for (int i = RETIRED_READERS.size() - 1; i >= 0; i--) {
+                RetiredReader retired = RETIRED_READERS.get(i);
+                if (!retired.busy.getAsBoolean()) {
+                    due.add(retired);
+                    RETIRED_READERS.remove(i);
+                }
+            }
+        }
+        for (RetiredReader retired : due) retired.closer.run();
     }
 
     /**
@@ -3646,6 +3738,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
 
     /** Closes the session, device, readers and surfaces. Caller holds the lock. */
     private void closeCameraResourcesLocked() {
+        closeRetiredImageReadersIfIdle();
         if (mIsRecordingVideo) {
             if (mCaptureSession != null) {
                 try {
@@ -3663,24 +3756,19 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             mCameraDevice.close();
             mCameraDevice = null;
         }
+        // Detach both readers from the fields either way; retireImageReader
+        // flushes EGL imports (RAW) and defers the close while a burst may
+        // still borrow their Images instead of leaving stale readers here
+        // for the next configure to close unconditionally.
         if (null != mImageReaderPreview) {
-            if (!isProcessing) {
-                mImageReaderPreview.close();
-                mImageReaderPreview = null;
-            }
+            ImageReader preview = mImageReaderPreview;
+            mImageReaderPreview = null;
+            retireImageReader(preview, false);
         }
         if (null != mImageReaderRaw) {
-            if (!isProcessing) {
-                // Release GL-cached EGLImage imports first: they pin
-                // AHardwareBuffer refs that delay HAL device
-                // re-registration after close (open retries then fail
-                // with "unknown device" for seconds).
-                try {
-                    if (mTextureView != null) mTextureView.flushRawHwImports();
-                } catch (Exception ignored) {}
-                mImageReaderRaw.close();
-                mImageReaderRaw = null;
-            }
+            ImageReader raw = mImageReaderRaw;
+            mImageReaderRaw = null;
+            retireImageReader(raw, true);
         }
         if (null != mMediaRecorder) {
             mMediaRecorder.release();
@@ -4550,16 +4638,15 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             // VIDEO mode configures only the viewfinder (and optional
             // MediaRecorder) surfaces, so skip allocating unused 30-buffer
             // still ImageReaders and the RAW GPU gralloc probe.
-            if (mImageReaderPreview != null && !isProcessing) {
-                mImageReaderPreview.close();
+            if (mImageReaderPreview != null) {
+                ImageReader preview = mImageReaderPreview;
                 mImageReaderPreview = null;
+                retireImageReader(preview, false);
             }
-            if (mImageReaderRaw != null && !isProcessing) {
-                try {
-                    if (mTextureView != null) mTextureView.flushRawHwImports();
-                } catch (Exception ignored) {}
-                mImageReaderRaw.close();
+            if (mImageReaderRaw != null) {
+                ImageReader raw = mImageReaderRaw;
                 mImageReaderRaw = null;
+                retireImageReader(raw, true);
             }
         } else {
             ArrayList<Size> allTargets = getAllTargets();
@@ -4595,14 +4682,20 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             else {
                 preview = new Size(preview.getHeight()*aspect.getWidth()/aspect.getHeight(),preview.getHeight());
             }
-            if(mImageReaderPreview != null)
-                mImageReaderPreview.close();
+            if (mImageReaderPreview != null) {
+                ImageReader oldPreview = mImageReaderPreview;
+                mImageReaderPreview = null;
+                retireImageReader(oldPreview, false);
+            }
 
             mImageReaderPreview = createReaderWithRetry(preview.getWidth(), preview.getHeight(), mPreviewTargetFormat, maxjpg, 0);
             mImageReaderPreview.setOnImageAvailableListener(mOnYuvImageAvailableListener, mBackgroundHandler);
 
-            if(mImageReaderRaw != null)
-                mImageReaderRaw.close();
+            if (mImageReaderRaw != null) {
+                ImageReader oldRaw = mImageReaderRaw;
+                mImageReaderRaw = null;
+                retireImageReader(oldRaw, true);
+            }
             int preferredRawUsage;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && (PhotonCamera.getSettings().QuadBayer
                     || !(Build.BRAND.equalsIgnoreCase("oppo")
