@@ -26,7 +26,7 @@ void writeMerged(ivec2 p, vec4 v) { imageStore(Output,p,v); }
 // Support is in-place; only the first alternate must seed the reference.
 bool skipMissingWarp(ivec2 p) {
 #if !CFA_COVERAGE
-    if (unavailable(texelFetch(Aligned,p,0))) {
+    if (unavailable(imageLoad(Aligned,p))) {
         if (!supportInitialized) supportTexture(p,vec4(1));
         writeMerged(p,readBase(p));
         return true;
@@ -34,7 +34,7 @@ bool skipMissingWarp(ivec2 p) {
 #endif
     return false;
 }
-vec4 kernelTexel(ivec2 p) { return texelFetch(KernelMap,clamp(p,ivec2(0),kernelSize-1),0); }
+vec4 kernelTexel(ivec2 p) { return imageLoad(KernelMap,clamp(p,ivec2(0),kernelSize-1)); }
 // Explicit bilinear sampling with clamp-to-edge.
 vec4 sampleKernel(vec2 uv) {
     vec2 pos = uv*vec2(kernelSize) - 0.5;
