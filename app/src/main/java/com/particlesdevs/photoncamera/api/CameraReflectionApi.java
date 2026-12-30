@@ -24,25 +24,29 @@ import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.WeakHashMap;
 
 public class CameraReflectionApi {
-    /**
-     * Get camera characteristics keys using RestrictionBypass to access protected getKeys method
-     */
-    public static ArrayList<Object> getCameraCharacteristicsKeys(
-            CameraCharacteristics cameraCharacteristics,
-            int[] filterTags,
-            boolean includeSynthetic) {
-        try {
-            Log.d("CameraAPI", "getCameraCharacteristicsKeys called");
+    private static volatile Method sGetKeysMethod;
+    private static volatile Class<?> sCharacteristicsKeyClass;
+    private static volatile Class<?> sCaptureRequestKeyClass;
+    private static volatile Field sCharacteristicsPropertiesField;
+    private static volatile Method sMetadataSetBaseMethod;
+    private static volatile Field sCaptureResultResultsField;
+    private static volatile Method sMetadataSetResultMethod;
+    private static volatile Field sCaptureRequestSettingsField;
+    private static volatile Method sMetadataSetRequestMethod;
+    private static final Map<CameraCharacteristics, ArrayList<Object>> sCharacteristicsKeysCache =
+            new WeakHashMap<>();
 
-            // Get the CameraCharacteristics.Key class
-            Class<?> keyClass = Class.forName("android.hardware.camera2.CameraCharacteristics$Key");
-
-            // Use RestrictionBypass to get the protected getKeys method
-            // The method signature is: getKeys(Class<?> type, Class<TKey> keyClass, CameraMetadata<TKey> instance, int[] filterTags, boolean includeSynthetic)
+    private static Method resolveGetKeysMethod() {
+        Method cached = sGetKeysMethod;
+        if (cached != null) return cached;
+        synchronized (CameraReflectionApi.class) {
+            if (sGetKeysMethod != null) return sGetKeysMethod;
             Log.d("CameraAPI", "Attempting to get getKeys method from CameraMetadata class");
-            Method getKeysMethod = NativeEngine.getCameraMethod(
+            Method method = NativeEngine.getCameraMethod(
                     CameraMetadata.class,
                     "getKeys",
                     Class.class,
@@ -51,18 +55,49 @@ public class CameraReflectionApi {
                     int[].class,
                     boolean.class
             );
+            if (method != null) {
+                method.setAccessible(true);
+                Log.d("CameraAPI", "Found getKeys method: " + method);
+                sGetKeysMethod = method;
+            }
+            return method;
+        }
+    }
 
+    /**
+     * Get camera characteristics keys using RestrictionBypass to access protected getKeys method.
+     * Unfiltered results ({@code filterTags == null && includeSynthetic}) are cached per
+     * {@link CameraCharacteristics} instance because static camera characteristics do not change.
+     */
+    public static ArrayList<Object> getCameraCharacteristicsKeys(
+            CameraCharacteristics cameraCharacteristics,
+            int[] filterTags,
+            boolean includeSynthetic) {
+        if (cameraCharacteristics == null) return null;
+        boolean cacheable = (filterTags == null && includeSynthetic);
+        if (cacheable) {
+            synchronized (sCharacteristicsKeysCache) {
+                ArrayList<Object> cached = sCharacteristicsKeysCache.get(cameraCharacteristics);
+                if (cached != null) {
+                    return cached;
+                }
+            }
+        }
+        try {
+            Log.d("CameraAPI", "getCameraCharacteristicsKeys called");
+
+            Class<?> keyClass = sCharacteristicsKeyClass;
+            if (keyClass == null) {
+                keyClass = Class.forName("android.hardware.camera2.CameraCharacteristics$Key");
+                sCharacteristicsKeyClass = keyClass;
+            }
+
+            Method getKeysMethod = resolveGetKeysMethod();
             if (getKeysMethod == null) {
                 Log.e("CameraAPI", "Failed to find getKeys method");
                 return null;
             }
 
-            Log.d("CameraAPI", "Found getKeys method: " + getKeysMethod);
-
-            // Make the method accessible
-            getKeysMethod.setAccessible(true);
-
-            // Call the method with proper parameters
             @SuppressWarnings("unchecked")
             ArrayList<Object> result = (ArrayList<Object>) getKeysMethod.invoke(
                     cameraCharacteristics,
@@ -72,6 +107,12 @@ public class CameraReflectionApi {
                     filterTags,
                     includeSynthetic
             );
+
+            if (cacheable && result != null) {
+                synchronized (sCharacteristicsKeysCache) {
+                    sCharacteristicsKeysCache.put(cameraCharacteristics, result);
+                }
+            }
 
             Log.i("CameraAPI", "Successfully called getKeys method");
             return result;
@@ -86,33 +127,18 @@ public class CameraReflectionApi {
             int[] filterTags,
             boolean includeSynthetic) {
         try {
-            // Get the CameraCharacteristics.Key class
-            Class<?> keyClass = Class.forName("android.hardware.camera2.CaptureRequest$Key");
+            Class<?> keyClass = sCaptureRequestKeyClass;
+            if (keyClass == null) {
+                keyClass = Class.forName("android.hardware.camera2.CaptureRequest$Key");
+                sCaptureRequestKeyClass = keyClass;
+            }
 
-            // Use RestrictionBypass to get the protected getKeys method
-            // The method signature is: getKeys(Class<?> type, Class<TKey> keyClass, CameraMetadata<TKey> instance, int[] filterTags, boolean includeSynthetic)
-            Log.d("CameraAPI", "Attempting to get getKeys method from CameraMetadata class");
-            Method getKeysMethod = NativeEngine.getCameraMethod(
-                    CameraMetadata.class,
-                    "getKeys",
-                    Class.class,
-                    Class.class,
-                    CameraMetadata.class,
-                    int[].class,
-                    boolean.class
-            );
-
+            Method getKeysMethod = resolveGetKeysMethod();
             if (getKeysMethod == null) {
                 Log.e("CameraAPI", "Failed to find getKeys method");
                 return null;
             }
 
-            Log.d("CameraAPI", "Found getKeys method: " + getKeysMethod);
-
-            // Make the method accessible
-            getKeysMethod.setAccessible(true);
-
-            // Call the method with proper parameters
             @SuppressWarnings("unchecked")
             ArrayList<Object> result = (ArrayList<Object>) getKeysMethod.invoke(
                     captureRequest,
@@ -132,57 +158,73 @@ public class CameraReflectionApi {
     }
 
     public static <T> void set(CameraCharacteristics characteristics, CameraCharacteristics.Key<T> key, T value) {
+        if (characteristics == null) return;
         try {
-            //Class<?> metadataNativeClass = ReflectBypass.findClass("android/hardware/camera2/impl/CameraMetadataNative");
-            Field CameraMetadataNativeField = NativeEngine.getCameraField(CameraCharacteristics.class, "mProperties");
-            CameraMetadataNativeField.setAccessible(true);
-            Object CameraMetadataNative = CameraMetadataNativeField.get(characteristics);
-            assert CameraMetadataNative != null;
-            Method set = NativeEngine.getCameraMethod(CameraMetadataNative.getClass(), "setBase", CameraCharacteristics.Key.class, Object.class);
-            set.setAccessible(true);
-            set.invoke(CameraMetadataNative, key, value);
+            Field propertiesField = sCharacteristicsPropertiesField;
+            if (propertiesField == null) {
+                propertiesField = NativeEngine.getCameraField(CameraCharacteristics.class, "mProperties");
+                propertiesField.setAccessible(true);
+                sCharacteristicsPropertiesField = propertiesField;
+            }
+            Object cameraMetadataNative = propertiesField.get(characteristics);
+            assert cameraMetadataNative != null;
+            Method set = sMetadataSetBaseMethod;
+            if (set == null) {
+                set = NativeEngine.getCameraMethod(cameraMetadataNative.getClass(), "setBase", CameraCharacteristics.Key.class, Object.class);
+                set.setAccessible(true);
+                sMetadataSetBaseMethod = set;
+            }
+            set.invoke(cameraMetadataNative, key, value);
         } catch (Exception e) {
             Log.d("CameraAPI", "Failed to set CameraCharacteristics key:" + Log.getStackTraceString(e));
         }
     }
 
     public static <T> void set(CaptureResult.Key<T> key, T value) {
-        try {
-            Field CameraMetadataNativeField = NativeEngine.getCameraField(CaptureResult.class, "mResults");
-            CameraMetadataNativeField.setAccessible(true);
-            Object CameraMetadataNative = CameraMetadataNativeField.get(CaptureController.mCaptureResult);
-            assert CameraMetadataNative != null;
-            Method set = NativeEngine.getCameraMethod(CameraMetadataNative.getClass(), "set", CaptureResult.Key.class, Object.class);
-            set.setAccessible(true);
-            set.invoke(CameraMetadataNative, key, value);
-        } catch (Exception e) {
-            Log.d("CameraAPI", "Failed to set CaptureResult key:" + Log.getStackTraceString(e));
-        }
+        set(key, value, CaptureController.mCaptureResult);
     }
 
     public static <T> void set(CaptureResult.Key<T> key, T value, CaptureResult res) {
+        if (res == null) return;
         try {
-            Field CameraMetadataNativeField = NativeEngine.getCameraField(CaptureResult.class, "mResults");
-            CameraMetadataNativeField.setAccessible(true);
-            Object CameraMetadataNative = CameraMetadataNativeField.get(res);
-            assert CameraMetadataNative != null;
-            Method set = NativeEngine.getCameraMethod(CameraMetadataNative.getClass(), "set", CaptureResult.Key.class, Object.class);
-            set.setAccessible(true);
-            set.invoke(CameraMetadataNative, key, value);
+            Field resultsField = sCaptureResultResultsField;
+            if (resultsField == null) {
+                resultsField = NativeEngine.getCameraField(CaptureResult.class, "mResults");
+                resultsField.setAccessible(true);
+                sCaptureResultResultsField = resultsField;
+            }
+            Object cameraMetadataNative = resultsField.get(res);
+            assert cameraMetadataNative != null;
+            Method set = sMetadataSetResultMethod;
+            if (set == null) {
+                set = NativeEngine.getCameraMethod(cameraMetadataNative.getClass(), "set", CaptureResult.Key.class, Object.class);
+                set.setAccessible(true);
+                sMetadataSetResultMethod = set;
+            }
+            set.invoke(cameraMetadataNative, key, value);
         } catch (Exception e) {
             Log.d("CameraAPI", "Failed to set CaptureResult key:" + Log.getStackTraceString(e));
         }
     }
 
     public static <T> void set(CaptureRequest request, CaptureRequest.Key<T> key, T value) {
+        if (request == null) return;
         try {
-            Field CameraMetadataNativeField = NativeEngine.getCameraField(CaptureRequest.class, "mLogicalCameraSettings");
-            CameraMetadataNativeField.setAccessible(true);
-            Object CameraMetadataNative = CameraMetadataNativeField.get(request);
-            assert CameraMetadataNative != null;
-            Method set = NativeEngine.getCameraMethod(CameraMetadataNative.getClass(), "set", CaptureRequest.Key.class, Object.class);
-            set.setAccessible(true);
-            set.invoke(CameraMetadataNative, key, value);
+            Field settingsField = sCaptureRequestSettingsField;
+            if (settingsField == null) {
+                settingsField = NativeEngine.getCameraField(CaptureRequest.class, "mLogicalCameraSettings");
+                settingsField.setAccessible(true);
+                sCaptureRequestSettingsField = settingsField;
+            }
+            Object cameraMetadataNative = settingsField.get(request);
+            assert cameraMetadataNative != null;
+            Method set = sMetadataSetRequestMethod;
+            if (set == null) {
+                set = NativeEngine.getCameraMethod(cameraMetadataNative.getClass(), "set", CaptureRequest.Key.class, Object.class);
+                set.setAccessible(true);
+                sMetadataSetRequestMethod = set;
+            }
+            set.invoke(cameraMetadataNative, key, value);
         } catch (Exception e) {
             Log.d("CameraAPI", "Failed to set CaptureRequest key:" + Log.getStackTraceString(e));
         }
