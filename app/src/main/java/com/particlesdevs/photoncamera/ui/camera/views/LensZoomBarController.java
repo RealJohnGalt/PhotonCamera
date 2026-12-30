@@ -154,6 +154,11 @@ public class LensZoomBarController implements Swipe.ZoomGestureListener {
         // The lens set changes when the facing flips or lenses load; re-evaluate
         // whether the pill should be shown (single-lens devices hide it when collapsed).
         auxButtons.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> updateBarVisibility(true));
+        // Layout changes alone miss the selfie->rear return: refreshZoomRange()
+        // runs before binding rebuilds the buttons (still single-lens), and
+        // once the bar is GONE the buttons never lay out to fire the listener
+        // above. Child add/remove fires even while GONE, so re-evaluate there.
+        auxButtons.addOnChildChangeListener(() -> updateBarVisibility(true));
         applyPosition(PreferenceKeys.getLensBarPosition(), false);
         setAlwaysShowZoomBar(PreferenceKeys.isAlwaysShowZoomBarOn(), false);
     }

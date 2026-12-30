@@ -89,6 +89,27 @@ public class AuxButtonsLayout extends SelectorPillLayout {
         }
     }
 
+    private final ArrayList<Runnable> childChangeListeners = new ArrayList<>();
+
+    /** Notified whenever lens buttons are added/removed, even while this
+     *  layout sits inside a GONE parent (where no layout pass runs). The
+     *  lens bar uses it to re-evaluate pill visibility on facing flips. */
+    public void addOnChildChangeListener(Runnable listener) {
+        childChangeListeners.add(listener);
+    }
+
+    @Override
+    public void onViewAdded(View child) {
+        super.onViewAdded(child);
+        for (Runnable listener : childChangeListeners) listener.run();
+    }
+
+    @Override
+    public void onViewRemoved(View child) {
+        super.onViewRemoved(child);
+        for (Runnable listener : childChangeListeners) listener.run();
+    }
+
     private static String getAuxButtonName(float zoomFactor) {
         return String.format(Locale.US, "%.1fx", zoomFactor).replace(".0", "");
     }
