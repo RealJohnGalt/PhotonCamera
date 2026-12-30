@@ -161,11 +161,11 @@ Warp PreciseAlignment::estimate(const std::vector<std::uint16_t>& frame, float e
     thread_local Buffer<std::uint8_t> guide8Scratch;
     thread_local Buffer<float> denseScratch;
     auto ensure2d = [](auto& buffer, int a, int b) {
-        if (buffer.dim(0).extent() != a || buffer.dim(1).extent() != b)
+        if (buffer.dimensions() != 2 || buffer.dim(0).extent() != a || buffer.dim(1).extent() != b)
             buffer = std::decay_t<decltype(buffer)>(a, b);
     };
-    if (motionScratch.dim(0).extent() != 2 || motionScratch.dim(1).extent() != nx ||
-        motionScratch.dim(2).extent() != ny)
+    if (motionScratch.dimensions() != 3 || motionScratch.dim(0).extent() != 2 ||
+        motionScratch.dim(1).extent() != nx || motionScratch.dim(2).extent() != ny)
         motionScratch = Buffer<float>(2, nx, ny);
     Buffer<float>& motion = motionScratch;
     int status;
@@ -200,8 +200,8 @@ Warp PreciseAlignment::estimate(const std::vector<std::uint16_t>& frame, float e
     if (s.refine) {
         nx = tileCount(s.w / 2);
         ny = tileCount(s.h / 2);
-        if (denseScratch.dim(0).extent() != 2 || denseScratch.dim(1).extent() != nx ||
-            denseScratch.dim(2).extent() != ny)
+        if (denseScratch.dimensions() != 3 || denseScratch.dim(0).extent() != 2 ||
+            denseScratch.dim(1).extent() != nx || denseScratch.dim(2).extent() != ny)
             denseScratch = Buffer<float>(2, nx, ny);
         if (!refine_net_run(s.network.get(), guide.data(), guide.dim(1).stride(), motionResult.data(),
                             motionResult.number_of_elements(), denseScratch.data(),
