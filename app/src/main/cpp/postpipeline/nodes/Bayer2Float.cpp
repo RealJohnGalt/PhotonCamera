@@ -102,6 +102,10 @@ void constrainedHighlights(PostState& s, const BayerSettings& raw, Size offset) 
 
     hl_finish::Parameters p;
     configure(p);
+    // Downstream demosaic assumes the canonical RGGB CFA plane (as
+    // tofloat_bayer produces); the finish pass stores there, not at
+    // sensor coordinates. Parity carries the crop-offset parity term.
+    p.Parity = parity;
     const auto& wp = s.settings.whitePoint;
     p.WhitePoint = {wp[0], wp[1], wp[1], wp[2]};
     for (float& v : p.WhitePoint) {

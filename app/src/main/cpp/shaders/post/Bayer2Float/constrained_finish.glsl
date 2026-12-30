@@ -155,13 +155,15 @@ vec4 calibrated(ivec2 p) {
 }
 
 void main() {
-    // Scalar layout: one invocation per 2x2 quad, stores go to the actual
-    // sensor site coordinates (calibrated() applies SourceShift internally
-    // for gain sampling; sites are at 2*q + SourceShift).
+    // Scalar layout: one invocation per 2x2 quad (calibrated() applies
+    // SourceShift internally for sensor-side reads
+    // for gain sampling; sites are at 2*q + SourceShift). Stores use
+    // canonical RGGB coordinates (2*q + Parity, matching tofloat_bayer's
+    // anchoring that Amaze/demosaic assume).
     ivec2 q = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = textureSize(InputBuffer, 0);
     vec4 v = calibrated(q);
-    ivec2 xy = 2*q + SourceShift;
+    ivec2 xy = 2*q + Parity;
     if (xy.x >= 0 && xy.x < size.x && xy.y >= 0 && xy.y < size.y)
         imageStore(Calibrated, xy, vec4(v.x, 0., 0., 1.));
     if (xy.x + 1 < size.x && xy.y >= 0 && xy.y < size.y)
