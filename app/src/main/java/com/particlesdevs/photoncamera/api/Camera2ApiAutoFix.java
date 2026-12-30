@@ -16,6 +16,10 @@ import com.particlesdevs.photoncamera.capture.CaptureController;
 import com.particlesdevs.photoncamera.processing.parameters.ExposureIndex;
 
 import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Set;
+import java.util.WeakHashMap;
 
 import static android.hardware.camera2.CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE;
 import static android.hardware.camera2.CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE;
@@ -46,6 +50,8 @@ import static android.hardware.camera2.CaptureResult.TONEMAP_CURVE;
 @SuppressWarnings("ALL")
 public class Camera2ApiAutoFix {
     private static final String TAG = "Camera2ApiAutoFix";
+    private static final Set<CameraCharacteristics> sInitializedCharacteristics =
+            Collections.newSetFromMap(new WeakHashMap<>());
     private CameraCharacteristics characteristics;
     private CaptureResult result;
 
@@ -58,10 +64,19 @@ public class Camera2ApiAutoFix {
     }
 
     public static void Init() {
-        Camera2ApiAutoFix fix = new Camera2ApiAutoFix(CaptureController.mCameraCharacteristics);
-        fix.ExposureTime();
+        CameraCharacteristics chars = CaptureController.mCameraCharacteristics;
+        if (chars == null) return;
+        synchronized (sInitializedCharacteristics) {
+            if (sInitializedCharacteristics.contains(chars)) return;
+        }
+        Camera2ApiAutoFix fix = new Camera2ApiAutoFix(chars);
+        ArrayList<Object> keys = CameraReflectionApi.getCameraCharacteristicsKeys(chars, null, true);
+        fix.ExposureTime(keys);
         fix.ExposureCompensation();
-        fix.ISO();
+        fix.ISO(keys);
+        synchronized (sInitializedCharacteristics) {
+            sInitializedCharacteristics.add(chars);
+        }
     }
 
     public static void Apply() {
@@ -107,7 +122,7 @@ public class Camera2ApiAutoFix {
         return (((int) in * 100) % 100 == 0);
     }
 
-    private void ExposureTime() {
+    private void ExposureTime(ArrayList<Object> keys) {
         Range exprange = characteristics.get(SENSOR_INFO_EXPOSURE_TIME_RANGE);
         if (exprange == null) return;
         if ((long) exprange.getUpper() < ExposureIndex.sec / 7) {
@@ -119,7 +134,7 @@ public class Camera2ApiAutoFix {
             Range nrange = new Range(exprange.getLower(), (long) (ExposureIndex.sec * 5.2));
             CameraReflectionApi.set(characteristics, SENSOR_INFO_EXPOSURE_TIME_RANGE, nrange);
         }
-        var keys = CameraReflectionApi.getCameraCharacteristicsKeys(characteristics, null, true);
+        if (keys == null) return;
 
         for (Object keyObj : keys) {
             try {
@@ -161,10 +176,9 @@ public class Camera2ApiAutoFix {
         }
     }
 
-    private void ISO() {
+    private void ISO(ArrayList<Object> keys) {
         Range exprange = characteristics.get(SENSOR_INFO_SENSITIVITY_RANGE);
-        if (exprange == null) return;
-        var keys = CameraReflectionApi.getCameraCharacteristicsKeys(characteristics, null, true);
+        if (exprange == null || keys == null) return;
         for (Object keyObj : keys) {
             try {
                 if (keyObj instanceof CameraCharacteristics.Key<?>) {
