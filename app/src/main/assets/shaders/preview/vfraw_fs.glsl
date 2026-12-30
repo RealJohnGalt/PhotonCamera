@@ -28,7 +28,7 @@ uniform vec2 uCropSize;      // crop rect size, raw px
 uniform vec2 uOutSize;       // output (FBO) pixel dimensions
 uniform vec3 uNeutral;       // neutral point (peaking luma + B2F-domain exposure)
 uniform float uPeak;
-uniform float uHlClip;       // opposed-reconstruction clip threshold (0 = off)
+uniform float uHlClip;       // constrained-lite highlight rail, WP units (0 = off)
 // Tone trunk (mirrors stills Initial/ModernInitial; model 0 = off)
 uniform int uToneModel;      // 0 off, 1 curve (Initial), 2 modern
 uniform sampler2D uExposureCurve;
@@ -113,6 +113,35 @@ float lumAt(ivec2 px) {
     return normAt(px) / max(neutralOf(channelAt(px)), 1e-4);
 }
 
+// Constrained-lite highlight recovery: the stills Constrained path needs
+// tile context + an MLP finish, which a single fused VF pass cannot run.
+// This replicates its gates per pixel: a channel near the rail is lifted
+// toward the cube-root opposed estimate only when the opposed channels
+// retain headroom, the green witness has headroom (R/B clips) or R/B do
+// (G clip), and the neighborhood is not uniformly railed (edge spread
+// partial-credit in flat areas). wp is white-point-normalized; rail is
+// uHlClip in wp units. Never darkens a measured value.
+vec3 constrainedLite(vec3 wp, float rail, float edge) {
+    vec3 w = wp / rail;
+    if (max(max(w.r, w.g), w.b) < 0.85) return wp;
+    vec3 m = pow(max(w, vec3(0.0)), vec3(1.0 / 3.0));
+    float edgeGate = mix(0.35, 1.0, smoothstep(0.02, 0.12, edge));
+    float greenHead = smoothstep(0.04, 0.37, 1.0 - w.g);
+    float witR = smoothstep(0.55, 0.90, w.r) * greenHead;
+    float witB = smoothstep(0.55, 0.90, w.b) * greenHead;
+    float witG = smoothstep(0.55, 0.90, w.g) * smoothstep(0.0, 0.30, 1.0 - 0.5 * (w.r + w.b));
+    float oppMeanR = 0.5 * (w.g + w.b);
+    float oppMeanG = 0.5 * (w.r + w.b);
+    float oppMeanB = 0.5 * (w.r + w.g);
+    float sR = smoothstep(0.85, 1.0, w.r) * witR * smoothstep(0.0, 0.35, 1.0 - oppMeanR) * edgeGate;
+    float sG = smoothstep(0.85, 1.0, w.g) * witG * smoothstep(0.0, 0.35, 1.0 - oppMeanG) * edgeGate;
+    float sB = smoothstep(0.85, 1.0, w.b) * witB * smoothstep(0.0, 0.35, 1.0 - oppMeanB) * edgeGate;
+    w.r = mix(w.r, max(w.r, pow(0.5 * (m.g + m.b), 3.0)), clamp(sR, 0.0, 1.0));
+    w.g = mix(w.g, max(w.g, pow(0.5 * (m.r + m.b), 3.0)), clamp(sG, 0.0, 1.0));
+    w.b = mix(w.b, max(w.b, pow(0.5 * (m.r + m.g), 3.0)), clamp(sB, 0.0, 1.0));
+    return w * rail;
+}
+
 ivec2 nearestOfChannel(int ch, ivec2 center) {
     for (int dy = -2; dy <= 2; dy++) {
         for (int dx = -2; dx <= 2; dx++) {
@@ -186,7 +215,7 @@ vec3 hsv2rgb(vec3 c) {
 }
 // No highlight desaturation here, matching stills as shipped (its
 // desaturateHighlights call is disabled): hue in highlights is preserved
-// by WP-domain clipping (normAt) plus opposed reconstruction (both
+// by WP-domain clipping (normAt) plus constrained-lite recovery (both
 // branches below) and the ratio-softening Reinhard. The previous finder
 // desat (knee 0.85, linear pre-Reinhard) whitened bright saturated
 // surfaces (sunlit orange plastic -> white) that stills keeps saturated.
@@ -277,32 +306,6 @@ void main() {
         float dl = normAt(p + ivec2(-1, 1));
         float dr = normAt(p + ivec2(1, 1));
         int ch = channelAt(p);
-        if (uHlClip > 0.0) {
-            // Opposed highlight reconstruction (Bayer2Float hlRefavg):
-            // lift a clipped sample toward the cube-root mean of the
-            // opposed channels in its 3x3 neighbourhood.
-            float ctrW = ctr / max(neutralOf(ch), 1e-4);
-            if (ctrW >= uHlClip) {
-                vec3 csum = vec3(0.0);
-                vec3 ccnt = vec3(0.0);
-                for (int dy = -1; dy <= 1; dy++) {
-                    for (int dx = -1; dx <= 1; dx++) {
-                        ivec2 tp = clampPx(p + ivec2(dx, dy));
-                        int tc = channelAt(tp);
-                        float wv = normAt(tp) / max(neutralOf(tc), 1e-4);
-                        if (tc == 0) { csum.r += wv; ccnt.r += 1.0; }
-                        else if (tc == 1) { csum.g += wv; ccnt.g += 1.0; }
-                        else { csum.b += wv; ccnt.b += 1.0; }
-                    }
-                }
-                float m0 = pow(csum.r / max(ccnt.r, 1.0), 1.0 / 3.0);
-                float m1 = pow(csum.g / max(ccnt.g, 1.0), 1.0 / 3.0);
-                float m2 = pow(csum.b / max(ccnt.b, 1.0), 1.0 / 3.0);
-                float opp = (ch == 0) ? 0.5 * (m1 + m2) : (ch == 1) ? 0.5 * (m0 + m2) : 0.5 * (m0 + m1);
-                float oppVal = opp * opp * opp;
-                if (oppVal > ctrW) ctr = oppVal * neutralOf(ch);
-            }
-        }
         col = vec3(0.0);
         if (ch == 1) {
             col.g = ctr;
@@ -321,6 +324,20 @@ void main() {
             col.b = ctr;
             col.g = 0.25 * (l + r + u + d);
             col.r = 0.25 * (ul + ur + dl + dr);
+        }
+        if (uHlClip > 0.0) {
+            // Constrained-lite on the assembled pixel (replaces the old
+            // per-sample opposed lift, which ran pre-demosaic). Edge
+            // evidence is the centre-vs-neighbours WP luma spread.
+            vec3 wpCol = col / max(uNeutral, vec3(1e-4));
+            if (max(max(wpCol.r, wpCol.g), wpCol.b) >= 0.85 * uHlClip) {
+                float tapL = l / max(neutralOf(channelAt(clampPx(p + ivec2(-1, 0)))), 1e-4);
+                float tapR = r / max(neutralOf(channelAt(clampPx(p + ivec2(1, 0)))), 1e-4);
+                float tapU = u / max(neutralOf(channelAt(clampPx(p + ivec2(0, -1)))), 1e-4);
+                float tapD = d / max(neutralOf(channelAt(clampPx(p + ivec2(0, 1)))), 1e-4);
+                float edge = abs(ctr / max(neutralOf(ch), 1e-4) - 0.25 * (tapL + tapR + tapU + tapD));
+                col = constrainedLite(wpCol, uHlClip, edge) * uNeutral;
+            }
         }
         if (uPeak > 0.5) {
             float lumN = 0.25 * (lumAt(p + ivec2(-1, 0)) + lumAt(p + ivec2(1, 0))
@@ -358,7 +375,7 @@ void main() {
                 else if (ch == 1) { acc.g += v; cnt.g += 1.0; }
                 else { acc.b += v; cnt.b += 1.0; }
 #endif
-                if (uPeak > 0.5) {
+                if (uPeak > 0.5 || uHlClip > 0.0) {
                     float lum = v / max(neutralOf(ch), 1e-4);
                     lsum += lum; lsq += lum * lum; ln++;
                 }
@@ -373,33 +390,14 @@ void main() {
         if (cnt.r < 0.5) col.r = normAt(nearestOfChannel(0, pc));
         if (cnt.g < 0.5) col.g = normAt(nearestOfChannel(1, pc));
         if (cnt.b < 0.5) col.b = normAt(nearestOfChannel(2, pc));
-        if (uHlClip > 0.0) {
-            // Opposed highlight reconstruction for the area branch (same
-            // cube-root opposed-mean rule as the point branch / stills
-            // Bayer2Float, applied to the footprint channel means): lift a
-            // WP-clipped channel toward the opposed channels' estimate so
-            // saturated brights keep their hue instead of clipping white.
-            vec3 wpMean = col / max(uNeutral, vec3(1e-4));
-            vec3 m = pow(max(wpMean, vec3(0.0)), vec3(1.0 / 3.0));
-            if (wpMean.r >= uHlClip) {
-                float opp = 0.5 * (m.g + m.b);
-                float oppVal = opp * opp * opp;
-                if (oppVal > wpMean.r) col.r = oppVal * uNeutral.r;
-            }
-            if (wpMean.g >= uHlClip) {
-                float opp = 0.5 * (m.r + m.b);
-                float oppVal = opp * opp * opp;
-                if (oppVal > wpMean.g) col.g = oppVal * uNeutral.g;
-            }
-            if (wpMean.b >= uHlClip) {
-                float opp = 0.5 * (m.r + m.g);
-                float oppVal = opp * opp * opp;
-                if (oppVal > wpMean.b) col.b = oppVal * uNeutral.b;
-            }
-        }
-        if (uPeak > 0.5 && ln > 0) {
+        if (ln > 0) {
             float mean = lsum / float(ln);
             peakDiff = sqrt(max(lsq / float(ln) - mean * mean, 0.0));
+        }
+        if (uHlClip > 0.0) {
+            // Constrained-lite on the footprint means; the footprint WP
+            // luma spread (peakDiff) is the edge evidence.
+            col = constrainedLite(col / max(uNeutral, vec3(1e-4)), uHlClip, peakDiff) * uNeutral;
         }
     }
 

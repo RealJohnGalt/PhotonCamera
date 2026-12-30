@@ -1249,7 +1249,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private volatile float mToneSaturationRed = 1f;
     private volatile float[] mToneMapCoeffs = new float[]{0f, 2.625f, 0.5f, 0f};
     private volatile float mRawHwFocusX = 0.5f, mRawHwFocusY = 0.5f; // pinch focus, sensor UV
-    private volatile float mHlClip; // opposed-reconstruction threshold (0 = off)
+    private volatile float mHlClip; // constrained-lite highlight rail, WP units (0 = off)
     private int uFusedHlClip;
     private volatile float mExposureOn;
     private volatile float mAdaptiveWhitePoint = 1f;
@@ -1955,7 +1955,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         mHwConfigVersion++;
     }
 
-    /** Opposed highlight reconstruction threshold for the fused point branch (0 = off). */
+    /** Constrained-lite highlight rail for the fused RAW pass (0 = off). */
     public void setRawHwHighlightInpaint(float hlClipThreshold) {
         mHlClip = hlClipThreshold;
         mHwConfigVersion++;
