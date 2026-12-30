@@ -325,16 +325,6 @@ public class PhotonCamera extends Application {
             }
         });
 
-        executorService.execute(() -> {
-            // Warm MediaCodecList codec/HDR probes off the main thread so the
-            // first switch to VIDEO mode does not stall UI for ~50ms.
-            try {
-                com.particlesdevs.photoncamera.processing.encoder.VideoCodecSupport.hasHevcEncoder();
-                com.particlesdevs.photoncamera.processing.encoder.VideoCodecSupport.isHdrVideoSupported();
-            } catch (Throwable ignored) {
-            }
-        });
-
         SensorManager sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         mGravity = new Gravity(sensorManager);
