@@ -109,9 +109,6 @@ public class SaverImplementation {
         public void onFinished() {
             //clearImageReader(imageReader);
             CaptureController.isProcessing = false;
-            // A reader retired mid-burst can finally close now that its
-            // borrowed Images are done.
-            CaptureController.closeRetiredImageReadersIfIdle();
         }
     };
     public SaverImplementation(ProcessingEventsListener processingEventsListener){
