@@ -2282,6 +2282,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         // pause/resume lifecycle resets).
         mCameraDevice = cameraDevice;
         mImageSaver = new ImageSaver(cameraEventsListener);
+        // A photo cut off by closing the last camera never reports its end.
+        mStillCapturePending = false;
         createCameraPreviewSession(false);
     }
 
@@ -6789,6 +6791,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 }
             }
         } catch (CameraAccessException e) {
+            mStillCapturePending = false;
             Log.e(TAG, Log.getStackTraceString(e));
         }
     }
