@@ -24,6 +24,7 @@ import com.particlesdevs.photoncamera.app.PhotonCamera;
 import javax.microedition.khronos.egl.EGL10;
 import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.egl.EGLDisplay;
+import javax.microedition.khronos.egl.EGLSurface;
 
 public class GLPreview extends GLSurfaceView {
     MainRenderer mRenderer;
@@ -78,6 +79,7 @@ public class GLPreview extends GLSurfaceView {
         mHdrSurfaceWanted = probeHdrSurface();
         if (mHdrSurfaceWanted) {
             setEGLConfigChooser(new HdrEglConfigChooser());
+            setEGLWindowSurfaceFactory(new HdrWindowSurfaceFactory());
         } else {
             setEGLConfigChooser(8, 8, 8, 8, 0, 0);
         }
@@ -90,8 +92,9 @@ public class GLPreview extends GLSurfaceView {
         try {
             Settings s = PhotonCamera.getSettings();
             boolean prefs = s != null && s.ultraHdr && s.ultraHdrPreview;
-            if (Build.VERSION.SDK_INT < 31) {
-                android.util.Log.i("HdrPreview", "probe: sdk<31 prefs=" + prefs);
+            // setExtendedRangeBrightness needs API 34, without it SDR frames end up on a PQ surface
+            if (Build.VERSION.SDK_INT < 34) {
+                android.util.Log.i("HdrPreview", "probe: sdk<34 prefs=" + prefs);
                 return false;
             }
             DisplayManager dm = (DisplayManager) getContext().getSystemService(Context.DISPLAY_SERVICE);
@@ -164,6 +167,36 @@ public class GLPreview extends GLSurfaceView {
             mHdrConfigFound = false;
             android.util.Log.i("HdrPreview", "chooser: no HDR config, falling back");
             return configs[0];
+        }
+    }
+
+    /** Re-tags the window as BT2020 PQ whenever a resize recreates the EGL surface. */
+    private class HdrWindowSurfaceFactory implements GLSurfaceView.EGLWindowSurfaceFactory {
+        @Override
+        public EGLSurface createWindowSurface(EGL10 egl, EGLDisplay display, EGLConfig config, Object window) {
+            EGLSurface surface;
+            try {
+                surface = egl.eglCreateWindowSurface(display, config, window, null);
+            } catch (IllegalArgumentException e) {
+                // surface already gone, GLSurfaceView retries on null
+                return null;
+            }
+            // eglCreateWindowSurface resets the window dataspace, so set it after
+            if (mHdrConfigFound && surface != null && surface != EGL10.EGL_NO_SURFACE) {
+                try {
+                    System.loadLibrary("ncnnMl");
+                    int rc = nativeSetDataSpace(((SurfaceHolder) window).getSurface(), 163971072); // ADATASPACE_BT2020_PQ
+                    android.util.Log.i("HdrPreview", "setDataSpace(create) rc=" + rc);
+                } catch (Throwable t) {
+                    android.util.Log.i("HdrPreview", "setDataSpace(create) failed: " + t);
+                }
+            }
+            return surface;
+        }
+
+        @Override
+        public void destroySurface(EGL10 egl, EGLDisplay display, EGLSurface surface) {
+            egl.eglDestroySurface(display, surface);
         }
     }
 
