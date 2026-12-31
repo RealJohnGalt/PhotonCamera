@@ -245,6 +245,10 @@ public class ToneSliderController {
         hideGroup(highlightsGroup, animate);
     }
 
+    public boolean isShown() {
+        return shown;
+    }
+
     /** Back closes the temporary sliders, never the ones that are always shown. */
     public boolean hidesOnBack() {
         return shown && !alwaysShow;
