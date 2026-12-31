@@ -64,6 +64,23 @@ public class HorizonHapticGateTest {
     }
 
     @Test
+    public void hoveringAtThePitchLimitFiresOnce() {
+        HorizonHapticGate gate = new HorizonHapticGate();
+        assertEquals(HorizonHapticGate.Zone.ROLL, gate.onAngles(0.4f, 59.9f, 0));
+        for (int i = 1; i < 20; i++) {
+            assertNull(gate.onAngles(0.4f, i % 2 == 0 ? 59.9f : 60.2f, i * 200L));
+        }
+    }
+
+    @Test
+    public void flatPhoneNeverFires() {
+        HorizonHapticGate gate = new HorizonHapticGate();
+        for (int i = 0; i < 20; i++) {
+            assertNull(gate.onAngles(i % 2 == 0 ? 0f : 40f, i < 10 ? 89f : -89f, i * 200L));
+        }
+    }
+
+    @Test
     public void resetRearms() {
         HorizonHapticGate gate = new HorizonHapticGate();
         assertEquals(HorizonHapticGate.Zone.NEAR, gate.onAngles(2.5f, 2.5f, 0));
