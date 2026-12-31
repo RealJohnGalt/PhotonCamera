@@ -5980,6 +5980,11 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         return zslQueue.hasWork();
     }
 
+    /** True while photo frames, Unlimited or RAW video are being exposed. */
+    public boolean isExposing() {
+        return onUnlimited || mStillCapturePending || mZslOnDemandBurst;
+    }
+
     public boolean isZslShutterBlocked() {
         if (!zslQueue.hasWork()) return false;
         return zslQueue.isBlocked() || !isZslMode() || (zslCapture.awaitingRefill() && isZslStreamingEnabled());
