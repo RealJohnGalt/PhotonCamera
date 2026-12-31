@@ -113,7 +113,7 @@ class MergeQueue {
     std::shared_ptr<kp::Sequence> initialUpload_;
     std::unique_ptr<GpuTimings> ctorStamps_;
     void awaitInitialUpload();
-    std::uint32_t frames = 0;
+    std::uint32_t frames = 0, resampledFrames = 0;
     // The reference already contributes one long exposure.
     std::uint32_t longCount = 2, shortCount = 1;
 

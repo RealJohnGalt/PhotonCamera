@@ -4,7 +4,13 @@
 // In sqrt space the alternating color offset is approximately constant.
 // The residual vanishes on both a quadratic ramp and a constant Bayer offset.
 layout(binding = 0, rgba16f) writeonly uniform image2D img_axes;
+#ifdef TCA4PYR
+// Pad the three-pixel skirt to four horizontally (packed-load alignment
+// upstream; harmless extra halo for the scalar path).
+const int w = LW + 8;
+#else
 const int w = LW + 6;
+#endif
 const int n = w * (LH + 6);
 shared float enc[n];
 vec2 axis(int i, int d) {
@@ -18,16 +24,26 @@ vec2 axis(int i, int d) {
                 + .375 * (enc[i] - .5 * (enc[i-2*d] + enc[i+2*d]));
     return vec2(green, abs(a - b));
 }
-void main() {
-    ivec2 start = ivec2(gl_WorkGroupID.xy) * ivec2(LW, LH) - 3;
+void stageAxes(ivec2 start) {
+    // Scalar-CFA adaptation: upstream's packed4 fast path is omitted (our
+    // CFA plane is one r16f sample per texel); the scalar loop below also
+    // serves TCA4PYR via encode().
     for (int j = int(gl_LocalInvocationIndex); j < n; j += LW * LH) {
         ivec2 q = mirroredCfa(start + ivec2(j % w, j / w), u_off, u_insize);
+#ifdef TCA4PYR
+        enc[j] = encode(texelFetch(u_cfa, q, 0).r);
+#else
         enc[j] = sqrt(max(texelFetch(u_cfa, q, 0).r, 0.0) + .0004);
+#endif
     }
+}
+void main() {
+    ivec2 start=ivec2(gl_WorkGroupID.xy)*ivec2(LW,LH)-ivec2((w-LW)/2,3);
+    stageAxes(start);
     barrier();
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(p, u_size))) return;
-    int i = (int(gl_LocalInvocationID.y) + 3) * w + int(gl_LocalInvocationID.x) + 3;
+    int i = (int(gl_LocalInvocationID.y) + 3) * w + int(gl_LocalInvocationID.x) + (w-LW)/2;
     vec2 h = axis(i, 1), v = axis(i, w);
     // A narrow colored line can have strong curvature in only one channel.
     // If green is smooth across both axes, don't copy that curvature into G.
@@ -44,6 +60,10 @@ void main() {
     float activity = dot(dc, dc);
     float texturePower = 5.0 * dot(dg,dg) + 1.5 * dot(farG,farG) + 3.0 * dot(other,other);
     float isolate = smoothstep(.36, .66, activity / (activity + texturePower + .0004));
+#ifdef TCA4PYR
+    vec2 axes = mix(vec2(h.x,v.x), .5 * (nearG.xz + nearG.yw), isolate);
+#else
     vec2 axes = mix(vec2(h.x,v.x), vec2(meanG), isolate);
+#endif
     imageStore(img_axes, p, vec4(axes, h.y, v.y));
 }

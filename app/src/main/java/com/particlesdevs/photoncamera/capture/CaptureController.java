@@ -2184,7 +2184,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             }
             mColorSpaceTransform = result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM);
             Integer state = result.get(CaptureResult.FLASH_STATE);
-            mFlashed = state != null && state == CaptureResult.FLASH_STATE_PARTIAL || state == CaptureResult.FLASH_STATE_FIRED;
+            mFlashed = state != null && (state == CaptureResult.FLASH_STATE_PARTIAL
+                    || state == CaptureResult.FLASH_STATE_FIRED);
             mPreviewCaptureResult = result;
             storeCaptureResult(result);
             if (isZslMode()) PhotonCamera.getGyro().recordCaptureResult(result, mCameraCharacteristics);

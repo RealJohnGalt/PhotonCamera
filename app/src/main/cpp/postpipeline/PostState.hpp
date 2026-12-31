@@ -99,7 +99,10 @@ struct PostState {
     Plane<Format::r32f> uploadR32f(const std::vector<float>& values, Size size) const;
     Plane<Format::rgba32f> uploadRgba32f(const std::vector<float>& values, Size size) const;
     Plane<Format::r32ui> uintImage(Size size) const;
-    Plane<Format::r32f> fullFloat(Size size) const;
+    Plane<Format::r32f> fullFloat(Size size, bool preferLinear = false) const;
+    Plane<Format::rgba32f> fullRgba(Size size) const {
+        return {postImage(size, 4, kp::Memory::DataTypes::eFloat), size};
+    }
     void upload(const Resources& buffers) const;
     SampledR16f uploadLinearR16f(const std::vector<uint16_t>& texels, Size size) const;
     void submitBatch(bool resumeStage);

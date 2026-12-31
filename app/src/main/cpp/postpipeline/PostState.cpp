@@ -72,7 +72,7 @@ Plane<Format::r32ui> PostState::uintImage(Size size) const {
     return {std::static_pointer_cast<kp::Image>(gpu::pooledWordsImage(gpu, size.x, size.y)), size};
 }
 
-Plane<Format::r32f> PostState::fullFloat(Size size) const {
+Plane<Format::r32f> PostState::fullFloat(Size size, bool /*preferLinear*/) const {
     return {std::static_pointer_cast<kp::Image>(gpu::pooledFloatImage(gpu, size.x, size.y, 1)), size};
 }
 
