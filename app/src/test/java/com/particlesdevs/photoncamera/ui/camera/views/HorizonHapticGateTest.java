@@ -54,6 +54,16 @@ public class HorizonHapticGateTest {
     }
 
     @Test
+    public void everyQuarterTurnIsLevel() {
+        for (float roll : new float[]{90f, -90f, 180f, -180f, 270f}) {
+            HorizonHapticGate gate = new HorizonHapticGate();
+            assertNull(gate.onAngles(roll + 0.5f, 0f, 0));
+            assertEquals(HorizonHapticGate.Zone.LEVEL, gate.onAngles(roll - 0.5f, 0f, 200));
+            assertEquals(HorizonHapticGate.Zone.PITCH, gate.onAngles(roll + 45f, 0f, 400));
+        }
+    }
+
+    @Test
     public void resetRearms() {
         HorizonHapticGate gate = new HorizonHapticGate();
         assertEquals(HorizonHapticGate.Zone.NEAR, gate.onAngles(2.5f, 2.5f, 0));

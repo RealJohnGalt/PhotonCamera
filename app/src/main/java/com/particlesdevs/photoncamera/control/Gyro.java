@@ -122,6 +122,7 @@ public class Gyro {
     private float mYawSum = 0f;
     private float mPitchSum = 0f;
     private float mRollSum = 0f;
+    private float lastRoll;
 
     private final SensorEventListener mRotationVectorListener = new SensorEventListener() {
         @Override
@@ -419,6 +420,10 @@ public class Gyro {
         if (mPitchHistory.size() > MOVING_AVERAGE_SIZE) {
             mPitchSum -= mPitchHistory.poll();
         }
+
+        // Keep averaging across the jump from 180 to -180 when held upside down.
+        if (!mRollHistory.isEmpty()) currentRoll = lastRoll + (float) Math.IEEEremainder(currentRoll - lastRoll, 360);
+        lastRoll = currentRoll;
 
         // Update Roll history
         mRollHistory.add(currentRoll);
