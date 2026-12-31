@@ -75,7 +75,7 @@ public final class RawVfToneSettings {
 
     // Bayer2Float opposed highlight inpainting (finder point branch)
     public boolean hlInpaintOpposed = true;
-    public float hlClip = 1f;
+    public float hlClip = 0.9f;
 
     // ABLC (auto black level; finder approximation from curve histogram)
     public boolean ablcEnable = true;
