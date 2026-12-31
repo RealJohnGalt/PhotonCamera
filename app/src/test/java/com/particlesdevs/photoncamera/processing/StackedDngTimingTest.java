@@ -69,6 +69,7 @@ public class StackedDngTimingTest {
                     .thenAnswer(call -> "key_" + call.getArgument(0));
             try (MockedStatic<PreferenceKeys> preferences = mockStatic(PreferenceKeys.class)) {
                 camera.when(PhotonCamera::getSettings).thenReturn(new Settings());
+                parameters.tone = new Settings().tone();
                 SettingsManager manager = mock(SettingsManager.class, org.mockito.Mockito.RETURNS_DEEP_STUBS);
                 camera.when(PhotonCamera::getSettingsManagerStatic).thenReturn(manager);
                 data.setRenderedProcessing(parameters);

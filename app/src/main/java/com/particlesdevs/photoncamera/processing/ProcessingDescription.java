@@ -30,10 +30,9 @@ public final class ProcessingDescription {
         previewFormat = settings.previewFormat;
     }
 
-    public static ProcessingDescription forCapture() {
+    public static ProcessingDescription forCapture(Settings.Tone tone) {
         Settings settings = PhotonCamera.getSettings();
-        return new ProcessingDescription(settings, settings.hdrxNR, settings.effectiveShadows(),
-                settings.liveHighlights);
+        return new ProcessingDescription(settings, settings.hdrxNR, tone.shadows(), tone.highlights());
     }
 
     public static ProcessingDescription forReplay() {

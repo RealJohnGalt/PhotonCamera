@@ -6,6 +6,7 @@ import android.hardware.camera2.CaptureResult;
 
 import com.particlesdevs.photoncamera.api.CameraMode;
 import com.particlesdevs.photoncamera.api.ParseExif;
+import com.particlesdevs.photoncamera.api.Settings;
 import com.particlesdevs.photoncamera.app.PhotonCamera;
 import com.particlesdevs.photoncamera.capture.CaptureController;
 import com.particlesdevs.photoncamera.processing.parameters.FrameNumberSelector;
@@ -20,10 +21,11 @@ public final class ZslShot extends SaverImplementation implements Runnable, Auto
     private final long captureTimeMs;
 
     public ZslShot(ProcessingEventsListener listener, CameraCharacteristics characteristics,
-                   CaptureResult result, CaptureRequest request, int rotation, long captureTimeMs) {
+                   CaptureResult result, CaptureRequest request, int rotation, long captureTimeMs,
+                   Settings.Tone tone) {
         super(listener);
         burst = new RawBurst(characteristics, result, request, rotation, CaptureController.RAW_FORMAT,
-                CameraMode.MOTION, PhotonCamera.getSettings().rawSaver, new ArrayList<>(), new HashMap<>());
+                CameraMode.MOTION, PhotonCamera.getSettings().rawSaver, tone, new ArrayList<>(), new HashMap<>());
         this.captureTimeMs = captureTimeMs;
     }
 

@@ -197,7 +197,7 @@ public class GyroProcessingBenchmark {
             public void notifyImageSavedStatus(boolean success,Path path) { encoded.set(success); }
         };
         HdrxProcessor processor=new HdrxProcessor(listener);
-        processor.configure(0, CameraMode.MOTION);
+        processor.configure(0, CameraMode.MOTION, PhotonCamera.getSettings().tone());
         android.util.Log.i(TAG,"BEGIN mode="+name+" round="+round);
         long start=SystemClock.elapsedRealtimeNanos();
         try {

@@ -7,6 +7,7 @@ import android.hardware.camera2.CaptureResult;
 import com.particlesdevs.photoncamera.processing.processor.RawVideoProcessor;
 import com.particlesdevs.photoncamera.util.Log;
 import com.particlesdevs.photoncamera.api.ParseExif;
+import com.particlesdevs.photoncamera.api.Settings;
 import com.particlesdevs.photoncamera.app.PhotonCamera;
 import com.particlesdevs.photoncamera.control.GyroBurst;
 import com.particlesdevs.photoncamera.processing.processor.UnlimitedProcessor;
@@ -50,7 +51,7 @@ public class DefaultSaver extends SaverImplementation {
         Path dngFile = ImagePath.newDNGFilePath();
         Path imageFile = ImagePath.newImageFilePath();
         RawBurst burst = new RawBurst(characteristics, captureResult, captureRequest, cameraRotation,
-                imageFormat, PhotonCamera.getSettings().selectedMode, PhotonCamera.getSettings().rawSaver,
+                imageFormat, PhotonCamera.getSettings().selectedMode, PhotonCamera.getSettings().rawSaver, tone,
                 burstShakiness, exposures);
         ArrayList<ImageFrame> imagebuffer = new ArrayList<>();
         for (int i = 0; i < frameCount; i++) {

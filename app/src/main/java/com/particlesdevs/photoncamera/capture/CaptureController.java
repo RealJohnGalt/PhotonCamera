@@ -536,6 +536,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 if (zslQueue.hasWork() && !zslQueue.isBlocked()) notifyZslQueueChanged();
             });
     private long zslCaptureTimeMs;
+    private Settings.Tone zslTone;
     private final java.util.ArrayDeque<Image> mZslRingBuffer = new java.util.ArrayDeque<>();
     private final Object mZslBufferLock = new Object();
     private volatile boolean zslAwaitingRefill;
@@ -6005,6 +6006,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             return;
         }
         zslCaptureTimeMs = System.currentTimeMillis();
+        zslTone = PhotonCamera.getSettings().tone();
         burst = false;
         cameraRotation = getCaptureRotation();
 
@@ -6235,7 +6237,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         CaptureResult captureResult = result != null ? result : mPreviewCaptureResult;
         CaptureRequest captureRequest = request != null ? request : mPreviewCaptureRequest;
         ZslShot shot = new ZslShot(cameraEventsListener, mCameraCharacteristics, captureResult,
-                captureRequest, cameraRotation, zslCaptureTimeMs);
+                captureRequest, cameraRotation, zslCaptureTimeMs, zslTone);
         try {
             processExecutor.execute(() -> {
                 long bytes;
@@ -6478,6 +6480,8 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                 return;
             }
             mStillCapturePending = true;
+            // The sliders can move or reset before the photo is processed.
+            final Settings.Tone tone = PhotonCamera.getSettings().tone();
             // This is the CaptureRequest.Builder that we use to take a picture.
             final CaptureRequest.Builder captureBuilder;
             if(PhotonCamera.getSettings().selectedMode.equals(CameraMode.RAWVIDEO)) {
@@ -6753,7 +6757,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
                     burst = false;
                     CameraMode mode = PhotonCamera.getSettings().selectedMode;
                     if (mode != CameraMode.UNLIMITED && mode != CameraMode.RAWVIDEO) {
-                        processExecutor.execute(() -> processStillBurst(finalFrameCount));
+                        processExecutor.execute(() -> processStillBurst(finalFrameCount, tone));
                     }
                 }
             };
@@ -6784,7 +6788,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         }
     }
 
-    private void processStillBurst(int expectedFrames) {
+    private void processStillBurst(int expectedFrames, Settings.Tone tone) {
         // Camera2 can complete the sequence before all gyro records and image copies arrive.
         // Arrival copies run on a bounded pool (RAW16Saver): at large frame
         // counts the last copies legitimately finish seconds after the
@@ -6810,6 +6814,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
             int count = mImageSaver.bufferSize();
             if (count == 0) return;
             mImageSaver.updateFrameCount(count);
+            mImageSaver.implementation.tone = tone;
             if (mImageSaver.bufferSize() != 0) {
                 mImageSaver.runRaw(mCameraCharacteristics, mCaptureResult, mCaptureRequest,
                         new ArrayList<>(BurstShakiness), cameraRotation, mExposures);

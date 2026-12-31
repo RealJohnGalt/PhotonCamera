@@ -7,6 +7,7 @@ import android.media.Image;
 import android.media.ImageReader;
 
 
+import com.particlesdevs.photoncamera.api.Settings;
 import com.particlesdevs.photoncamera.app.PhotonCamera;
 import com.particlesdevs.photoncamera.capture.CaptureController;
 import com.particlesdevs.photoncamera.capture.ZoomController;
@@ -24,6 +25,8 @@ public class SaverImplementation {
     public volatile boolean newBurst = false;
     public static ArrayList<ImageFrame> IMAGE_BUFFER = new ArrayList<>();
     public int frameCount = 0;
+    /** Slider values of the photo being saved. */
+    public Settings.Tone tone;
     private int imageFormat;
     public final ProcessingEventsListener processingEventsListener;
 

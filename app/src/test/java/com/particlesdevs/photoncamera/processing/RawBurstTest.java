@@ -7,6 +7,7 @@ import android.hardware.camera2.CaptureResult;
 
 import com.particlesdevs.photoncamera.api.CameraMode;
 import com.particlesdevs.photoncamera.api.ParseExif;
+import com.particlesdevs.photoncamera.api.Settings;
 import com.particlesdevs.photoncamera.processing.processor.HdrxProcessor;
 
 import org.junit.Test;
@@ -24,13 +25,14 @@ import static org.junit.Assert.*;
 import static org.mockito.Mockito.*;
 
 public class RawBurstTest {
+    private static final Settings.Tone TONE = new Settings.Tone(-0.5f, 1f);
     private final CameraCharacteristics characteristics = mock(CameraCharacteristics.class);
     private final CaptureResult result = mock(CaptureResult.class);
     private final CaptureRequest request = mock(CaptureRequest.class);
 
     private RawBurst burst(CameraMode mode) {
         return new RawBurst(characteristics, result, request, 90, ImageFormat.RAW_SENSOR,
-                mode, 2, new ArrayList<>(), new HashMap<>());
+                mode, 2, TONE, new ArrayList<>(), new HashMap<>());
     }
 
     @Test public void bothModesSubmitTheirOwnFramesAndMetadataToHdrx() {
@@ -44,7 +46,7 @@ public class RawBurstTest {
                 burst.exposures.put(123L, 1.5);
                 burst.save(saver, dng, image, exif);
                 HdrxProcessor processor = processors.constructed().get(0);
-                verify(processor).configure(2, mode);
+                verify(processor).configure(2, mode, TONE);
                 verify(processor).start(eq(dng), eq(image), eq(exif), same(burst.motion),
                         same(burst.frames), same(burst.exposures), eq(ImageFormat.RAW_SENSOR), eq(90),
                         eq(characteristics), eq(result), eq(request), same(saver.processingCallback));
