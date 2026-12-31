@@ -68,7 +68,9 @@ public class HorizonIndicatorView extends View {
         this.rollAngle = roll;
         this.pitchAngle = pitch;
         this.yawAngle = yaw;
-        if (isVisible) {
+        boolean measured = gyro != null && gyro.hasOrientation();
+        if (!measured) hapticGate.reset();
+        if (isVisible && measured) {
             HorizonHapticGate.Zone fired = hapticGate.onAngles(roll, pitch,
                     android.os.SystemClock.elapsedRealtime());
             if (fired != null) {
