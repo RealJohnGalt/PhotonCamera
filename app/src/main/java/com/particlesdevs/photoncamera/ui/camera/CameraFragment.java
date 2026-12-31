@@ -304,22 +304,52 @@ public class CameraFragment extends Fragment {
         manualPanelObserver = (observable, arg) -> {
             if (arg == ManualModeModel.ManualModelFields.PANEL_VISIBILITY) {
                 boolean panelOpen = manualModeConsole != null && manualModeConsole.isPanelVisible();
-                // Slide the chevron down below the manual panel while it is
-                // open (only then): by its own height + frame inset + gap it
-                // lands in the band between panel bottom and the lens pill.
-                // ObjectAnimator (not View.animate()) so Swipe's rotation
-                // animator on the same view can't cancel the translation.
+                // The chevron rides up with the manual panel (like the old
+                // lens-cluster lift): while open it sits just above the
+                // panel's top edge, and returns to its frame-bottom inset
+                // on close. ObjectAnimator (not View.animate()) so Swipe's
+                // rotation animator on the same view can't cancel it.
                 if (cameraFragmentBinding != null && cameraFragmentBinding.openCloseManual != null) {
                     android.view.View chevron = cameraFragmentBinding.openCloseManual;
-                    float belowPanel = panelOpen
-                            ? (48f * getResources().getDisplayMetrics().density) : 0f;
-                    android.animation.ObjectAnimator anim = android.animation.ObjectAnimator
-                            .ofFloat(chevron, android.view.View.TRANSLATION_Y, belowPanel);
-                    anim.setDuration(com.particlesdevs.photoncamera.circularbarlib.util.Motion
-                            .durationShort3(chevron.getContext()));
-                    anim.setInterpolator(com.particlesdevs.photoncamera.circularbarlib.util.Motion
-                            .emphasizedDecelerate(chevron.getContext()));
-                    anim.start();
+                    float density = getResources().getDisplayMetrics().density;
+                    Runnable slide = () -> {
+                        // Panel bounds are only valid once laid out; this
+                        // runs from pre-draw, after the visibility change.
+                        float targetY = 0f;
+                        if (panelOpen && manualPanelRoot != null
+                                && manualPanelRoot.getHeight() > 0
+                                && LensZoomBarController.POSITION_CENTER.equals(
+                                        PreferenceKeys.getLensBarPosition())) {
+                            float panelHeight = manualPanelRoot.getHeight();
+                            float knobArea = manualKnobContainer != null
+                                    ? manualKnobContainer.getHeight() : 0f;
+                            float knobAlpha = manualKnobView != null
+                                    && manualKnobView.getVisibility() == View.VISIBLE
+                                    ? clampAlpha(manualKnobView.getAlpha()) : 0f;
+                            float barArea = Math.max(0f, panelHeight - knobArea);
+                            targetY = -(barArea + knobArea * knobAlpha) - 8f * density;
+                        }
+                        android.animation.ObjectAnimator anim = android.animation.ObjectAnimator
+                                .ofFloat(chevron, android.view.View.TRANSLATION_Y, targetY);
+                        anim.setDuration(com.particlesdevs.photoncamera.circularbarlib.util.Motion
+                                .durationMedium2(chevron.getContext()));
+                        anim.setInterpolator(com.particlesdevs.photoncamera.circularbarlib.util.Motion
+                                .emphasizedDecelerate(chevron.getContext()));
+                        anim.start();
+                    };
+                    if (panelOpen) {
+                        chevron.getViewTreeObserver().addOnPreDrawListener(
+                                new android.view.ViewTreeObserver.OnPreDrawListener() {
+                                    @Override
+                                    public boolean onPreDraw() {
+                                        chevron.getViewTreeObserver().removeOnPreDrawListener(this);
+                                        slide.run();
+                                        return true;
+                                    }
+                                });
+                    } else {
+                        slide.run();
+                    }
                 }
                 if (toneSliderController != null) {
                     if (panelOpen) {
