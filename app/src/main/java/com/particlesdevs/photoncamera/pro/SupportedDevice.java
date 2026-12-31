@@ -4,6 +4,7 @@ import android.content.Context;
 import android.os.Build;
 import com.particlesdevs.photoncamera.util.Log;
 
+import com.particlesdevs.photoncamera.BuildConfig;
 import com.particlesdevs.photoncamera.R;
 import com.particlesdevs.photoncamera.app.PhotonCamera;
 import com.particlesdevs.photoncamera.settings.PreferenceKeys;
@@ -17,11 +18,6 @@ import java.io.InputStreamReader;
 import java.util.LinkedHashSet;
 import java.util.Set;
 
-import static com.particlesdevs.photoncamera.settings.PreferenceKeys.Key.ALL_CAMERA_IDS_KEY;
-import static com.particlesdevs.photoncamera.settings.PreferenceKeys.Key.ALL_CAMERA_LENS_KEY;
-import static com.particlesdevs.photoncamera.settings.PreferenceKeys.Key.CAMERAS_PREFERENCE_FILE_NAME;
-import static com.particlesdevs.photoncamera.settings.PreferenceKeys.Key.CAMERA_CACHE_VERSION_KEY;
-import static com.particlesdevs.photoncamera.settings.PreferenceKeys.Key.CAMERA_COUNT_KEY;
 import static com.particlesdevs.photoncamera.settings.PreferenceKeys.Key.ALL_DEVICES_NAMES_KEY;
 
 public class SupportedDevice {
@@ -42,6 +38,7 @@ public class SupportedDevice {
         specific = new Specific(mSettingsManager);
     }
     public void loadCheck() {
+        SensorSpecifics.dropOldConfigurations(mSettingsManager, BuildConfig.VERSION_CODE);
         //new Thread(() -> {
             if (checkedCount < 1) {
                 checkedCount++;
@@ -78,11 +75,7 @@ public class SupportedDevice {
     }
 
     private void clearCameraCache() {
-        String camerasScope = CAMERAS_PREFERENCE_FILE_NAME.mValue;
-        mSettingsManager.remove(camerasScope, CAMERA_CACHE_VERSION_KEY);
-        mSettingsManager.remove(camerasScope, ALL_CAMERA_IDS_KEY);
-        mSettingsManager.remove(camerasScope, ALL_CAMERA_LENS_KEY);
-        mSettingsManager.remove(camerasScope, CAMERA_COUNT_KEY);
+        SensorSpecifics.clearCameraCache(mSettingsManager);
         Log.d(TAG, "Camera ID and characteristics cache cleared");
     }
 

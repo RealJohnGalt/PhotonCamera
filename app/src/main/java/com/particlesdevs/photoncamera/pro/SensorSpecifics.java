@@ -25,6 +25,29 @@ public class SensorSpecifics {
 
     private static final String SENSOR_SPECIFICS_PATH = "DCIM/PhotonCamera/Tuning/SensorSpecifics.txt";
 
+    /** Build that made the saved lens list, stored with the list so an interrupted update is retried. */
+    public static final String CONFIG_BUILD = "config_build";
+
+    /** An update brings its own values, so everything an older build loaded or fetched is dropped. */
+    static void dropOldConfigurations(SettingsManager settingsManager, int build) {
+        String scope = PreferenceKeys.Key.DEVICES_PREFERENCE_FILE_NAME.mValue;
+        String cameras = PreferenceKeys.Key.CAMERAS_PREFERENCE_FILE_NAME.mValue;
+        if (String.valueOf(build).equals(settingsManager.getString(cameras, CONFIG_BUILD, ""))) return;
+        settingsManager.set(scope, "sensor_specific_val", "");
+        settingsManager.set(scope, "specific_loaded", false);
+        settingsManager.remove(scope, PreferenceKeys.Key.ALL_DEVICES_NAMES_KEY);
+        clearCameraCache(settingsManager);
+    }
+
+    /** Makes the camera build its lens list again from the current camera IDs. */
+    static void clearCameraCache(SettingsManager settingsManager) {
+        String scope = PreferenceKeys.Key.CAMERAS_PREFERENCE_FILE_NAME.mValue;
+        settingsManager.remove(scope, PreferenceKeys.Key.CAMERA_CACHE_VERSION_KEY);
+        settingsManager.remove(scope, PreferenceKeys.Key.ALL_CAMERA_IDS_KEY);
+        settingsManager.remove(scope, PreferenceKeys.Key.ALL_CAMERA_LENS_KEY);
+        settingsManager.remove(scope, PreferenceKeys.Key.CAMERA_COUNT_KEY);
+    }
+
     ArrayList<String> loadCache(Context context, SettingsManager mSettingsManager) {
         String cached = mSettingsManager.getString(PreferenceKeys.Key.DEVICES_PREFERENCE_FILE_NAME.mValue, "sensor_specific_val", "");
         ArrayList<String> inputStr = new ArrayList<>();
