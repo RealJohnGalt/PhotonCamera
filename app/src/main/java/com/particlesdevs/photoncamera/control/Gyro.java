@@ -457,6 +457,11 @@ public class Gyro {
         return mRollSum / mRollHistory.size();
     }
 
+    /** False until the first sensor sample, while all angles read 0. */
+    public boolean hasOrientation() {
+        return !mRollHistory.isEmpty();
+    }
+
     // -------------------------------------------------------------------------
     // Gyroscore GCSV recording
     // -------------------------------------------------------------------------
