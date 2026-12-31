@@ -40,7 +40,24 @@ public class HorizonHapticGateTest {
         // Drift within the NEAR exit band: no refire.
         assertNull(gate.onAngles(2.9f, 2.9f, 800));
         assertNull(gate.onAngles(3.5f, 3.5f, 900));
-        assertNull(gate.onAngles(5f, 5f, 1000));
+        assertNull(gate.onAngles(2.9f, 2.9f, 1100));
+        // Outside the band: the next approach fires again.
+        assertNull(gate.onAngles(5f, 5f, 1300));
+        assertEquals(HorizonHapticGate.Zone.NEAR, gate.onAngles(2.9f, 2.9f, 1500));
+    }
+
+    @Test
+    public void axisZonesHoldUntilTheLooseBound() {
+        HorizonHapticGate gate = new HorizonHapticGate();
+        assertEquals(HorizonHapticGate.Zone.ROLL, gate.onAngles(0.5f, 10f, 0));
+        assertNull(gate.onAngles(1.5f, 10f, 200));
+        assertNull(gate.onAngles(0.5f, 10f, 400));
+        assertNull(gate.onAngles(2f, 10f, 600));
+        assertEquals(HorizonHapticGate.Zone.PITCH, gate.onAngles(10f, 0.5f, 800));
+        assertNull(gate.onAngles(10f, 1.5f, 1000));
+        assertNull(gate.onAngles(10f, 0.5f, 1200));
+        assertNull(gate.onAngles(10f, 2f, 1400));
+        assertEquals(HorizonHapticGate.Zone.PITCH, gate.onAngles(10f, 0.5f, 1600));
     }
 
     @Test
