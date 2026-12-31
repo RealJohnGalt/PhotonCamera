@@ -1010,6 +1010,7 @@ public class CameraFragment extends Fragment {
             addPillBlurSpec(cameraFragmentBinding.layoutBottombar.bottomButtons.cameraSwitchContainer);
             addPillBlurSpec(cameraFragmentBinding.openCloseManual);
             addScopeBlurSpec();
+            addHudTextBlurSpec();
             // Scan result card: frosted region matching its 28dp corners.
             addRoundedBlurSpec(cameraFragmentBinding.scanCard, camPanelCornerPx,
                     cameraFragmentBinding.scanCard.getAlpha());
@@ -1269,6 +1270,23 @@ public class CameraFragment extends Fragment {
                 hudLocation[1] + sb[1] - previewLocation[1],
                 sb[2] + bleed, sb[3] + bleed, sb[4],
                 6f * getResources().getDisplayMetrics().density,
+                camPanelBlurPx, 1f));
+    }
+
+    /** Frosted backdrop behind the HUD EXIF text block. */
+    private void addHudTextBlurSpec() {
+        if (mViewfinderHudView == null) return;
+        float[] sb = mViewfinderHudView.getHudTextBoxSpec();
+        if (sb == null || sb[2] <= 0 || sb[3] <= 0) return;
+        int[] hudLocation = new int[2];
+        int[] previewLocation = new int[2];
+        mViewfinderHudView.getLocationOnScreen(hudLocation);
+        textureView.getLocationOnScreen(previewLocation);
+        scratchBlurSpecs.add(new MainRenderer.PanelBlurSpec(true,
+                hudLocation[0] + sb[0] - previewLocation[0],
+                hudLocation[1] + sb[1] - previewLocation[1],
+                sb[2], sb[3], sb[4],
+                12f * getResources().getDisplayMetrics().density,
                 camPanelBlurPx, 1f));
     }
 

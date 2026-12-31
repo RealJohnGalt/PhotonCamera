@@ -292,9 +292,11 @@ public class ToneSliderController {
         group.animate().cancel();
         if (group.getVisibility() != View.VISIBLE) {
             group.setAlpha(0f);
+            group.setScaleX(0.92f);
+            group.setScaleY(0.92f);
         }
         group.setVisibility(View.VISIBLE);
-        group.animate().alpha(1f)
+        group.animate().alpha(1f).scaleX(1f).scaleY(1f)
                 .setDuration(Motion.durationShort3(group.getContext()))
                 .setInterpolator(Motion.emphasized(group.getContext())).start();
     }
@@ -306,7 +308,7 @@ public class ToneSliderController {
             group.setVisibility(View.GONE);
             return;
         }
-        group.animate().alpha(0f)
+        group.animate().alpha(0f).scaleX(0.92f).scaleY(0.92f)
                 .setDuration(Motion.durationShort2(group.getContext()))
                 .setInterpolator(Motion.emphasizedDecelerate(group.getContext()))
                 .withEndAction(() -> {

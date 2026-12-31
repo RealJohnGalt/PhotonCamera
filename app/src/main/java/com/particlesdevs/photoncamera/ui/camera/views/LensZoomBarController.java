@@ -305,10 +305,11 @@ public class LensZoomBarController implements Swipe.ZoomGestureListener {
         // bottom); viewfinder_frame is nested too deep for ConstraintSet.
         set.clear(R.id.lens_zoom_bar, ConstraintSet.BOTTOM);
         set.connect(R.id.lens_zoom_bar, ConstraintSet.TOP, R.id.dummy_reference_view, ConstraintSet.BOTTOM);
-        // Extra clearance so the manual-panel chevron (anchored at the frame
-        // bottom boundary) sits in the gap instead of under the pill.
+        // Clearance for the manual-panel chevron (anchored at the frame
+        // bottom boundary) so it sits in the gap instead of under the pill.
+        // Density-independent: derived from the chevron's own size dimen.
         set.setMargin(R.id.lens_zoom_bar, ConstraintSet.TOP,
-                gap + (int) (30 * container.getResources().getDisplayMetrics().density));
+                gap + (int) container.getResources().getDimension(R.dimen.arrow_size));
 
         set.connect(R.id.zoom_lock_pill, ConstraintSet.START, R.id.lens_zoom_bar, ConstraintSet.END);
         set.connect(R.id.zoom_lock_pill, ConstraintSet.TOP, R.id.lens_zoom_bar, ConstraintSet.TOP);
@@ -467,11 +468,19 @@ public class LensZoomBarController implements Swipe.ZoomGestureListener {
         expanded = true;
         showSlider(true);
         updateBarVisibility(true);
+        // Container-transform lite: the pill breathes slightly as the zoom
+        // stack emerges above it (blur specs track the scale per-frame).
+        bar.animate().scaleX(0.96f).scaleY(0.96f)
+                .setDuration(Motion.durationShort3(bar.getContext()))
+                .setInterpolator(Motion.emphasized(bar.getContext())).start();
         scheduleCollapse();
     }
 
     private void collapse() {
         expanded = false;
+        bar.animate().scaleX(1f).scaleY(1f)
+                .setDuration(Motion.durationShort3(bar.getContext()))
+                .setInterpolator(Motion.emphasizedDecelerate(bar.getContext())).start();
         if (shouldShowPersistentSlider()) {
             showSlider(false);
         } else {
