@@ -304,62 +304,6 @@ public class CameraFragment extends Fragment {
         manualPanelObserver = (observable, arg) -> {
             if (arg == ManualModeModel.ManualModelFields.PANEL_VISIBILITY) {
                 boolean panelOpen = manualModeConsole != null && manualModeConsole.isPanelVisible();
-                // The chevron rides up with the manual panel (like the old
-                // lens-cluster lift): while open it sits just above the
-                // panel's top edge, and returns to its frame-bottom inset
-                // on close. ObjectAnimator (not View.animate()) so Swipe's
-                // rotation animator on the same view can't cancel it.
-                if (cameraFragmentBinding != null && cameraFragmentBinding.openCloseManual != null) {
-                    android.view.View chevron = cameraFragmentBinding.openCloseManual;
-                    float density = getResources().getDisplayMetrics().density;
-                    Runnable slide = () -> {
-                        // Panel bounds are only valid once laid out; this
-                        // runs from pre-draw, after the visibility change.
-                        float targetY = 0f;
-                        if (panelOpen && manualPanelRoot != null
-                                && manualPanelRoot.getHeight() > 0
-                                && LensZoomBarController.POSITION_CENTER.equals(
-                                        PreferenceKeys.getLensBarPosition())) {
-                            float panelHeight = manualPanelRoot.getHeight();
-                            float knobArea = manualKnobContainer != null
-                                    ? manualKnobContainer.getHeight() : 0f;
-                            float knobAlpha = manualKnobView != null
-                                    && manualKnobView.getVisibility() == View.VISIBLE
-                                    ? clampAlpha(manualKnobView.getAlpha()) : 0f;
-                            float barArea = Math.max(0f, panelHeight - knobArea);
-                            targetY = -(barArea + knobArea * knobAlpha) - 8f * density;
-                        }
-                        android.animation.ObjectAnimator anim = android.animation.ObjectAnimator
-                                .ofFloat(chevron, android.view.View.TRANSLATION_Y, targetY);
-                        anim.setDuration(com.particlesdevs.photoncamera.circularbarlib.util.Motion
-                                .durationMedium2(chevron.getContext()));
-                        anim.setInterpolator(com.particlesdevs.photoncamera.circularbarlib.util.Motion
-                                .emphasizedDecelerate(chevron.getContext()));
-                        anim.start();
-                    };
-                    if (panelOpen) {
-                        // Panel bounds are zero until the visibility change
-                        // lays out; retry each pre-draw until measured.
-                        chevron.getViewTreeObserver().addOnPreDrawListener(
-                                new android.view.ViewTreeObserver.OnPreDrawListener() {
-                                    private int attempts;
-
-                                    @Override
-                                    public boolean onPreDraw() {
-                                        if (manualPanelRoot != null
-                                                && manualPanelRoot.getHeight() > 0) {
-                                            chevron.getViewTreeObserver().removeOnPreDrawListener(this);
-                                            slide.run();
-                                        } else if (++attempts > 30) {
-                                            chevron.getViewTreeObserver().removeOnPreDrawListener(this);
-                                        }
-                                        return true;
-                                    }
-                                });
-                    } else {
-                        slide.run();
-                    }
-                }
                 if (toneSliderController != null) {
                     if (panelOpen) {
                         toneSliderController.hide(true, true);
@@ -1092,22 +1036,31 @@ public class CameraFragment extends Fragment {
      * pills' backdrops follow along.
      */
     private boolean syncLensClusterOffset() {
-        float offset = 0f;
-        // Centered pill docks in the band below the frame, where the manual
-        // panel slides in over it: lifting it there would collide with the
-        // panel, so it stays put and is simply covered while open. Side
-        // (edge-docked) pills still lift clear of the panel.
-        boolean centered = LensZoomBarController.POSITION_CENTER.equals(
-                PreferenceKeys.getLensBarPosition());
-        if (!centered && manualPanelRoot != null && manualPanelRoot.getVisibility() == View.VISIBLE) {
+        float rawOffset = 0f;
+        if (manualPanelRoot != null && manualPanelRoot.getVisibility() == View.VISIBLE) {
             float panelHeight = manualPanelRoot.getHeight();
             if (panelHeight > 0f) {
                 float knobArea = manualKnobContainer != null ? manualKnobContainer.getHeight() : 0f;
                 float knobAlpha = manualKnobView != null && manualKnobView.getVisibility() == View.VISIBLE
                         ? clampAlpha(manualKnobView.getAlpha()) : 0f;
                 float barArea = Math.max(0f, panelHeight - knobArea);
-                offset = -(barArea + knobArea * knobAlpha) * clampAlpha(manualPanelRoot.getAlpha());
+                rawOffset = -(barArea + knobArea * knobAlpha) * clampAlpha(manualPanelRoot.getAlpha());
             }
+        }
+        // Centered pill docks in the band below the frame, where the manual
+        // panel slides in over it: lifting it there would collide with the
+        // panel, so it stays put and is simply covered while open. Side
+        // (edge-docked) pills still lift clear of the panel.
+        boolean centered = LensZoomBarController.POSITION_CENTER.equals(
+                PreferenceKeys.getLensBarPosition());
+        float offset = centered ? 0f : rawOffset;
+        // The chevron instead rides up with the panel (centered mode): it
+        // tracks the same lift per-frame, ending just above the panel top
+        // edge (and above the grown knob dome via knobAlpha).
+        if (cameraFragmentBinding != null && cameraFragmentBinding.openCloseManual != null) {
+            float chevronY = (centered && rawOffset < 0f)
+                    ? rawOffset - 8f * getResources().getDisplayMetrics().density : 0f;
+            cameraFragmentBinding.openCloseManual.setTranslationY(chevronY);
         }
         if (!Float.isNaN(lensClusterOffset) && Math.abs(offset - lensClusterOffset) < 0.25f) {
             return false;
