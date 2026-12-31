@@ -346,6 +346,15 @@ public class ZoomController {
         return strictIndex;
     }
 
+    /** Native zoom ratio of every lens in the active set, ascending. */
+    public List<Float> getNativeZoomRatios() {
+        List<Float> out = new ArrayList<>(lensesAsc.size());
+        for (LensEntry lens : lensesAsc) {
+            out.add(lens.nativeZoom);
+        }
+        return out;
+    }
+
     /** True when the target is exactly (within epsilon) a lens's native zoom. */
     public boolean isNativeZoom(float target) {
         for (LensEntry lens : lensesAsc) {

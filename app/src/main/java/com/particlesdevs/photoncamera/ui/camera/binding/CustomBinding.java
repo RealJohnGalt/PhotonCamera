@@ -93,21 +93,58 @@ public class CustomBinding {
         if (viewGroup != null)
             if (visible)
                 viewGroup.post(() -> {
-                    pinToTopCenter(viewGroup);
-                    viewGroup.animate().setDuration(Motion.durationMedium2(viewGroup.getContext()))
-                            .setInterpolator(Motion.emphasized(viewGroup.getContext()))
-                            .alpha(1).translationY(0).scaleX(1).scaleY(1).start();
+                    if (isRotated(viewGroup)) {
+                        // Rotated (landscape): a top-centre pivot would swing
+                        // the panel off-screen during the scale and pop it
+                        // back on reset. Centre pivot held throughout (scale
+                        // grows in place, no pivot switch) + fade/slide —
+                        // local -Y still points at the physical edge the
+                        // chevron sits on, so it reads as coming from there.
+                        pinToCenter(viewGroup);
+                        viewGroup.animate().setDuration(Motion.durationMedium2(viewGroup.getContext()))
+                                .setInterpolator(Motion.emphasized(viewGroup.getContext()))
+                                .alpha(1).translationY(0).scaleX(1).scaleY(1).start();
+                    } else {
+                        pinToTopCenter(viewGroup);
+                        viewGroup.animate().setDuration(Motion.durationMedium2(viewGroup.getContext()))
+                                .setInterpolator(Motion.emphasized(viewGroup.getContext()))
+                                .alpha(1).translationY(0).scaleX(1).scaleY(1)
+                                // Top-centre is only for the morph origin.
+                                // Restore the centre pivot afterwards so
+                                // landscape rotation pivots around the centre.
+                                .withEndAction(() -> pinToCenter(viewGroup)).start();
+                    }
                     viewGroup.setVisibility(View.VISIBLE);
                 });
             else
                 viewGroup.post(() -> {
-                    pinToTopCenter(viewGroup);
-                    viewGroup.animate().setDuration(Motion.durationMedium2(viewGroup.getContext()))
-                            .setInterpolator(Motion.emphasizedDecelerate(viewGroup.getContext()))
-                            .alpha(0).translationY(-viewGroup.getResources().getDimension(R.dimen.standard_125))
-                            .scaleX(0).scaleY(0).withEndAction(() -> viewGroup.setVisibility(View.INVISIBLE))
-                            .start();
+                    if (isRotated(viewGroup)) {
+                        pinToCenter(viewGroup);
+                        viewGroup.animate().setDuration(Motion.durationMedium2(viewGroup.getContext()))
+                                .setInterpolator(Motion.emphasizedDecelerate(viewGroup.getContext()))
+                                .alpha(0).translationY(-viewGroup.getResources().getDimension(R.dimen.standard_125))
+                                .scaleX(0).scaleY(0)
+                                .withEndAction(() -> viewGroup.setVisibility(View.INVISIBLE))
+                                .start();
+                    } else {
+                        pinToTopCenter(viewGroup);
+                        viewGroup.animate().setDuration(Motion.durationMedium2(viewGroup.getContext()))
+                                .setInterpolator(Motion.emphasizedDecelerate(viewGroup.getContext()))
+                                .alpha(0).translationY(-viewGroup.getResources().getDimension(R.dimen.standard_125))
+                                .scaleX(0).scaleY(0).withEndAction(() -> viewGroup.setVisibility(View.INVISIBLE))
+                                .start();
+                    }
                 });
+    }
+
+    private static boolean isRotated(View view) {
+        float rotation = view.getRotation() % 360f;
+        return Math.abs(rotation) > 0.5f && Math.abs(rotation) < 359.5f;
+    }
+
+    private static void pinToCenter(ViewGroup viewGroup) {
+        viewGroup.setPivotX(viewGroup.getWidth() / 2f);
+        viewGroup.setPivotY(viewGroup.getHeight() / 2f);
     }
 
     /** Pivots the settings bar on its top-centre edge: it is pulled down

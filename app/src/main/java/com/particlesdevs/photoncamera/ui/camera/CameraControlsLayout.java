@@ -20,6 +20,7 @@ public class CameraControlsLayout extends ConstraintLayout {
         super.onMeasure(widthSpec, heightSpec);
 
         View reference = findViewById(R.id.dummy_reference_view);
+        View frame = findViewById(R.id.viewfinder_frame);
         View rows = findViewById(R.id.layout_bottombar);
         View toggle = findViewById(R.id.open_close_manual);
         Guideline boundary = findViewById(R.id.bottom_controls_boundary);
@@ -53,10 +54,24 @@ public class CameraControlsLayout extends ConstraintLayout {
             rows.setLayoutParams(rowsParams);
             changed = true;
         }
+        // The boundary follows the dummy reference, whose aspect is an
+        // average in video modes — the actual frame (9:16) extends below it,
+        // leaving the chevron floating high above the frame edge. Anchor the
+        // chevron's inset to the actual frame bottom via its bottom margin
+        // relative to the boundary.
+        float density = getResources().getDisplayMetrics().density;
+        int insetPx = (int) (16f * density);
+        int boundaryY = height - strip;
+        int frameBottom = frame != null ? frame.getMeasuredHeight()
+                : reference.getMeasuredHeight();
+        int desiredBottom = frameBottom - insetPx;
+        int toggleMargin = boundaryY - desiredBottom;
         if (toggleParams.topToBottom != LayoutParams.UNSET
-                || toggleParams.bottomToTop != toggleAnchor) {
+                || toggleParams.bottomToTop != toggleAnchor
+                || toggleParams.bottomMargin != toggleMargin) {
             toggleParams.topToBottom = LayoutParams.UNSET;
             toggleParams.bottomToTop = toggleAnchor;
+            toggleParams.bottomMargin = toggleMargin;
             toggle.setLayoutParams(toggleParams);
             changed = true;
         }

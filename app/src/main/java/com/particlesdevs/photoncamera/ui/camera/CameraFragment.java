@@ -413,6 +413,7 @@ public class CameraFragment extends Fragment {
                 cameraFragmentBinding.auxButtonsContainer,
                 cameraFragmentBinding.zoomSliderContainer,
                 cameraFragmentBinding.zoomSlider,
+                cameraFragmentBinding.zoomLensNotches,
                 cameraFragmentBinding.zoomLockPill,
                 cameraFragmentBinding.zoomLockButton,
                 captureController,
@@ -731,8 +732,6 @@ public class CameraFragment extends Fragment {
         lensZoomBarController.onResume();
         updateSettingsBar();
         lensZoomBarController.applyPosition(PreferenceKeys.getLensBarPosition(), true);
-        lensZoomBarController.setAlwaysShowZoomBar(
-                PreferenceKeys.isAlwaysShowZoomBarOn(), true);
         if (toneSliderController != null) {
             toneSliderController.applyPosition(PreferenceKeys.getLensBarPosition());
             toneSliderController.setAlwaysShow(PreferenceKeys.isAlwaysShowToneSlidersOn(), true);
@@ -982,7 +981,6 @@ public class CameraFragment extends Fragment {
             addRoundedBlurSpec(cameraFragmentBinding.settingsBar, camPanelCornerPx,
                     cameraFragmentBinding.settingsBar.getAlpha());
             addPillBlurSpec(cameraFragmentBinding.lensZoomBar);
-            addPillBlurSpec(cameraFragmentBinding.zoomSliderContainer);
             addPillBlurSpec(cameraFragmentBinding.zoomIndicator);
             addPillBlurSpec(cameraFragmentBinding.zoomLockPill);
             if (toneSliderController != null && toneSliderController.isShown()) {
@@ -1107,6 +1105,21 @@ public class CameraFragment extends Fragment {
                 if (cameraFragmentBinding.toneHighlightsGroup != null) {
                     cameraFragmentBinding.toneHighlightsGroup.setTranslationY(-lift);
                 }
+                // The manual panel is anchored to the same boundary, so it
+                // rides up by the lift too — via bottom margin (layout), not
+                // translation, so its own slide/fade animation is untouched.
+                // Without this the chevron (lifted above) floats high above
+                // the panel by exactly the lift amount.
+                if (manualPanelRoot != null
+                        && manualPanelRoot.getLayoutParams()
+                                instanceof ConstraintLayout.LayoutParams) {
+                    ConstraintLayout.LayoutParams panelParams =
+                            (ConstraintLayout.LayoutParams) manualPanelRoot.getLayoutParams();
+                    if (Math.abs(panelParams.bottomMargin - lift) > 0.5f) {
+                        panelParams.bottomMargin = Math.round(lift);
+                        manualPanelRoot.setLayoutParams(panelParams);
+                    }
+                }
                 if (edgeBlurController != null) edgeBlurController.update();
             }
         }
@@ -1114,9 +1127,32 @@ public class CameraFragment extends Fragment {
         // tracks the same lift per-frame, ending just above the panel top
         // edge (and above the grown knob dome via knobAlpha).
         if (cameraFragmentBinding != null && cameraFragmentBinding.openCloseManual != null) {
+            View chevron = cameraFragmentBinding.openCloseManual;
+            float density = getResources().getDisplayMetrics().density;
             float chevronY = ((centered && rawOffset < 0f)
-                    ? rawOffset - 8f * getResources().getDisplayMetrics().density : 0f) - frameLift;
-            cameraFragmentBinding.openCloseManual.setTranslationY(chevronY);
+                    ? rawOffset - 8f * density : 0f) - frameLift;
+            // 16:9 tall frames: the pill is allowed to overlap the frame
+            // bottom (the lift guard cannot clear it), so keep the chevron
+            // clear above the pill instead of colliding with it. Skipped
+            // while the manual panel is open (pill is covered by the panel
+            // and the chevron rides above the panel instead).
+            boolean panelClosed = manualPanelRoot == null
+                    || manualPanelRoot.getVisibility() != View.VISIBLE;
+            if (centered && panelClosed && chevron.getHeight() > 0
+                    && cameraFragmentBinding.lensZoomBar.getHeight() > 0) {
+                int[] pillLoc = new int[2];
+                cameraFragmentBinding.lensZoomBar.getLocationOnScreen(pillLoc);
+                int[] chevLoc = new int[2];
+                chevron.getLocationOnScreen(chevLoc);
+                float pillTopLayout = pillLoc[1]
+                        - cameraFragmentBinding.lensZoomBar.getTranslationY();
+                float chevBottomLayout = chevLoc[1] - chevron.getTranslationY()
+                        + chevron.getHeight();
+                float extraShift = chevBottomLayout - frameLift
+                        - (pillTopLayout - 8f * density);
+                if (extraShift > 0f) chevronY -= extraShift;
+            }
+            chevron.setTranslationY(chevronY);
         }
         if (!Float.isNaN(lensClusterOffset) && Math.abs(offset - lensClusterOffset) < 0.25f) {
             return false;
@@ -1124,7 +1160,6 @@ public class CameraFragment extends Fragment {
         lensClusterOffset = offset;
         cameraFragmentBinding.lensZoomBar.setTranslationY(offset);
         cameraFragmentBinding.zoomLockPill.setTranslationY(offset);
-        cameraFragmentBinding.zoomSliderContainer.setTranslationY(offset);
         cameraFragmentBinding.zoomIndicator.setTranslationY(offset);
         cameraFragmentBinding.scanCard.setTranslationY(offset);
         return true;
@@ -1321,6 +1356,12 @@ public class CameraFragment extends Fragment {
     /** Frosted backdrop behind the HUD histogram/waveform scope box. */
     private void addScopeBlurSpec() {
         if (mViewfinderHudView == null) return;
+        // Scopes only draw in still modes; in video their (stale) data would
+        // still produce a spec and leave an empty frosted box behind.
+        if (mViewfinderHudView.getVisibility() != View.VISIBLE
+                || !ToneSliderController.isStillMode(PhotonCamera.getSettings().selectedMode)) {
+            return;
+        }
         float[] sb = mViewfinderHudView.getScopeBoxSpec();
         if (sb == null || sb[2] <= 0 || sb[3] <= 0) return;
         int[] hudLocation = new int[2];

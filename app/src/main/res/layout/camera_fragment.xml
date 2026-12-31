@@ -111,45 +111,9 @@
                     zoomIndicator="@{uimodel.zoomRatio}"
                     zoomOffNative="@{uimodel.zoomOffNative}"
                     hideZoomIndicator="@{uimodel.settingsBarVisibility}"
-                    app:layout_constraintBottom_toTopOf="@+id/zoom_slider_container"
-                    app:layout_constraintStart_toStartOf="@+id/lens_zoom_bar"
-                    app:layout_constraintEnd_toEndOf="@+id/lens_zoom_bar" />
-
-            <!--    Block 1.3b-->
-            <!--    Auto-hiding zoom slider: appears above the lens pill (and below
-                    the zoom indicator) on pinch-to-zoom and collapses back after
-                    2s of no zoom interaction. The container carries the scrim and
-                    becomes a tall capsule with the slider inside rotated -90
-                    when the pill is docked right/left. -->
-            <FrameLayout
-                    android:id="@+id/zoom_slider_container"
-                    android:layout_width="@dimen/lens_zoom_slider_width"
-                    android:layout_height="wrap_content"
-                    android:layout_marginBottom="8dp"
-                    android:visibility="gone"
-                    tools:visibility="visible"
                     app:layout_constraintBottom_toTopOf="@+id/lens_zoom_bar"
                     app:layout_constraintStart_toStartOf="@+id/lens_zoom_bar"
-                    app:layout_constraintEnd_toEndOf="@+id/lens_zoom_bar">
-
-                <com.google.android.material.slider.Slider
-                        android:id="@+id/zoom_slider"
-                        style="@style/Widget.Material3Expressive.Slider.Xsmall"
-                        android:layout_width="match_parent"
-                        android:layout_height="@dimen/lens_zoom_slider_thickness"
-                        android:layout_gravity="center"
-                        android:paddingStart="10dp"
-                        android:paddingEnd="10dp"
-                        android:valueFrom="0"
-                        android:valueTo="1000"
-                        app:labelBehavior="gone"
-                        app:tickVisible="false"
-                        app:trackStopIndicatorSize="0dp"
-                        app:trackColorActive="?attr/colorPrimary"
-                        app:trackColorInactive="@color/cam_outline"
-                        app:thumbColor="@color/cam_on_surface"
-                        android:contentDescription="@string/zoom_slider_desc" />
-            </FrameLayout>
+                    app:layout_constraintEnd_toEndOf="@+id/lens_zoom_bar" />
 
             <!--    Block 1.3b2-->
             <!--    Live tone sliders (session-only): shown on viewfinder tap in
@@ -356,10 +320,8 @@
                     animates that move while the panel-alpha offset compensates
                     it (double motion). The lift is driven entirely by the
                     offset in syncLensClusterOffset. -->
-            <LinearLayout
+            <FrameLayout
                     android:id="@+id/lens_zoom_bar"
-                    android:orientation="horizontal"
-                    android:gravity="center"
                     android:padding="2dp"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
@@ -374,10 +336,54 @@
                         android:orientation="horizontal"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
+                        android:layout_gravity="center"
                         setAuxButtonModel="@{auxmodel}"
                         setActiveId="@{auxmodel.currentCameraId}"
                         bindViewGroupChildrenRotate="@{uimodel}" />
-            </LinearLayout>
+
+                <!--    Morphed zoom slider: overlays the lens buttons in the
+                        same container (bar grows to the slider length on
+                        expand). Notches mark each native lens zoom. -->
+                <FrameLayout
+                        android:id="@+id/zoom_slider_container"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:layout_gravity="center"
+                        android:visibility="gone"
+                        tools:visibility="visible">
+
+                    <com.google.android.material.slider.Slider
+                            android:id="@+id/zoom_slider"
+                            style="@style/Widget.Material3Expressive.Slider.Xsmall"
+                            android:layout_width="match_parent"
+                            android:layout_height="@dimen/lens_zoom_slider_thickness"
+                            android:layout_gravity="center"
+                            android:paddingStart="10dp"
+                            android:paddingEnd="10dp"
+                            android:valueFrom="0"
+                            android:valueTo="1000"
+                            app:labelBehavior="gone"
+                            app:tickVisible="false"
+                            app:trackStopIndicatorSize="0dp"
+                            app:trackColorActive="?attr/colorPrimary"
+                            app:trackColorInactive="@color/cam_outline"
+                            app:thumbColor="@color/cam_on_surface"
+                            android:contentDescription="@string/zoom_slider_desc" />
+
+                    <!--    Above the slider so ticks cross the track visibly. -->
+                    <com.particlesdevs.photoncamera.ui.camera.views.LensNotchView
+                            android:id="@+id/zoom_lens_notches"
+                            android:layout_width="match_parent"
+                            android:layout_height="@dimen/lens_zoom_slider_thickness"
+                            android:layout_gravity="center"
+                            android:paddingStart="10dp"
+                            android:paddingEnd="10dp"
+                            android:importantForAccessibility="no"
+                            android:clickable="false"
+                            android:focusable="false" />
+
+                </FrameLayout>
+            </FrameLayout>
 
             <!--    Block 1.3d-->
             <!--    Zoom-lock pill: toggles auto lens-switch on zoom. Unlocked

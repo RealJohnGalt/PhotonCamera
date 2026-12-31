@@ -3182,6 +3182,25 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
      * and the indicator should hide: any physical lens native, or any logical
      * member native in video logical mode.
      */
+    /** Native zoom ratio of every lens in the active set, ascending (for lens notches). */
+    public java.util.List<Float> getNativeZoomRatios() {
+        try {
+            if (isVideoLogicalActive()) {
+                List<LogicalCameraResolver.Member> members = getEffectiveLogicalMembers();
+                if (members != null && !members.isEmpty()) {
+                    java.util.List<Float> out = new java.util.ArrayList<>(members.size());
+                    for (LogicalCameraResolver.Member m : members) {
+                        if (m != null) out.add(m.zoomFactor);
+                    }
+                    if (!out.isEmpty()) return out;
+                }
+            }
+        } catch (Exception e) {
+            // Fall through to the physical lens set.
+        }
+        return zoomController.getNativeZoomRatios();
+    }
+
     public boolean isZoomOnNative(float ratio) {
         try {
             if (isVideoLogicalActive()) {

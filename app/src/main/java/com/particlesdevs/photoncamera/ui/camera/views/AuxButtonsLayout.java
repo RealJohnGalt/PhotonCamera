@@ -23,7 +23,9 @@ package com.particlesdevs.photoncamera.ui.camera.views;
 import android.content.Context;
 import android.util.AttributeSet;
 import android.util.TypedValue;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.widget.Button;
 import android.widget.LinearLayout;
 
@@ -108,6 +110,74 @@ public class AuxButtonsLayout extends SelectorPillLayout {
     public void onViewRemoved(View child) {
         super.onViewRemoved(child);
         for (Runnable listener : childChangeListeners) listener.run();
+    }
+
+    /** Drag along the pill axis (horizontal or vertical per orientation). */
+    public interface PillSwipeListener {
+        void onPillSwipeStart();
+
+        /** Coordinates are in this layout's local space. */
+        void onPillSwipe(float x, float y);
+
+        void onPillSwipeEnd();
+    }
+
+    private PillSwipeListener pillSwipeListener;
+    private float pillDownX;
+    private float pillDownY;
+    private boolean pillSwiping;
+
+    public void setPillSwipeListener(PillSwipeListener listener) {
+        pillSwipeListener = listener;
+    }
+
+    /**
+     * Intercepts drags along the pill axis once they pass twice the touch
+     * slop: the pressed button is cancelled and the rest of the gesture is
+     * reported to the listener instead. Taps below the threshold pass
+     * through untouched, so lens selection keeps working.
+     */
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        if (pillSwipeListener == null) return super.dispatchTouchEvent(event);
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                pillDownX = event.getX();
+                pillDownY = event.getY();
+                pillSwiping = false;
+                break;
+            case MotionEvent.ACTION_MOVE:
+                if (!pillSwiping) {
+                    float along = getOrientation() == LinearLayout.VERTICAL
+                            ? event.getY() - pillDownY : event.getX() - pillDownX;
+                    float threshold = 2f * ViewConfiguration.get(getContext())
+                            .getScaledTouchSlop();
+                    if (Math.abs(along) > threshold) {
+                        pillSwiping = true;
+                        MotionEvent cancel = MotionEvent.obtain(event);
+                        cancel.setAction(MotionEvent.ACTION_CANCEL);
+                        super.dispatchTouchEvent(cancel);
+                        cancel.recycle();
+                        pillSwipeListener.onPillSwipeStart();
+                    }
+                }
+                if (pillSwiping) {
+                    pillSwipeListener.onPillSwipe(event.getX(), event.getY());
+                    return true;
+                }
+                break;
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                if (pillSwiping) {
+                    pillSwiping = false;
+                    pillSwipeListener.onPillSwipeEnd();
+                    return true;
+                }
+                break;
+            default:
+                break;
+        }
+        return super.dispatchTouchEvent(event);
     }
 
     private static String getAuxButtonName(float zoomFactor) {
@@ -207,7 +277,19 @@ public class AuxButtonsLayout extends SelectorPillLayout {
         refreshSelection();
     }
 
+    /** While true, visibility refreshes (e.g. lens-switch rebinds) must not
+     *  resurrect the buttons; the lens bar uses it while morphed to a slider. */
+    private boolean suppressVisibility;
+
+    public void setSuppressVisibility(boolean suppress) {
+        suppressVisibility = suppress;
+    }
+
     private void updateVisibility() {
+        if (suppressVisibility) {
+            setVisibility(View.INVISIBLE);
+            return;
+        }
         setVisibility(hiddenBySettings || getChildCount() <= 1 ? View.INVISIBLE : View.VISIBLE);
     }
 
