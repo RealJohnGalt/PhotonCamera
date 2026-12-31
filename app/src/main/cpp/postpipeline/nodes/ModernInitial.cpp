@@ -42,6 +42,7 @@ template <class Shader> void ModernInitial::render(PostState& s) {
     p.SATURATION = s.settings.demosaicing == Demosaicing::monochrome ? 0 : tone.saturation;
     p.CONTRAST = tone.contrast;
     p.SHADOWS = tone.shadows;
+    p.HIGHLIGHTS = tone.highlights;
     p.BASECONTRAST = tone.modern.baseContrast;
     p.HIGHLIGHTRANGE = tone.modern.highlightRange;
     auto out = s.nextRgb();

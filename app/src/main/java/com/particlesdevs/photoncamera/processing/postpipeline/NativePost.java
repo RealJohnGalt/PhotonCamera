@@ -31,7 +31,7 @@ final class NativePost {
     final int width, height, sensorMode, cfa, rotation, mapWidth, mapHeight;
     int fullWidth, fullHeight, kernelWidth, kernelHeight, hsvWidth, hsvHeight, sensorWidth, sensorHeight;
     final boolean denoise, mirror, wideAspect, hdr, displayP3, tenBit;
-    final float noiseS, noiseO, noiseMultiplier, kernelSigma, saturation, contrast, shadows, sharpness;
+    final float noiseS, noiseO, noiseMultiplier, kernelSigma, saturation, contrast, shadows, highlights, sharpness;
     float captureRadius, captureIntensity;
     final float[] whitePoint, gainMap, sensorMatrix, displayMatrix, blackLevel;
     float[] hsv, aberration;
@@ -114,7 +114,8 @@ final class NativePost {
         }
         saturation = sensorMode == 4 ? 0f : (float) settings.saturation;
         contrast = (float) settings.contrastMpy;
-        shadows = (float) settings.shadows;
+        shadows = settings.effectiveShadows();
+        highlights = settings.liveHighlights;
         sharpness = PreferenceKeys.getSharpnessValue();
         if (p.sensorSpecifics != null) {
             captureRadius = p.sensorSpecifics.captureSharpeningS;
@@ -152,6 +153,7 @@ final class NativePost {
         saturation = replayDescription.saturation;
         contrast = replayDescription.contrast;
         shadows = replayDescription.shadows;
+        highlights = replayDescription.highlights;
         sharpness = replayDescription.sharpness;
         whitePoint = new float[]{1, 1, 1};
         blackLevel = new float[4];

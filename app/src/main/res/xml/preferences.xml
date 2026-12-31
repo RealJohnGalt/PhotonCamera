@@ -92,6 +92,13 @@
                 android:title="@string/always_show_zoom_bar"
                 android:summary="@string/always_show_zoom_bar_summary"
                 android:icon="@drawable/ic_zoom_slider" />
+        <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference
+                android:key="@string/pref_always_show_tone_sliders_key"
+                android:defaultValue="@bool/pref_always_show_tone_sliders_default"
+                android:layout="@layout/preference_with_margin"
+                android:title="@string/always_show_tone_sliders"
+                android:summary="@string/always_show_tone_sliders_summary"
+                android:icon="@drawable/ic_tune_black_24dp" />
         <ListPreference
                 android:key="@string/pref_lens_bar_position_key"
                 android:defaultValue="@string/pref_lens_bar_position_default"

@@ -106,7 +106,7 @@ struct ToneSettings {
     std::vector<float> hsvMap; // DCP hue/saturation adjustments, interleaved RGB32F.
     SdrImage postLut{};        // Decoded square, tiled lookup bitmap.
     Size sensorPixels{};
-    float saturation = 1, contrast = 0, shadows = 0;
+    float saturation = 1, contrast = 0, shadows = 0, highlights = 0;
 };
 struct PostPipelineSettings {
     CaptureTimings* timings = nullptr;

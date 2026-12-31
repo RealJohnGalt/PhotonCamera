@@ -87,6 +87,7 @@ public class Swipe {
             public boolean onSingleTapUp(MotionEvent e) {
                 cameraFragmentViewModel.setSettingsBarVisible(false);
                 startTouchToFocus(e);
+                cameraFragment.showToneSliders();
                 return true;
             }
 

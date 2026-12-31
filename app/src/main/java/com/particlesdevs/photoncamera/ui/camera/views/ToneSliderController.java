@@ -1,0 +1,317 @@
+package com.particlesdevs.photoncamera.ui.camera.views;
+
+import android.os.Handler;
+import android.os.Looper;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.ImageButton;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+import androidx.annotation.NonNull;
+import androidx.constraintlayout.widget.ConstraintLayout;
+import androidx.constraintlayout.widget.ConstraintSet;
+
+import com.google.android.material.slider.Slider;
+import com.particlesdevs.photoncamera.R;
+import com.particlesdevs.photoncamera.api.CameraMode;
+import com.particlesdevs.photoncamera.api.Settings;
+import com.particlesdevs.photoncamera.app.PhotonCamera;
+import com.particlesdevs.photoncamera.capture.CaptureController;
+import com.particlesdevs.photoncamera.circularbarlib.util.Motion;
+import com.particlesdevs.photoncamera.control.Vibration;
+
+import java.util.Locale;
+import java.util.function.BooleanSupplier;
+
+/**
+ * Live Shadows/Highlights sliders shown on viewfinder tap in still modes.
+ * Session-only: values live in {@link Settings} transient fields, are never
+ * persisted, and reset to neutral on every camera open (the capture
+ * controller notifies via its live-tone reset listener). Shadows is
+ * inverted into parameter space (drag up = lift shadows, matching the
+ * existing Shadows pref's negative-lifts convention); Highlights is direct
+ * (drag up = brighter highlights). Placement mirrors the lens-bar position:
+ * lens bar right -> both sliders left, left -> both right, center -> split.
+ */
+public class ToneSliderController {
+    private static final long AUTO_HIDE_DELAY_MS = 2500L;
+    /** Slider raw progress range is ±1500; displayed/parameter scale is /1000 (±1.5). */
+    private static final float SCALE = 1000f;
+    private static final float SLIDER_MAX = 1500f;
+    private static final float NEAR_ZERO = 0.005f;
+
+    private final LinearLayout shadowsGroup;
+    private final LinearLayout highlightsGroup;
+    private final Slider shadowsSlider;
+    private final Slider highlightsSlider;
+    private final TextView shadowsValue;
+    private final TextView highlightsValue;
+    private final LinearLayout shadowsRow;
+    private final LinearLayout highlightsRow;
+    private final ImageButton shadowsReset;
+    private final ImageButton highlightsReset;
+    private final View shadowsSpacer;
+    private final View highlightsSpacer;
+    private final CaptureController captureController;
+    private final BooleanSupplier stillMode;
+    private final Vibration haptics = PhotonCamera.getVibration();
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable hideRunnable = () -> hide(true);
+    private boolean shown;
+    private boolean alwaysShow;
+    private boolean applyingFromCode;
+
+    public ToneSliderController(View shadowsGroup, View highlightsGroup,
+                                Slider shadowsSlider, Slider highlightsSlider,
+                                TextView shadowsValue, TextView highlightsValue,
+                                View shadowsRow, View highlightsRow,
+                                ImageButton shadowsReset, ImageButton highlightsReset,
+                                View shadowsSpacer, View highlightsSpacer,
+                                CaptureController captureController,
+                                BooleanSupplier stillMode) {
+        this.shadowsGroup = (LinearLayout) shadowsGroup;
+        this.highlightsGroup = (LinearLayout) highlightsGroup;
+        this.shadowsSlider = shadowsSlider;
+        this.highlightsSlider = highlightsSlider;
+        this.shadowsValue = shadowsValue;
+        this.highlightsValue = highlightsValue;
+        this.shadowsRow = (LinearLayout) shadowsRow;
+        this.highlightsRow = (LinearLayout) highlightsRow;
+        this.shadowsReset = shadowsReset;
+        this.highlightsReset = highlightsReset;
+        this.shadowsSpacer = shadowsSpacer;
+        this.highlightsSpacer = highlightsSpacer;
+        this.captureController = captureController;
+        this.stillMode = stillMode;
+    }
+
+    public void init() {
+        shadowsSlider.addOnChangeListener((slider, value, fromUser) -> {
+            if (fromUser && !applyingFromCode) applyFromUi();
+        });
+        highlightsSlider.addOnChangeListener((slider, value, fromUser) -> {
+            if (fromUser && !applyingFromCode) applyFromUi();
+        });
+        Slider.OnSliderTouchListener touchListener = new Slider.OnSliderTouchListener() {
+            @Override
+            public void onStartTrackingTouch(@NonNull Slider slider) {
+                handler.removeCallbacks(hideRunnable);
+            }
+
+            @Override
+            public void onStopTrackingTouch(@NonNull Slider slider) {
+                if (haptics != null) haptics.confirm();
+                scheduleHide();
+            }
+        };
+        shadowsSlider.addOnSliderTouchListener(touchListener);
+        highlightsSlider.addOnSliderTouchListener(touchListener);
+        shadowsReset.setOnClickListener(v -> resetSlider(shadowsSlider));
+        highlightsReset.setOnClickListener(v -> resetSlider(highlightsSlider));
+        syncSlidersFromSettings();
+    }
+
+    /** Mirrors the lens-bar position: tone groups dock opposite the pill. */
+    public void applyPosition(String position) {
+        ViewGroup parent = (ViewGroup) shadowsGroup.getParent();
+        if (!(parent instanceof ConstraintLayout)) return;
+        ConstraintSet set = new ConstraintSet();
+        set.clone((ConstraintLayout) parent);
+        int edgeMargin = (int) (10 * parent.getResources().getDisplayMetrics().density);
+        int gap = (int) (8 * parent.getResources().getDisplayMetrics().density);
+        int shadowsId = shadowsGroup.getId();
+        int highlightsId = highlightsGroup.getId();
+        set.clear(shadowsId, ConstraintSet.START);
+        set.clear(shadowsId, ConstraintSet.END);
+        set.clear(highlightsId, ConstraintSet.START);
+        set.clear(highlightsId, ConstraintSet.END);
+        boolean shadowsInnerRight;
+        boolean highlightsInnerLeft;
+        if (LensZoomBarController.POSITION_LEFT.equals(position)) {
+            // Lens bar left: both tone groups dock right, Highlights outermost.
+            set.connect(highlightsId, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END);
+            set.setMargin(highlightsId, ConstraintSet.END, edgeMargin);
+            set.connect(shadowsId, ConstraintSet.END, highlightsId, ConstraintSet.START);
+            set.setMargin(shadowsId, ConstraintSet.END, gap);
+            shadowsInnerRight = false;
+            highlightsInnerLeft = true;
+        } else if (LensZoomBarController.POSITION_CENTER.equals(position)) {
+            set.connect(shadowsId, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START);
+            set.setMargin(shadowsId, ConstraintSet.START, edgeMargin);
+            set.connect(highlightsId, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END);
+            set.setMargin(highlightsId, ConstraintSet.END, edgeMargin);
+            shadowsInnerRight = true;
+            highlightsInnerLeft = true;
+        } else {
+            // Lens bar right (default): both tone groups dock left, Shadows outermost.
+            set.connect(shadowsId, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START);
+            set.setMargin(shadowsId, ConstraintSet.START, edgeMargin);
+            set.connect(highlightsId, ConstraintSet.START, shadowsId, ConstraintSet.END);
+            set.setMargin(highlightsId, ConstraintSet.START, gap);
+            shadowsInnerRight = true;
+            highlightsInnerLeft = false;
+        }
+        set.applyTo((ConstraintLayout) parent);
+        orderRow(shadowsRow, shadowsValue, shadowsReset, shadowsSpacer, shadowsInnerRight);
+        orderRow(highlightsRow, highlightsValue, highlightsReset, highlightsSpacer, highlightsInnerLeft == false);
+    }
+
+    private void orderRow(LinearLayout row, TextView value, ImageButton button, View spacer, boolean buttonRight) {
+        // Symmetric [slot][value][slot] row: the button occupies the
+        // viewfinder-inner slot, a spacer the outer one, so the fixed-width
+        // value label stays centered under the slider regardless.
+        row.removeAllViews();
+        if (buttonRight) {
+            row.addView(spacer);
+            row.addView(value);
+            row.addView(button);
+        } else {
+            row.addView(button);
+            row.addView(value);
+            row.addView(spacer);
+        }
+    }
+
+    /** Persistent-panel preference (still modes only). */
+    public void setAlwaysShow(boolean enabled, boolean animate) {
+        alwaysShow = enabled;
+        if (enabled) {
+            show();
+        } else {
+            scheduleHide();
+        }
+    }
+
+    /** Re-shows the persistent panel after a transient hide (panels closed). */
+    public void refreshAlwaysShow() {
+        if (alwaysShow && !shown) show();
+    }
+
+    /** Shows the panel (still modes only) and restarts the auto-hide timer. */
+    public void show() {
+        if (!stillMode.getAsBoolean()) return;
+        syncSlidersFromSettings();
+        shown = true;
+        showGroup(shadowsGroup);
+        showGroup(highlightsGroup);
+        if (!alwaysShow) scheduleHide();
+        else handler.removeCallbacks(hideRunnable);
+    }
+
+    public void hide(boolean animate) {
+        hide(animate, false);
+    }
+
+    public void hide(boolean animate, boolean force) {
+        if (alwaysShow && !force && stillMode.getAsBoolean()) return;
+        handler.removeCallbacks(hideRunnable);
+        shown = false;
+        hideGroup(shadowsGroup, animate);
+        hideGroup(highlightsGroup, animate);
+    }
+
+    public boolean isShown() {
+        return shown;
+    }
+
+    /** Called when CaptureController resets live trims (new camera open):
+     *  snap sliders back to neutral; hide unless persistent mode re-shows. */
+    public void resetFromController() {
+        shadowsGroup.post(() -> {
+            syncSlidersFromSettings();
+            if (alwaysShow && stillMode.getAsBoolean()) {
+                shown = true;
+                showGroup(shadowsGroup);
+                showGroup(highlightsGroup);
+            } else {
+                hide(false, true);
+            }
+        });
+    }
+
+    private void resetSlider(Slider slider) {
+        applyingFromCode = true;
+        slider.setValue(0f);
+        applyingFromCode = false;
+        if (haptics != null) haptics.confirm();
+        applyFromUi();
+    }
+
+    private void applyFromUi() {
+        float shadowsUi = shadowsSlider.getValue() / SCALE;
+        float highlightsUi = highlightsSlider.getValue() / SCALE;
+        // Parameter space: shadows positive crushes, so invert the UI value.
+        captureController.applyLiveToneAdjust(-shadowsUi, highlightsUi);
+        shadowsValue.setText(format(shadowsUi));
+        highlightsValue.setText(format(highlightsUi));
+        updateResetVisibility(shadowsUi, highlightsUi);
+        scheduleHide();
+    }
+
+    private void syncSlidersFromSettings() {
+        Settings s = PhotonCamera.getSettings();
+        if (s == null) return;
+        float shadowsUi = -s.liveShadowsDelta;
+        float highlightsUi = s.liveHighlights;
+        applyingFromCode = true;
+        shadowsSlider.setValue(clamp(shadowsUi * SCALE));
+        highlightsSlider.setValue(clamp(highlightsUi * SCALE));
+        applyingFromCode = false;
+        shadowsValue.setText(format(shadowsUi));
+        highlightsValue.setText(format(highlightsUi));
+        updateResetVisibility(shadowsUi, highlightsUi);
+    }
+
+    private void updateResetVisibility(float shadowsUi, float highlightsUi) {
+        // INVISIBLE (space reserved) so the row/group width never changes
+        // while sliding across the near-zero threshold.
+        shadowsReset.setVisibility(Math.abs(shadowsUi) >= NEAR_ZERO ? View.VISIBLE : View.INVISIBLE);
+        highlightsReset.setVisibility(Math.abs(highlightsUi) >= NEAR_ZERO ? View.VISIBLE : View.INVISIBLE);
+    }
+
+    private static float clamp(float v) {
+        return Math.max(-SLIDER_MAX, Math.min(SLIDER_MAX, v));
+    }
+
+    private static String format(float v) {
+        if (Math.abs(v) < NEAR_ZERO) return "0.00";
+        return String.format(Locale.US, "%+.2f", v);
+    }
+
+    private void scheduleHide() {
+        handler.removeCallbacks(hideRunnable);
+        if (!alwaysShow) handler.postDelayed(hideRunnable, AUTO_HIDE_DELAY_MS);
+    }
+
+    private void showGroup(View group) {
+        group.animate().cancel();
+        if (group.getVisibility() != View.VISIBLE) {
+            group.setAlpha(0f);
+        }
+        group.setVisibility(View.VISIBLE);
+        group.animate().alpha(1f)
+                .setDuration(Motion.durationShort3(group.getContext()))
+                .setInterpolator(Motion.emphasized(group.getContext())).start();
+    }
+
+    private void hideGroup(View group, boolean animate) {
+        group.animate().cancel();
+        if (!animate) {
+            group.setAlpha(1f);
+            group.setVisibility(View.GONE);
+            return;
+        }
+        group.animate().alpha(0f)
+                .setDuration(Motion.durationShort2(group.getContext()))
+                .setInterpolator(Motion.emphasizedDecelerate(group.getContext()))
+                .withEndAction(() -> {
+                    if (!shown) group.setVisibility(View.GONE);
+                }).start();
+    }
+
+    /** Still-mode gate shared with the QR scanner's still-mode definition. */
+    public static boolean isStillMode(CameraMode mode) {
+        return mode == CameraMode.PHOTO || mode == CameraMode.MOTION || mode == CameraMode.NIGHT;
+    }
+}

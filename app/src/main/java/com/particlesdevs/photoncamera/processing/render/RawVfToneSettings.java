@@ -23,6 +23,8 @@ public final class RawVfToneSettings {
     public float saturation = 1f;
     public float contrast = 0f;
     public float shadows = 0f;
+    /** Live viewfinder-slider highlights trim (transient, never persisted). */
+    public float highlights = 0f;
 
     // Initial (curve pipeline)
     public float tonemapX1 = 0f;
@@ -105,7 +107,8 @@ public final class RawVfToneSettings {
             if (s != null) {
                 t.saturation = (float) s.saturation;
                 t.contrast = (float) s.contrastMpy;
-                t.shadows = (float) s.shadows;
+                t.shadows = s.effectiveShadows();
+                t.highlights = s.liveHighlights;
             }
             if (PhotonCamera.getSettingsManagerStatic() == null) return t;
             Map<String, ?> prefs = PhotonCamera.getSettingsManagerStatic()

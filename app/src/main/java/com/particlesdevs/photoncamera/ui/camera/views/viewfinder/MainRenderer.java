@@ -1243,7 +1243,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             uFusedCropCenter, uFusedCropSize, uFusedOutSize, uFusedNeutral, uFusedPeak;
     // Tone trunk state (fused pass only; legacy two-pass keeps ACES).
     private volatile int mToneModel = 1;
-    private volatile float mToneSaturation = 1f, mToneContrast, mToneShadows;
+    private volatile float mToneSaturation = 1f, mToneContrast, mToneShadows, mToneHighlights;
     private volatile float mToneBaseContrast, mToneHighlightRange = 1f;
     private volatile float mTonemapX1, mTonemapX2 = 2.125f, mTonemapX3 = -1.333f;
     private volatile float mToneSaturationRed = 1f;
@@ -1258,7 +1258,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private int uFusedBlackFloor;
     private volatile float[] mBlackFloor = new float[]{0f, 0f, 0f};
     private int uFusedToneModel, uFusedExposureCurve, uFusedExposureOn, uFusedAdaptiveWP,
-            uFusedSaturation, uFusedContrast, uFusedShadows, uFusedBaseContrast, uFusedHighlightRange,
+            uFusedSaturation, uFusedContrast, uFusedShadows, uFusedHighlights, uFusedBaseContrast, uFusedHighlightRange,
             uFusedTonemapX, uFusedToneMapCoeffs, uFusedSaturationRed,
             uFusedHSVMap, uFusedHsvOn, uFusedPostLut, uFusedLutOn, uFusedPostLutSize, uFusedPostLutTiles;
     private int mCurveTex, mHsvTex, mLutTex, mInvCurveTex;
@@ -1937,7 +1937,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     }
 
     /** Tone trunk coefficients for the fused pass (stills Initial/Modern parity). */
-    public void setRawHwTone(int model, float saturation, float contrast, float shadows,
+    public void setRawHwTone(int model, float saturation, float contrast, float shadows, float highlights,
                              float baseContrast, float highlightRange,
                              float tonemapX1, float tonemapX2, float tonemapX3,
                              float saturationRed, float toneMix) {
@@ -1945,6 +1945,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         mToneSaturation = saturation;
         mToneContrast = contrast;
         mToneShadows = shadows;
+        mToneHighlights = highlights;
         mToneBaseContrast = baseContrast;
         mToneHighlightRange = highlightRange;
         mTonemapX1 = tonemapX1;
@@ -1952,6 +1953,14 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         mTonemapX3 = tonemapX3;
         mToneSaturationRed = saturationRed;
         mToneMapCoeffs = new float[]{-2f + 2f * toneMix, 3f - 3f * toneMix, toneMix, 0f};
+        mHwConfigVersion++;
+    }
+
+    /** Live viewfinder-slider trim (effective shadows/highlights, parameter
+     *  space); cheaper than a full tone push and applied next frame. */
+    public void setRawHwToneAdjust(float effectiveShadows, float highlights) {
+        mToneShadows = effectiveShadows;
+        mToneHighlights = highlights;
         mHwConfigVersion++;
     }
 
@@ -2630,6 +2639,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         uFusedSaturation = GLES20.glGetUniformLocation(mFusedProgram, "uSaturation");
         uFusedContrast = GLES20.glGetUniformLocation(mFusedProgram, "uContrast");
         uFusedShadows = GLES20.glGetUniformLocation(mFusedProgram, "uShadows");
+        uFusedHighlights = GLES20.glGetUniformLocation(mFusedProgram, "uHighlights");
         uFusedBaseContrast = GLES20.glGetUniformLocation(mFusedProgram, "uBaseContrast");
         uFusedHighlightRange = GLES20.glGetUniformLocation(mFusedProgram, "uHighlightRange");
         uFusedTonemapX = GLES20.glGetUniformLocation(mFusedProgram, "uTonemapX");
@@ -2812,6 +2822,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         GLES20.glUniform1f(uFusedSaturation, mToneSaturation);
         GLES20.glUniform1f(uFusedContrast, mToneContrast);
         GLES20.glUniform1f(uFusedShadows, mToneShadows);
+        if (uFusedHighlights >= 0) GLES20.glUniform1f(uFusedHighlights, mToneHighlights);
         GLES20.glUniform1f(uFusedBaseContrast, mToneBaseContrast);
         GLES20.glUniform1f(uFusedHighlightRange, mToneHighlightRange);
         GLES20.glUniform3f(uFusedTonemapX, mTonemapX1, mTonemapX2, mTonemapX3);

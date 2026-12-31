@@ -442,14 +442,22 @@ public class GLPreview extends GLSurfaceView {
     }
 
     /** Tone trunk coefficients for the fused RAW pass. */
-    public void setRawHwTone(int model, float saturation, float contrast, float shadows,
+    public void setRawHwTone(int model, float saturation, float contrast, float shadows, float highlights,
                              float baseContrast, float highlightRange,
                              float tonemapX1, float tonemapX2, float tonemapX3,
                              float saturationRed, float toneMix) {
         if (mRenderer != null) {
-            queueEvent(() -> mRenderer.setRawHwTone(model, saturation, contrast, shadows,
+            queueEvent(() -> mRenderer.setRawHwTone(model, saturation, contrast, shadows, highlights,
                     baseContrast, highlightRange, tonemapX1, tonemapX2, tonemapX3,
                     saturationRed, toneMix));
+            requestRender();
+        }
+    }
+
+    /** Live viewfinder-slider trim (effective shadows/highlights). */
+    public void setRawHwToneAdjust(float effectiveShadows, float highlights) {
+        if (mRenderer != null) {
+            queueEvent(() -> mRenderer.setRawHwToneAdjust(effectiveShadows, highlights));
             requestRender();
         }
     }

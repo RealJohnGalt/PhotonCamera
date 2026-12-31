@@ -32,6 +32,19 @@ public class Settings {
     public double compressor;
     public double gain;
     public double shadows;
+    // Transient viewfinder-slider trims (parameter space, never persisted):
+    // reset to neutral on every camera open. Shadows delta is added to the
+    // saved Shadows pref; highlights is a standalone symmetric counterpart
+    // (positive = brighter highlights in the contrastSin luma mix).
+    public float liveShadowsDelta;
+    public float liveHighlights;
+
+    /** Effective stills/VF shadows: saved pref plus the live slider trim,
+     *  clamped so extreme slider travel can't extrapolate the tone mix. */
+    public float effectiveShadows() {
+        float v = (float) shadows + liveShadowsDelta;
+        return Math.max(-4f, Math.min(4f, v));
+    }
     public int rawSaver;
     public boolean heicSave;
     public boolean heic10Bit;

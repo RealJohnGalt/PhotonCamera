@@ -54,6 +54,7 @@ uniform float NOISES;
 #define LUT 0
 uniform float CONTRAST;
 uniform float SHADOWS;
+uniform float HIGHLIGHTS;
 #define USE_HSV 0
 #define POSTLUT 0
 uniform float POSTLUTSIZE;
@@ -656,7 +657,7 @@ void main() {
     //float sat2 = SATURATION2;
     //sat2*=br;
     sRGB = saturate(sRGB,SATURATION2,SATURATION);
-    sRGB = contrastSin(sRGB,mix(CONTRAST+SHADOWS, CONTRAST, luminocity(sRGB)));
+    sRGB = contrastSin(sRGB,mix(CONTRAST+SHADOWS, CONTRAST+HIGHLIGHTS, luminocity(sRGB)));
     //float noiseO = (NOISEO*NOISEO)*0.25;
     //noiseO = min(noiseO,0.25);
     //Output = clamp((sRGB-noiseO)/(vec3(1.0)-noiseO),0.0,1.0);

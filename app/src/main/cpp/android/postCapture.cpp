@@ -140,6 +140,7 @@ PostPipelineSettings captureSettings(const Shot &shot, bool mergedRgb) {
     p.tone.saturation = shot.number("saturation");
     p.tone.contrast = shot.number("contrast");
     p.tone.shadows = shot.number("shadows");
+    p.tone.highlights = shot.number("highlights");
     return p;
 }
 

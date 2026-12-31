@@ -118,6 +118,7 @@ import com.particlesdevs.photoncamera.ui.camera.data.CameraLensData;
 import com.particlesdevs.photoncamera.ui.camera.model.CameraFragmentModel;
 import com.particlesdevs.photoncamera.ui.camera.viewmodel.*;
 import com.particlesdevs.photoncamera.ui.camera.views.LensZoomBarController;
+import com.particlesdevs.photoncamera.ui.camera.views.ToneSliderController;
 import com.particlesdevs.photoncamera.ui.camera.views.viewfinder.ViewfinderEdgeBlurController;
 import com.particlesdevs.photoncamera.ui.camera.views.viewfinder.MainRenderer;
 import com.particlesdevs.photoncamera.ui.camera.views.settingsbar.SettingsBarLayout;
@@ -193,6 +194,7 @@ public class CameraFragment extends Fragment {
     private TouchFocus mTouchFocus;
     public Swipe mSwipe;
     private LensZoomBarController lensZoomBarController;
+    private ToneSliderController toneSliderController;
     private ViewfinderEdgeBlurController edgeBlurController;
     /**
      * Aspect-switch crossfade: a snapshot of the previous capture (taken at the
@@ -244,6 +246,15 @@ public class CameraFragment extends Fragment {
         return mTouchFocus;
     }
 
+    /** Shows the live Shadows/Highlights sliders (viewfinder tap, still modes). */
+    public void showToneSliders() {
+        if (toneSliderController != null) toneSliderController.show();
+    }
+
+    public ToneSliderController getToneSliderController() {
+        return toneSliderController;
+    }
+
     public CaptureController getCaptureController() {
         return captureController;
     }
@@ -292,6 +303,13 @@ public class CameraFragment extends Fragment {
         manualModeConsole = ManualInstanceProvider.getNewManualModeConsole();
         manualPanelObserver = (observable, arg) -> {
             if (arg == ManualModeModel.ManualModelFields.PANEL_VISIBILITY) {
+                if (toneSliderController != null) {
+                    if (manualModeConsole != null && manualModeConsole.isPanelVisible()) {
+                        toneSliderController.hide(true, true);
+                    } else {
+                        toneSliderController.refreshAlwaysShow();
+                    }
+                }
                 updateBackIntercept();
             }
         };
@@ -395,6 +413,25 @@ public class CameraFragment extends Fragment {
                 captureController,
                 cameraFragmentViewModel);
         lensZoomBarController.init();
+        toneSliderController = new ToneSliderController(
+                cameraFragmentBinding.toneShadowsGroup,
+                cameraFragmentBinding.toneHighlightsGroup,
+                cameraFragmentBinding.toneShadowsSlider,
+                cameraFragmentBinding.toneHighlightsSlider,
+                cameraFragmentBinding.toneShadowsValue,
+                cameraFragmentBinding.toneHighlightsValue,
+                cameraFragmentBinding.toneShadowsRow,
+                cameraFragmentBinding.toneHighlightsRow,
+                cameraFragmentBinding.toneShadowsReset,
+                cameraFragmentBinding.toneHighlightsReset,
+                cameraFragmentBinding.toneShadowsSpacer,
+                cameraFragmentBinding.toneHighlightsSpacer,
+                captureController,
+                () -> ToneSliderController.isStillMode(PhotonCamera.getSettings().selectedMode));
+        toneSliderController.init();
+        toneSliderController.applyPosition(PreferenceKeys.getLensBarPosition());
+        toneSliderController.setAlwaysShow(PreferenceKeys.isAlwaysShowToneSlidersOn(), false);
+        captureController.setLiveToneResetListener(() -> toneSliderController.resetFromController());
         // Preview surface geometry: frame-sized by default, full-bleed with
         // mirrored edge-blur bands when the option is on.
         this.edgeBlurController = new ViewfinderEdgeBlurController(
@@ -690,6 +727,10 @@ public class CameraFragment extends Fragment {
         lensZoomBarController.applyPosition(PreferenceKeys.getLensBarPosition(), true);
         lensZoomBarController.setAlwaysShowZoomBar(
                 PreferenceKeys.isAlwaysShowZoomBarOn(), true);
+        if (toneSliderController != null) {
+            toneSliderController.applyPosition(PreferenceKeys.getLensBarPosition());
+            toneSliderController.setAlwaysShow(PreferenceKeys.isAlwaysShowToneSlidersOn(), true);
+        }
         edgeBlurController.setEnabled(PreferenceKeys.isBlurViewfinderEdgesOn());
         textureView.setRoundCorners(PreferenceKeys.isRoundEdgeOn());
         mSwipe.init();
@@ -794,6 +835,7 @@ public class CameraFragment extends Fragment {
         cameraFragmentViewModel.onPause();
         mCameraUIEventsListener.onPause();
         if (lensZoomBarController != null) lensZoomBarController.onPause();
+        if (toneSliderController != null) toneSliderController.hide(false, true);
         auxButtonsViewModel.setAuxButtonListener(null);
         // The players are created asynchronously in onResume, so they may still
         // be null when the app is backgrounded again quickly.
@@ -1291,6 +1333,10 @@ public class CameraFragment extends Fragment {
         @Override
         public void handleOnBackPressed() {
             backProgressTarget = BACK_TARGET_NONE;
+            if (toneSliderController != null && toneSliderController.isShown()) {
+                toneSliderController.hide(true, true);
+                updateBackIntercept();
+            }
             if (cameraFragmentViewModel != null && cameraFragmentViewModel.isSettingsBarVisible()) {
                 cameraFragmentViewModel.setSettingsBarVisible(false);
             }
@@ -1316,7 +1362,8 @@ public class CameraFragment extends Fragment {
     /** Enabled-state mirrors any open in-fragment surface, so back-to-home keeps the system animation when idle. */
     private void updateBackIntercept() {
         boolean intercept = (cameraFragmentViewModel != null && cameraFragmentViewModel.isSettingsBarVisible())
-                || (manualModeConsole != null && manualModeConsole.isPanelVisible());
+                || (manualModeConsole != null && manualModeConsole.isPanelVisible())
+                || (toneSliderController != null && toneSliderController.isShown());
         cameraBackCallback.setEnabled(intercept);
     }
 
@@ -1330,6 +1377,13 @@ public class CameraFragment extends Fragment {
             }
             if (propertyId == BR._all || propertyId == BR.settingsBarVisibility) {
                 lensZoomBarController.setSettingsHidden(model.isSettingsBarVisibility());
+                if (toneSliderController != null) {
+                    if (model.isSettingsBarVisibility()) {
+                        toneSliderController.hide(true, true);
+                    } else {
+                        toneSliderController.refreshAlwaysShow();
+                    }
+                }
                 applyManualDomeHeight();
                 updateBackIntercept();
             }
@@ -2430,6 +2484,7 @@ public class CameraFragment extends Fragment {
 
         @Override
         public void onCaptureStillPictureStarted(Object o) {
+            if (toneSliderController != null) toneSliderController.hide(true);
             if (PhotonCamera.getSettings().selectedMode != CameraMode.RAWVIDEO) {
                 if (!isZslCapturing()) mCameraUIView.setCaptureProgressBarOpacity(1.0f);
                 mCameraUIView.lockUIForBurst(true);

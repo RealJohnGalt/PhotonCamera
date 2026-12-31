@@ -39,6 +39,7 @@ uniform vec3 uBlackFloor;    // stills ABLC residual floor (~0.65 sigma_merged),
 uniform float uSaturation;
 uniform float uContrast;
 uniform float uShadows;
+uniform float uHighlights;
 uniform float uBaseContrast;
 uniform float uHighlightRange;
 uniform vec3 uTonemapX;
@@ -436,7 +437,7 @@ void main() {
         toned = clamp(reinhardExt(clamp(toned, 0.0, 1.0) * gv, gv), 0.0, 1.0);
         toned = gammaEncode0(toned);
         toned = contrastSin(toned, uBaseContrast
-                + mix(uContrast + uShadows, uContrast, dot(toned, vec3(0.299, 0.587, 0.114))));
+                + mix(uContrast + uShadows, uContrast + uHighlights, dot(toned, vec3(0.299, 0.587, 0.114))));
         toned = clamp(saturateOem(toned, uSaturation), 0.0, 1.0);
     } else if (uToneModel == 1) {
         toned = applyHsv(col);
@@ -448,7 +449,7 @@ void main() {
         vec3 poly = toned * toned * toned * uTonemapX.z + toned * toned * uTonemapX.y + toned * uTonemapX.x;
         toned = mix(poly, toned, clamp(toned * 0.8 + 0.55, 0.0, 1.0));
         toned = saturateInitial(toned, uSaturation);
-        toned = contrastSin(toned, mix(uContrast + uShadows, uContrast,
+        toned = contrastSin(toned, mix(uContrast + uShadows, uContrast + uHighlights,
                 dot(toned, vec3(0.299, 0.587, 0.114))));
         toned = clamp(toned, 0.0, 1.0);
         if (uLutOn > 0.5) toned = postlookup(toned);

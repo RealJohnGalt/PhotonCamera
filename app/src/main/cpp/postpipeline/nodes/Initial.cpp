@@ -91,6 +91,7 @@ template <class Shader> void Initial::render(PostState& s) {
     p.SATURATION = p.SATURATION2 = s.settings.demosaicing == Demosaicing::monochrome ? 0 : tone.saturation;
     p.CONTRAST = tone.contrast;
     p.SHADOWS = tone.shadows;
+    p.HIGHLIGHTS = tone.highlights;
     p.NOISES = s.settings.noiseS;
     p.NOISEO = s.settings.noiseO;
     p.TONEMAPX1 = t.tonemapx1;

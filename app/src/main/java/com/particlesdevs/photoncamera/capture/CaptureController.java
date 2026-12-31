@@ -1762,7 +1762,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         try {
             RawVfToneSettings t = RawVfToneSettings.read();
             mRawVfTone = t;
-            mTextureView.setRawHwTone(t.toneModel, t.saturation, t.contrast, t.shadows,
+            mTextureView.setRawHwTone(t.toneModel, t.saturation, t.contrast, t.shadows, t.highlights,
                     t.baseContrast, t.highlightRange, t.tonemapX1, t.tonemapX2, t.tonemapX3,
                     t.saturationRed, t.toneMix);
             // Stills recover clipped Bayer highlights with the Constrained
@@ -3495,6 +3495,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
      */
     public void restartCamera() {
         Log.d(TAG, "restartCamera() called from \"" + Thread.currentThread().getName() + "\" Thread");
+        resetLiveToneAdjust();
         cancelLogicalZoom();
         enqueueLensSwitch(PhotonCamera.getSettings().mCameraID, false);
     }
@@ -3572,6 +3573,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
     private void setActiveCameraId(String cameraId) {
         PreferenceKeys.setCameraID(cameraId);
         PhotonCamera.getSettings().loadCache();
+        resetLiveToneAdjust();
     }
 
     /**
@@ -7841,7 +7843,44 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         mTextureView = null;
         super.finalize();
     }
+    /** Notified (on the caller thread) when live tone trims reset to neutral. */
+    private volatile Runnable liveToneResetListener;
+    public void setLiveToneResetListener(Runnable listener) {
+        liveToneResetListener = listener;
+    }
+
+    /**
+     * Applies transient viewfinder-slider trims (parameter space: shadows is
+     * a delta from the saved Shadows pref, highlights is standalone) to the
+     * stills settings snapshot and the live RAW viewfinder immediately.
+     * Never persisted; cleared by {@link #resetLiveToneAdjust()}.
+     */
+    public void applyLiveToneAdjust(float shadowsDelta, float highlights) {
+        com.particlesdevs.photoncamera.api.Settings s = PhotonCamera.getSettings();
+        if (s == null) return;
+        s.liveShadowsDelta = shadowsDelta;
+        s.liveHighlights = highlights;
+        if (mTextureView != null) {
+            mTextureView.setRawHwToneAdjust(s.effectiveShadows(), highlights);
+        }
+    }
+
+    /** Clears live slider trims back to neutral (new camera open). */
+    public void resetLiveToneAdjust() {
+        com.particlesdevs.photoncamera.api.Settings s = PhotonCamera.getSettings();
+        if (s != null && (s.liveShadowsDelta != 0f || s.liveHighlights != 0f)) {
+            s.liveShadowsDelta = 0f;
+            s.liveHighlights = 0f;
+            if (mTextureView != null) {
+                mTextureView.setRawHwToneAdjust(s.effectiveShadows(), 0f);
+            }
+        }
+        Runnable listener = liveToneResetListener;
+        if (listener != null) listener.run();
+    }
+
     public void resumeCamera() {
+        resetLiveToneAdjust();
         isCameraResumed = true;
         mCameraWanted = false;
         // Settings toggles (e.g. disable-front-mirror) must take effect on

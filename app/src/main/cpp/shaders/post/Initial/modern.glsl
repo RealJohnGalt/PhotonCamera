@@ -21,6 +21,7 @@ uniform vec3 NEUTRALPOINT;
 uniform float SATURATION;
 uniform float CONTRAST;
 uniform float SHADOWS;
+uniform float HIGHLIGHTS;
 uniform float BASECONTRAST;
 uniform float HIGHLIGHTRANGE;
 #define USE_HSV 0
@@ -149,7 +150,7 @@ void main() {
     //Default 0: the un-curated chain is verified to match RawTherapee's
     //neutral linear render (0.0037 mean abs on the reference DNG); any
     //positive value lifts upper-mids/highlights away from that reference.
-    sRGB = contrastSin(sRGB,BASECONTRAST + mix(CONTRAST+SHADOWS, CONTRAST, luminocity(sRGB)));
+    sRGB = contrastSin(sRGB,BASECONTRAST + mix(CONTRAST+SHADOWS, CONTRAST+HIGHLIGHTS, luminocity(sRGB)));
     sRGB = clamp(sRGB,0.0,1.0);
     //OEM-style saturation, applied after tone mapping so the tone curve does
     //not reshape the chroma gain

@@ -10,7 +10,7 @@ import java.util.Locale;
 /** The plain-text parameter block shared by capture, RAW export and replay. */
 public final class ProcessingDescription {
     public final boolean denoise;
-    public final float sharpness, saturation, contrast, noiseStrength, mergeStrength, shadows;
+    public final float sharpness, saturation, contrast, noiseStrength, mergeStrength, shadows, highlights;
     private final double exposureCompensation, compressor;
     private final int colorMethod, previewFormat;
 
@@ -23,6 +23,7 @@ public final class ProcessingDescription {
         mergeStrength = PhotonCamera.getSettingsManagerStatic().getDefaultPreferences()
                 .getFloat(TunableSettingsManager.MERGE_STRENGTH_KEY, 0f);
         this.shadows = shadows;
+        this.highlights = settings.liveHighlights;
         exposureCompensation = settings.exposureCompensation;
         compressor = settings.compressor;
         colorMethod = settings.colorMethod;
@@ -31,7 +32,7 @@ public final class ProcessingDescription {
 
     public static ProcessingDescription forCapture() {
         Settings settings = PhotonCamera.getSettings();
-        return new ProcessingDescription(settings, settings.hdrxNR, (float) settings.shadows);
+        return new ProcessingDescription(settings, settings.hdrxNR, settings.effectiveShadows());
     }
 
     public static ProcessingDescription forReplay() {
@@ -55,6 +56,7 @@ public final class ProcessingDescription {
         decimal(text, "Denoise", noiseStrength);
         decimal(text, "Noise Merging", mergeStrength);
         decimal(text, "Shadows", shadows);
+        decimal(text, "Highlights", highlights);
         decimal(text, "Compressor", compressor);
         line(text, "Color", colorMethod);
         line(text, "PreviewFormat", previewFormat);
