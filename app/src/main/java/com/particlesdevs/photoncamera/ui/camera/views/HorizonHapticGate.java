@@ -15,6 +15,7 @@ public final class HorizonHapticGate {
     private static final float LEVEL_EXIT = 1.8f;
     private static final float NEAR_ENTER = 3.0f;
     private static final float NEAR_EXIT = 4.0f;
+    private static final float MAX_PITCH = 60.0f;
     private static final long LEVEL_DWELL_MS = 150L;
     private static final long MIN_INTERVAL_MS = 120L;
 
@@ -31,6 +32,8 @@ public final class HorizonHapticGate {
         // Level is every quarter turn, so landscape counts too.
         float absRoll = Math.abs(rollDeg - 90f * Math.round(rollDeg / 90f));
         float absPitch = Math.abs(pitchDeg);
+        // Roll is only noise when the phone lies flat or points steeply up or down.
+        if (absPitch > MAX_PITCH) return null;
         Zone target = zoneWithHysteresis(absRoll, absPitch);
         if (target != zone) {
             zone = target;
