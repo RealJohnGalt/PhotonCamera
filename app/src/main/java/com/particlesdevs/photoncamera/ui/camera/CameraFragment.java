@@ -434,6 +434,7 @@ public class CameraFragment extends Fragment {
                 captureController,
                 () -> ToneSliderController.isStillMode(PhotonCamera.getSettings().selectedMode));
         toneSliderController.init();
+        toneSliderController.setOnShownChanged(this::updateBackIntercept);
         toneSliderController.applyPosition(PreferenceKeys.getLensBarPosition());
         toneSliderController.setAlwaysShow(PreferenceKeys.isAlwaysShowToneSlidersOn(), false);
         captureController.setLiveToneResetListener(() -> toneSliderController.resetFromController());
@@ -1424,9 +1425,8 @@ public class CameraFragment extends Fragment {
         @Override
         public void handleOnBackPressed() {
             backProgressTarget = BACK_TARGET_NONE;
-            if (toneSliderController != null && toneSliderController.isShown()) {
+            if (toneSliderController != null && toneSliderController.hidesOnBack()) {
                 toneSliderController.hide(true, true);
-                updateBackIntercept();
             }
             if (cameraFragmentViewModel != null && cameraFragmentViewModel.isSettingsBarVisible()) {
                 cameraFragmentViewModel.setSettingsBarVisible(false);
@@ -1454,7 +1454,7 @@ public class CameraFragment extends Fragment {
     private void updateBackIntercept() {
         boolean intercept = (cameraFragmentViewModel != null && cameraFragmentViewModel.isSettingsBarVisible())
                 || (manualModeConsole != null && manualModeConsole.isPanelVisible())
-                || (toneSliderController != null && toneSliderController.isShown());
+                || (toneSliderController != null && toneSliderController.hidesOnBack());
         cameraBackCallback.setEnabled(intercept);
     }
 

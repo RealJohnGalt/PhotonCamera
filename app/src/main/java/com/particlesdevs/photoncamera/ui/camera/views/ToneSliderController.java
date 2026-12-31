@@ -59,6 +59,7 @@ public class ToneSliderController {
     private final Vibration haptics = PhotonCamera.getVibration();
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable hideRunnable = () -> hide(true);
+    private Runnable onShownChanged = () -> {};
     private boolean shown;
     private boolean alwaysShow;
     private boolean applyingFromCode;
@@ -174,9 +175,20 @@ public class ToneSliderController {
         }
     }
 
+    /** Called whenever {@link #hidesOnBack()} may have changed. */
+    public void setOnShownChanged(Runnable listener) {
+        onShownChanged = listener;
+    }
+
+    private void setShown(boolean shown) {
+        this.shown = shown;
+        onShownChanged.run();
+    }
+
     /** Persistent-panel preference (still modes only). */
     public void setAlwaysShow(boolean enabled, boolean animate) {
         alwaysShow = enabled;
+        onShownChanged.run();
         if (enabled) {
             show();
         } else {
@@ -198,7 +210,7 @@ public class ToneSliderController {
     public void showAt(float tapX, float tapY) {
         if (!stillMode.getAsBoolean()) return;
         syncSlidersFromSettings();
-        shown = true;
+        setShown(true);
         showGroup(shadowsGroup, tapX, tapY);
         showGroup(highlightsGroup, tapX, tapY);
         if (!alwaysShow) scheduleHide();
@@ -228,13 +240,14 @@ public class ToneSliderController {
         // groups stay alpha-visible forever.
         if (!shown) return;
         handler.removeCallbacks(hideRunnable);
-        shown = false;
+        setShown(false);
         hideGroup(shadowsGroup, animate);
         hideGroup(highlightsGroup, animate);
     }
 
-    public boolean isShown() {
-        return shown;
+    /** Back closes the temporary sliders, never the ones that are always shown. */
+    public boolean hidesOnBack() {
+        return shown && !alwaysShow;
     }
 
     /** Called when CaptureController resets live trims (new camera open):
@@ -243,7 +256,7 @@ public class ToneSliderController {
         shadowsGroup.post(() -> {
             syncSlidersFromSettings();
             if (alwaysShow && stillMode.getAsBoolean()) {
-                shown = true;
+                setShown(true);
                 showGroup(shadowsGroup);
                 showGroup(highlightsGroup);
             } else {
