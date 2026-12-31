@@ -74,7 +74,7 @@
                 android:layout_gravity="bottom|end"
                 app:backgroundTint="?attr/colorSurfaceContainerHigh"
                 app:srcCompat="@drawable/ic_share"
-                app:tint="@color/cam_on_surface"
+                app:tint="?attr/colorOnSurface"
                 app:elevation="0dp"
                 android:visibility='@{hide_buttons ? View.INVISIBLE : View.VISIBLE, default="visible"}'
                 android:onClick="@{on_share}"

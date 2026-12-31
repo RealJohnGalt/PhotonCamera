@@ -10,6 +10,8 @@
         android:paddingTop="16dp"
         android:paddingBottom="16dp"
         android:paddingEnd="@dimen/preference_row_horizontal_padding"
+        android:layout_marginStart="12dp"
+        android:layout_marginEnd="12dp"
         android:paddingStart="@dimen/preference_row_horizontal_padding">
 
     <ImageView

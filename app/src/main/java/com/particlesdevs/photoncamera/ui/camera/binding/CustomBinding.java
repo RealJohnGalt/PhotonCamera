@@ -93,17 +93,38 @@ public class CustomBinding {
         if (viewGroup != null)
             if (visible)
                 viewGroup.post(() -> {
+                    pinToTopCenter(viewGroup);
                     viewGroup.animate().setDuration(Motion.durationMedium2(viewGroup.getContext()))
                             .setInterpolator(Motion.emphasized(viewGroup.getContext()))
                             .alpha(1).translationY(0).scaleX(1).scaleY(1).start();
                     viewGroup.setVisibility(View.VISIBLE);
                 });
             else
-                viewGroup.post(() -> viewGroup.animate().setDuration(Motion.durationMedium2(viewGroup.getContext()))
-                        .setInterpolator(Motion.emphasizedDecelerate(viewGroup.getContext()))
-                        .alpha(0).translationY(-viewGroup.getResources().getDimension(R.dimen.standard_125))
-                        .scaleX(0).scaleY(0).withEndAction(() -> viewGroup.setVisibility(View.INVISIBLE))
-                        .start());
+                viewGroup.post(() -> {
+                    pinToTopCenter(viewGroup);
+                    viewGroup.animate().setDuration(Motion.durationMedium2(viewGroup.getContext()))
+                            .setInterpolator(Motion.emphasizedDecelerate(viewGroup.getContext()))
+                            .alpha(0).translationY(-viewGroup.getResources().getDimension(R.dimen.standard_125))
+                            .scaleX(0).scaleY(0).withEndAction(() -> viewGroup.setVisibility(View.INVISIBLE))
+                            .start();
+                });
+    }
+
+    /** Pivots the settings bar on its top-centre edge: it is pulled down
+     *  from the centred top chevron, so it grows out of the top middle.
+     *  The width can still be zero on the very first show; fall back to
+     *  the constrained width from layout params. */
+    private static void pinToTopCenter(ViewGroup viewGroup) {
+        float pivotX = viewGroup.getWidth() / 2f;
+        if (pivotX <= 0f
+                && viewGroup.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+            ViewGroup.MarginLayoutParams lp =
+                    (ViewGroup.MarginLayoutParams) viewGroup.getLayoutParams();
+            DisplayMetrics metrics = viewGroup.getResources().getDisplayMetrics();
+            pivotX = Math.max(0, metrics.widthPixels - lp.leftMargin - lp.rightMargin) / 2f;
+        }
+        viewGroup.setPivotX(pivotX);
+        viewGroup.setPivotY(0f);
     }
 
     @BindingAdapter("setAuxButtonModel")

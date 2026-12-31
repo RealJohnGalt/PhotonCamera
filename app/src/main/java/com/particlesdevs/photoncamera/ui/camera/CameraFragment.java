@@ -248,7 +248,11 @@ public class CameraFragment extends Fragment {
 
     /** Shows the live Shadows/Highlights sliders (viewfinder tap, still modes). */
     public void showToneSliders() {
-        if (toneSliderController != null) toneSliderController.show();
+        showToneSliders(Float.NaN, Float.NaN);
+    }
+
+    public void showToneSliders(float tapX, float tapY) {
+        if (toneSliderController != null) toneSliderController.showAt(tapX, tapY);
     }
 
     public ToneSliderController getToneSliderController() {
@@ -868,6 +872,8 @@ public class CameraFragment extends Fragment {
     private int manualDomeHeightPx = -1;
     /** Current translation applied to the lens cluster to offset layout jumps. */
     private float lensClusterOffset = Float.NaN;
+    /** Current upward lift applied to the whole viewfinder (centered dock). */
+    private float centeredFrameLift = Float.NaN;
 
     /**
      * Re-asserts the lens cluster offset after layout, so the drawn frame can
@@ -1054,6 +1060,42 @@ public class CameraFragment extends Fragment {
         boolean centered = LensZoomBarController.POSITION_CENTER.equals(
                 PreferenceKeys.getLensBarPosition());
         float offset = centered ? 0f : rawOffset;
+        // Centered-dock overflow guard: on short (high-density) screens the
+        // bias-placed pill can sit partly over the viewfinder's bottom edge.
+        // Keep the pill and shutter where they are and lift the whole
+        // viewfinder (frame + HUD, via its include root) by just the overlap
+        // (+ gap), capped so the frame top never leaves the window.
+        if (cameraFragmentBinding != null && getView() != null) {
+            View vfRoot = cameraFragmentBinding.layoutViewfinder.getRoot();
+            float lift = 0f;
+            if (centered) {
+                View frame = cameraFragmentBinding.layoutViewfinder.viewfinderFrame;
+                View pill = cameraFragmentBinding.lensZoomBar;
+                if (frame != null && pill != null
+                        && frame.getHeight() > 0 && pill.getHeight() > 0) {
+                    int[] frameLoc = new int[2];
+                    frame.getLocationOnScreen(frameLoc);
+                    int[] pillLoc = new int[2];
+                    pill.getLocationOnScreen(pillLoc);
+                    float currentLift = Float.isNaN(centeredFrameLift) ? 0f : centeredFrameLift;
+                    float frameBottomLayout = frameLoc[1] + frame.getBottom() + currentLift;
+                    float pillTopLayout = pillLoc[1] - pill.getTranslationY();
+                    float gapPx = 8f * getResources().getDisplayMetrics().density;
+                    float desiredLift = Math.max(0f, frameBottomLayout + gapPx - pillTopLayout);
+                    int[] rootLoc = new int[2];
+                    getView().getLocationOnScreen(rootLoc);
+                    float maxLift = Math.max(0f, (frameLoc[1] + currentLift) - rootLoc[1]);
+                    lift = Math.min(desiredLift, maxLift);
+                }
+            }
+            if (vfRoot != null
+                    && (Float.isNaN(centeredFrameLift)
+                        || Math.abs(lift - centeredFrameLift) > 0.25f)) {
+                centeredFrameLift = lift;
+                vfRoot.setTranslationY(-lift);
+                if (edgeBlurController != null) edgeBlurController.update();
+            }
+        }
         // The chevron instead rides up with the panel (centered mode): it
         // tracks the same lift per-frame, ending just above the panel top
         // edge (and above the grown knob dome via knobAlpha).

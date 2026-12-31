@@ -12,6 +12,10 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.AsyncTask;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
 import android.os.Bundle;
 import android.view.LayoutInflater;
 import android.view.View;
@@ -36,12 +40,16 @@ import androidx.preference.DialogPreference;
 import androidx.preference.EditTextPreference;
 import androidx.preference.ListPreference;
 import androidx.preference.Preference;
+import androidx.preference.PreferenceCategory;
 import androidx.preference.PreferenceFragmentCompat;
 import androidx.preference.PreferenceGroup;
+import androidx.preference.PreferenceGroupAdapter;
 import androidx.preference.PreferenceManager;
 import androidx.preference.PreferenceScreen;
+import androidx.recyclerview.widget.RecyclerView;
 
 import com.google.android.material.appbar.MaterialToolbar;
+import com.google.android.material.color.MaterialColors;
 import com.google.android.material.snackbar.Snackbar;
 import com.google.android.material.transition.MaterialSharedAxis;
 import com.particlesdevs.photoncamera.R;
@@ -236,6 +244,102 @@ public class SettingsActivity extends BaseActivity implements PreferenceFragment
         @Override
         public void onCreatePreferences(Bundle savedInstanceState, String rootKey) {
             setPreferencesFromResource(R.xml.preferences, rootKey);
+        }
+
+        @Override
+        public RecyclerView onCreateRecyclerView(@NonNull LayoutInflater inflater,
+                                                 @Nullable ViewGroup parent,
+                                                 @Nullable Bundle savedInstanceState) {
+            RecyclerView recyclerView = super.onCreateRecyclerView(inflater, parent, savedInstanceState);
+            recyclerView.addItemDecoration(new GroupedCardDecoration());
+            return recyclerView;
+        }
+
+        /**
+         * Draws one rounded surface behind each contiguous run of preference
+         * rows (between category headers), with hairline dividers between
+         * rows. Runs that continue off-screen draw square to the viewport
+         * edge instead of showing a rounded notch mid-scroll.
+         */
+        private static class GroupedCardDecoration extends RecyclerView.ItemDecoration {
+            private final Paint cardPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final Paint dividerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final Path path = new Path();
+            private final RectF rect = new RectF();
+
+            @Override
+            public void onDraw(@NonNull Canvas canvas, @NonNull RecyclerView parent,
+                               @NonNull RecyclerView.State state) {
+                if (!(parent.getAdapter() instanceof PreferenceGroupAdapter)) return;
+                PreferenceGroupAdapter adapter = (PreferenceGroupAdapter) parent.getAdapter();
+                Context context = parent.getContext();
+                float density = context.getResources().getDisplayMetrics().density;
+                cardPaint.setStyle(Paint.Style.FILL);
+                cardPaint.setColor(MaterialColors.getColor(context,
+                        R.attr.colorSurfaceContainer, 0xFFE3E0E8));
+                dividerPaint.setStyle(Paint.Style.STROKE);
+                dividerPaint.setStrokeWidth(Math.max(1f, 0.5f * density));
+                dividerPaint.setColor(MaterialColors.getColor(context,
+                        R.attr.colorOutlineVariant, 0xFFCAC4D0));
+                float radius = 16f * density;
+                float dividerInset = 16f * density;
+                int childCount = parent.getChildCount();
+                int i = 0;
+                while (i < childCount) {
+                    View first = parent.getChildAt(i);
+                    int firstPos = parent.getChildAdapterPosition(first);
+                    if (firstPos == RecyclerView.NO_POSITION || isGroupHeader(adapter, firstPos)) {
+                        i++;
+                        continue;
+                    }
+                    int j = i;
+                    View last = first;
+                    int lastPos = firstPos;
+                    while (j + 1 < childCount) {
+                        int nextPos = parent.getChildAdapterPosition(parent.getChildAt(j + 1));
+                        if (nextPos != lastPos + 1 || isGroupHeader(adapter, nextPos)) break;
+                        last = parent.getChildAt(j + 1);
+                        lastPos = nextPos;
+                        j++;
+                    }
+                    boolean topRounded = !hasPreviousInRun(adapter, firstPos);
+                    boolean bottomRounded = !hasNextInRun(adapter, lastPos);
+                    float top = topRounded ? first.getTop() : parent.getPaddingTop();
+                    float bottom = bottomRounded ? last.getBottom()
+                            : parent.getHeight() - parent.getPaddingBottom();
+                    float topLeft = topRounded ? radius : 0f;
+                    float topRight = topRounded ? radius : 0f;
+                    float bottomRight = bottomRounded ? radius : 0f;
+                    float bottomLeft = bottomRounded ? radius : 0f;
+                    rect.set(first.getLeft(), top, first.getRight(), bottom);
+                    path.reset();
+                    path.addRoundRect(rect, new float[]{topLeft, topLeft, topRight, topRight,
+                            bottomRight, bottomRight, bottomLeft, bottomLeft}, Path.Direction.CW);
+                    canvas.drawPath(path, cardPaint);
+                    for (int k = i; k < j; k++) {
+                        View child = parent.getChildAt(k);
+                        float y = child.getBottom();
+                        canvas.drawLine(child.getLeft() + dividerInset, y,
+                                child.getRight() - dividerInset, y, dividerPaint);
+                    }
+                    i = j + 1;
+                }
+            }
+
+            private static boolean isGroupHeader(PreferenceGroupAdapter adapter, int position) {
+                if (position < 0 || position >= adapter.getItemCount()) return false;
+                Preference preference = adapter.getItem(position);
+                return preference instanceof PreferenceCategory
+                        || preference instanceof CollapsiblePreferenceGroup;
+            }
+
+            private static boolean hasPreviousInRun(PreferenceGroupAdapter adapter, int position) {
+                return position > 0 && !isGroupHeader(adapter, position - 1);
+            }
+
+            private static boolean hasNextInRun(PreferenceGroupAdapter adapter, int position) {
+                return position + 1 < adapter.getItemCount() && !isGroupHeader(adapter, position + 1);
+            }
         }
 
         @Override

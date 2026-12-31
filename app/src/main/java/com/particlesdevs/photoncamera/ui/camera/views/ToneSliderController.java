@@ -4,6 +4,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -190,13 +191,30 @@ public class ToneSliderController {
 
     /** Shows the panel (still modes only) and restarts the auto-hide timer. */
     public void show() {
+        showAt(Float.NaN, Float.NaN);
+    }
+
+    /** Shows the panel scaling from the tap point (screen coords). */
+    public void showAt(float tapX, float tapY) {
         if (!stillMode.getAsBoolean()) return;
         syncSlidersFromSettings();
         shown = true;
-        showGroup(shadowsGroup);
-        showGroup(highlightsGroup);
+        showGroup(shadowsGroup, tapX, tapY);
+        showGroup(highlightsGroup, tapX, tapY);
         if (!alwaysShow) scheduleHide();
         else handler.removeCallbacks(hideRunnable);
+    }
+
+    private void pivotAt(View group, float tapX, float tapY) {
+        if (Float.isNaN(tapX) || Float.isNaN(tapY)) {
+            group.setPivotX(group.getWidth() / 2f);
+            group.setPivotY(group.getHeight() / 2f);
+            return;
+        }
+        int[] loc = new int[2];
+        group.getLocationOnScreen(loc);
+        group.setPivotX(Math.max(0f, Math.min(group.getWidth(), tapX - loc[0])));
+        group.setPivotY(Math.max(0f, Math.min(group.getHeight(), tapY - loc[1])));
     }
 
     public void hide(boolean animate) {
@@ -289,13 +307,47 @@ public class ToneSliderController {
     }
 
     private void showGroup(View group) {
+        showGroup(group, Float.NaN, Float.NaN);
+    }
+
+    private void showGroup(View group, float tapX, float tapY) {
         group.animate().cancel();
-        if (group.getVisibility() != View.VISIBLE) {
-            group.setAlpha(0f);
-            group.setScaleX(0.92f);
-            group.setScaleY(0.92f);
+        if (group.getVisibility() == View.VISIBLE) {
+            pivotAt(group, tapX, tapY);
+            animateGroupIn(group);
+            return;
         }
+        group.setAlpha(0f);
+        group.setScaleX(0.92f);
+        group.setScaleY(0.92f);
         group.setVisibility(View.VISIBLE);
+        // The group was GONE: its on-screen location is only valid after
+        // the layout pass that follows the visibility change, so set the
+        // tap pivot (and start the scale-in) from pre-draw.
+        group.getViewTreeObserver().addOnPreDrawListener(
+                new ViewTreeObserver.OnPreDrawListener() {
+                    private int attempts;
+
+                    @Override
+                    public boolean onPreDraw() {
+                        if (!shown || group.getVisibility() != View.VISIBLE) {
+                            group.getViewTreeObserver().removeOnPreDrawListener(this);
+                            return true;
+                        }
+                        if (group.getWidth() > 0 && group.getHeight() > 0) {
+                            group.getViewTreeObserver().removeOnPreDrawListener(this);
+                            pivotAt(group, tapX, tapY);
+                            animateGroupIn(group);
+                        } else if (++attempts > 30) {
+                            group.getViewTreeObserver().removeOnPreDrawListener(this);
+                            animateGroupIn(group);
+                        }
+                        return true;
+                    }
+                });
+    }
+
+    private void animateGroupIn(View group) {
         group.animate().alpha(1f).scaleX(1f).scaleY(1f)
                 .setDuration(Motion.durationShort3(group.getContext()))
                 .setInterpolator(Motion.emphasized(group.getContext())).start();

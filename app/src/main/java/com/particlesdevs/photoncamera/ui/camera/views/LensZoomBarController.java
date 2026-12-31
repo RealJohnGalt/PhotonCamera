@@ -412,6 +412,7 @@ public class LensZoomBarController implements Swipe.ZoomGestureListener {
         sliderContainer.animate().cancel();
         sliderContainer.setAlpha(1f);
         sliderContainer.setTranslationY(0f);
+        sliderContainer.setScaleY(1f);
         sliderContainer.setVisibility(View.GONE);
     }
 
@@ -432,13 +433,17 @@ public class LensZoomBarController implements Swipe.ZoomGestureListener {
             if (!wasVisible) {
                 sliderContainer.setAlpha(0f);
                 sliderContainer.setTranslationY(translationPx());
+                // Morph out of the pill: grow from its bottom edge.
+                sliderContainer.setPivotY(sliderBottomPivotY());
+                sliderContainer.setScaleY(0.6f);
             }
-            sliderContainer.animate().alpha(1f).translationY(0f)
+            sliderContainer.animate().alpha(1f).translationY(0f).scaleY(1f)
                     .setDuration(Motion.durationShort3(sliderContainer.getContext()))
                     .setInterpolator(Motion.emphasized(sliderContainer.getContext())).start();
         } else {
             sliderContainer.setAlpha(1f);
             sliderContainer.setTranslationY(0f);
+            sliderContainer.setScaleY(1f);
         }
         syncSlider();
     }
@@ -449,7 +454,8 @@ public class LensZoomBarController implements Swipe.ZoomGestureListener {
             resetSlider();
             return;
         }
-        sliderContainer.animate().alpha(0f).translationY(translationPx())
+        sliderContainer.setPivotY(sliderBottomPivotY());
+        sliderContainer.animate().alpha(0f).translationY(translationPx()).scaleY(0.6f)
                 .setDuration(Motion.durationShort2(sliderContainer.getContext()))
                 .setInterpolator(Motion.emphasizedDecelerate(sliderContainer.getContext()))
                 .withEndAction(() -> {
@@ -457,6 +463,7 @@ public class LensZoomBarController implements Swipe.ZoomGestureListener {
                         sliderContainer.setVisibility(View.GONE);
                         sliderContainer.setAlpha(1f);
                         sliderContainer.setTranslationY(0f);
+                        sliderContainer.setScaleY(1f);
                     }
                 }).start();
     }
@@ -484,6 +491,15 @@ public class LensZoomBarController implements Swipe.ZoomGestureListener {
             hideSlider(true);
         }
         updateBarVisibility(true);
+    }
+
+    /** Bottom-edge pivot for the slider morph, valid even before first layout. */
+    private float sliderBottomPivotY() {
+        if (sliderContainer.getHeight() > 0) return sliderContainer.getHeight();
+        ViewGroup.LayoutParams params = sliderContainer.getLayoutParams();
+        if (params != null && params.height > 0) return params.height;
+        if (slider.getHeight() > 0) return slider.getHeight();
+        return sliderContainer.getResources().getDimension(R.dimen.lens_zoom_slider_thickness);
     }
 
     private float translationPx() {
