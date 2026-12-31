@@ -14,7 +14,7 @@ public final class ProcessingDescription {
     private final double exposureCompensation, compressor;
     private final int colorMethod, previewFormat;
 
-    private ProcessingDescription(Settings settings, boolean denoise, float shadows) {
+    private ProcessingDescription(Settings settings, boolean denoise, float shadows, float highlights) {
         this.denoise = denoise;
         sharpness = PreferenceKeys.getSharpnessValue();
         saturation = (float) PreferenceKeys.getSaturationValue();
@@ -23,7 +23,7 @@ public final class ProcessingDescription {
         mergeStrength = PhotonCamera.getSettingsManagerStatic().getDefaultPreferences()
                 .getFloat(TunableSettingsManager.MERGE_STRENGTH_KEY, 0f);
         this.shadows = shadows;
-        this.highlights = settings.liveHighlights;
+        this.highlights = highlights;
         exposureCompensation = settings.exposureCompensation;
         compressor = settings.compressor;
         colorMethod = settings.colorMethod;
@@ -32,12 +32,13 @@ public final class ProcessingDescription {
 
     public static ProcessingDescription forCapture() {
         Settings settings = PhotonCamera.getSettings();
-        return new ProcessingDescription(settings, settings.hdrxNR, settings.effectiveShadows());
+        return new ProcessingDescription(settings, settings.hdrxNR, settings.effectiveShadows(),
+                settings.liveHighlights);
     }
 
     public static ProcessingDescription forReplay() {
         return new ProcessingDescription(PhotonCamera.getSettings(), PreferenceKeys.isHdrxNrOn(),
-                PreferenceKeys.getFloat(PreferenceKeys.Key.KEY_SHADOWS_SEEKBAR));
+                PreferenceKeys.getFloat(PreferenceKeys.Key.KEY_SHADOWS_SEEKBAR), 0f);
     }
 
     /** Source fields are omitted if the file doesn't identify them; never borrow them from the live camera. */
