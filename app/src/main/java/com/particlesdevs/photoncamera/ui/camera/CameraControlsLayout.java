@@ -33,7 +33,9 @@ public class CameraControlsLayout extends ConstraintLayout {
         int height = getMeasuredHeight();
         int preferredStrip = height - reference.getMeasuredHeight();
         int rowsHeight = rows.getMeasuredHeight();
-        int toggleSpace = toggleParams.topMargin + toggle.getMeasuredHeight();
+        // The toggle chevron sits inside the frame bottom (mirroring the top
+        // chevron's inset), so it needs no reserved band space below it.
+        int toggleSpace = 0;
         int slack = preferredStrip - rowsHeight;
         boolean compact = slack < 0 || slack / 2 + shutterRow.topMargin < toggleSpace;
         int strip = compact ? Math.min(height, Math.max(preferredStrip, rowsHeight + toggleSpace))
@@ -51,8 +53,10 @@ public class CameraControlsLayout extends ConstraintLayout {
             rows.setLayoutParams(rowsParams);
             changed = true;
         }
-        if (toggleParams.topToBottom != toggleAnchor) {
-            toggleParams.topToBottom = toggleAnchor;
+        if (toggleParams.topToBottom != LayoutParams.UNSET
+                || toggleParams.bottomToTop != toggleAnchor) {
+            toggleParams.topToBottom = LayoutParams.UNSET;
+            toggleParams.bottomToTop = toggleAnchor;
             toggle.setLayoutParams(toggleParams);
             changed = true;
         }

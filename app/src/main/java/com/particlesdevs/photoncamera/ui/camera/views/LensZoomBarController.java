@@ -304,7 +304,7 @@ public class LensZoomBarController implements Swipe.ZoomGestureListener {
         // stack above the pill follows via its relative constraints.
         set.connect(R.id.lens_zoom_bar, ConstraintSet.TOP, R.id.bottom_controls_boundary, ConstraintSet.BOTTOM);
         set.connect(R.id.lens_zoom_bar, ConstraintSet.BOTTOM, R.id.layout_bottombar, ConstraintSet.TOP);
-        set.setVerticalBias(R.id.lens_zoom_bar, 0.5f);
+        set.setVerticalBias(R.id.lens_zoom_bar, 0.62f);
         set.setMargin(R.id.lens_zoom_bar, ConstraintSet.TOP, 0);
         set.setMargin(R.id.lens_zoom_bar, ConstraintSet.BOTTOM, 0);
 
