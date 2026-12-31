@@ -352,8 +352,8 @@ public class LensZoomBarController implements Swipe.ZoomGestureListener {
 
     private static String normalize(String position) {
         if (POSITION_LEFT.equals(position)) return POSITION_LEFT;
-        if (POSITION_CENTER.equals(position)) return POSITION_CENTER;
-        return POSITION_RIGHT;
+        if (POSITION_RIGHT.equals(position)) return POSITION_RIGHT;
+        return POSITION_CENTER;
     }
 
     /**

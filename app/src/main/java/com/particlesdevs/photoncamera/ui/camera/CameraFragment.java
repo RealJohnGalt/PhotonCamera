@@ -984,14 +984,10 @@ public class CameraFragment extends Fragment {
             addPillBlurSpec(cameraFragmentBinding.zoomIndicator);
             addPillBlurSpec(cameraFragmentBinding.zoomLockPill);
             if (toneSliderController != null && toneSliderController.isShown()) {
-                addPillBlurSpec(cameraFragmentBinding.toneShadowsLabel);
-                addPillBlurSpec(cameraFragmentBinding.toneShadowsCapsule);
-                addPillBlurSpec(cameraFragmentBinding.toneShadowsValue);
-                addPillBlurSpec(cameraFragmentBinding.toneShadowsReset);
-                addPillBlurSpec(cameraFragmentBinding.toneHighlightsLabel);
-                addPillBlurSpec(cameraFragmentBinding.toneHighlightsCapsule);
-                addPillBlurSpec(cameraFragmentBinding.toneHighlightsValue);
-                addPillBlurSpec(cameraFragmentBinding.toneHighlightsReset);
+                addRoundedBlurSpec(cameraFragmentBinding.toneShadowsGroup,
+                        camPanelCornerPx, cameraFragmentBinding.toneShadowsGroup.getAlpha());
+                addRoundedBlurSpec(cameraFragmentBinding.toneHighlightsGroup,
+                        camPanelCornerPx, cameraFragmentBinding.toneHighlightsGroup.getAlpha());
             }
             // Top-bar buttons intentionally stay bare glyphs (no frosted
             // discs): their row sits in the black band above the frame.

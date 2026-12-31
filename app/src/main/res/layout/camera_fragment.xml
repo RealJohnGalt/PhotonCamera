@@ -125,6 +125,8 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginStart="10dp"
+                    android:background="@drawable/tone_panel_background"
+                    android:padding="8dp"
                     android:gravity="center_horizontal"
                     android:orientation="vertical"
                     android:visibility="gone"
@@ -133,27 +135,19 @@
                     app:layout_constraintTop_toTopOf="parent"
                     app:layout_constraintVertical_bias="0.42">
 
-                <TextView
+                <ImageView
                         android:id="@+id/tone_shadows_label"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:background="@drawable/aux_container_background"
-                        android:paddingStart="8dp"
-                        android:paddingEnd="8dp"
-                        android:paddingTop="3dp"
-                        android:paddingBottom="3dp"
+                        android:layout_width="24dp"
+                        android:layout_height="24dp"
                         android:layout_marginBottom="2dp"
-                        android:text="@string/shadows"
-                        android:textColor="@color/cam_on_surface"
-                        android:textSize="12sp"
-                        android:textStyle="bold" />
+                        android:contentDescription="@string/shadows"
+                        android:src="@drawable/ic_tone_moon" />
 
                 <FrameLayout
                     android:id="@+id/tone_shadows_capsule"
                     android:layout_width="@dimen/lens_zoom_slider_thickness"
                     android:layout_height="@dimen/lens_zoom_slider_width"
-                    android:layout_marginTop="6dp"
-                    android:background="@drawable/aux_container_background">
+                    android:layout_marginTop="6dp">
 
                     <com.google.android.material.slider.Slider
                             android:id="@+id/tone_shadows_slider"
@@ -199,7 +193,6 @@
                             android:fontFeatureSettings="tnum"
                             android:layout_width="52dp"
                             android:layout_height="wrap_content"
-                            android:background="@drawable/aux_container_background"
                             android:gravity="center"
                             android:paddingTop="3dp"
                             android:paddingBottom="3dp"
@@ -220,6 +213,8 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginEnd="10dp"
+                    android:background="@drawable/tone_panel_background"
+                    android:padding="8dp"
                     android:gravity="center_horizontal"
                     android:orientation="vertical"
                     android:visibility="gone"
@@ -228,27 +223,19 @@
                     app:layout_constraintTop_toTopOf="parent"
                     app:layout_constraintVertical_bias="0.42">
 
-                <TextView
+                <ImageView
                         android:id="@+id/tone_highlights_label"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:background="@drawable/aux_container_background"
-                        android:paddingStart="8dp"
-                        android:paddingEnd="8dp"
-                        android:paddingTop="3dp"
-                        android:paddingBottom="3dp"
+                        android:layout_width="24dp"
+                        android:layout_height="24dp"
                         android:layout_marginBottom="2dp"
-                        android:text="@string/highlights"
-                        android:textColor="@color/cam_on_surface"
-                        android:textSize="12sp"
-                        android:textStyle="bold" />
+                        android:contentDescription="@string/highlights"
+                        android:src="@drawable/ic_tone_sun" />
 
                 <FrameLayout
                     android:id="@+id/tone_highlights_capsule"
                     android:layout_width="@dimen/lens_zoom_slider_thickness"
                     android:layout_height="@dimen/lens_zoom_slider_width"
-                    android:layout_marginTop="6dp"
-                    android:background="@drawable/aux_container_background">
+                    android:layout_marginTop="6dp">
 
                     <com.google.android.material.slider.Slider
                             android:id="@+id/tone_highlights_slider"
@@ -294,7 +281,6 @@
                             android:fontFeatureSettings="tnum"
                             android:layout_width="52dp"
                             android:layout_height="wrap_content"
-                            android:background="@drawable/aux_container_background"
                             android:gravity="center"
                             android:paddingTop="3dp"
                             android:paddingBottom="3dp"
