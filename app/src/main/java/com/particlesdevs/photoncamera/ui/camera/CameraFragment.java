@@ -303,8 +303,26 @@ public class CameraFragment extends Fragment {
         manualModeConsole = ManualInstanceProvider.getNewManualModeConsole();
         manualPanelObserver = (observable, arg) -> {
             if (arg == ManualModeModel.ManualModelFields.PANEL_VISIBILITY) {
+                boolean panelOpen = manualModeConsole != null && manualModeConsole.isPanelVisible();
+                // Slide the chevron down below the manual panel while it is
+                // open (only then): by its own height + frame inset + gap it
+                // lands in the band between panel bottom and the lens pill.
+                // ObjectAnimator (not View.animate()) so Swipe's rotation
+                // animator on the same view can't cancel the translation.
+                if (cameraFragmentBinding != null && cameraFragmentBinding.openCloseManual != null) {
+                    android.view.View chevron = cameraFragmentBinding.openCloseManual;
+                    float belowPanel = panelOpen
+                            ? (48f * getResources().getDisplayMetrics().density) : 0f;
+                    android.animation.ObjectAnimator anim = android.animation.ObjectAnimator
+                            .ofFloat(chevron, android.view.View.TRANSLATION_Y, belowPanel);
+                    anim.setDuration(com.particlesdevs.photoncamera.circularbarlib.util.Motion
+                            .durationShort3(chevron.getContext()));
+                    anim.setInterpolator(com.particlesdevs.photoncamera.circularbarlib.util.Motion
+                            .emphasizedDecelerate(chevron.getContext()));
+                    anim.start();
+                }
                 if (toneSliderController != null) {
-                    if (manualModeConsole != null && manualModeConsole.isPanelVisible()) {
+                    if (panelOpen) {
                         toneSliderController.hide(true, true);
                     } else {
                         toneSliderController.refreshAlwaysShow();

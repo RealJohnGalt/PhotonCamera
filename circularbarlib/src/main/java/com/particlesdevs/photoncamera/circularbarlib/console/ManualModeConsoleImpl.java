@@ -130,8 +130,13 @@ public class ManualModeConsoleImpl implements ManualModeConsole {
     }
 
     private void removeObservers() {
-        knobModel.deleteObservers();
-        manualModeModel.deleteObservers();
+        // Only our own view observer: deleteObservers() would also wipe
+        // foreign observers (e.g. the camera fragment's panel listener),
+        // which are registered independently of this console's lifecycle.
+        if (viewObserver != null) {
+            knobModel.deleteObserver(viewObserver);
+            manualModeModel.deleteObserver(viewObserver);
+        }
     }
 
     private void addKnobs(Context context, CameraCharacteristics cameraCharacteristics) {
