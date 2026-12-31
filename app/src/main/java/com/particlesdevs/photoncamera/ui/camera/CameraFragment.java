@@ -1065,7 +1065,10 @@ public class CameraFragment extends Fragment {
         // bias-placed pill can sit partly over the viewfinder's bottom edge.
         // Keep the pill and shutter where they are and lift the whole
         // viewfinder (frame + HUD, via its include root) by just the overlap
-        // (+ gap), capped so the frame top never leaves the window.
+        // (+ gap), capped so the frame top never leaves the window. Chrome
+        // anchored outside that subtree but visually tied to the frame (both
+        // chevrons, the tone-slider groups) rides along by the same amount.
+        float frameLift = 0f;
         if (cameraFragmentBinding != null && getView() != null) {
             View vfRoot = cameraFragmentBinding.layoutViewfinder.getRoot();
             float lift = 0f;
@@ -1089,11 +1092,21 @@ public class CameraFragment extends Fragment {
                     lift = Math.min(desiredLift, maxLift);
                 }
             }
+            frameLift = lift;
             if (vfRoot != null
                     && (Float.isNaN(centeredFrameLift)
                         || Math.abs(lift - centeredFrameLift) > 0.25f)) {
                 centeredFrameLift = lift;
                 vfRoot.setTranslationY(-lift);
+                if (cameraFragmentBinding.arrowTop != null) {
+                    cameraFragmentBinding.arrowTop.setTranslationY(-lift);
+                }
+                if (cameraFragmentBinding.toneShadowsGroup != null) {
+                    cameraFragmentBinding.toneShadowsGroup.setTranslationY(-lift);
+                }
+                if (cameraFragmentBinding.toneHighlightsGroup != null) {
+                    cameraFragmentBinding.toneHighlightsGroup.setTranslationY(-lift);
+                }
                 if (edgeBlurController != null) edgeBlurController.update();
             }
         }
@@ -1101,8 +1114,8 @@ public class CameraFragment extends Fragment {
         // tracks the same lift per-frame, ending just above the panel top
         // edge (and above the grown knob dome via knobAlpha).
         if (cameraFragmentBinding != null && cameraFragmentBinding.openCloseManual != null) {
-            float chevronY = (centered && rawOffset < 0f)
-                    ? rawOffset - 8f * getResources().getDisplayMetrics().density : 0f;
+            float chevronY = ((centered && rawOffset < 0f)
+                    ? rawOffset - 8f * getResources().getDisplayMetrics().density : 0f) - frameLift;
             cameraFragmentBinding.openCloseManual.setTranslationY(chevronY);
         }
         if (!Float.isNaN(lensClusterOffset) && Math.abs(offset - lensClusterOffset) < 0.25f) {
