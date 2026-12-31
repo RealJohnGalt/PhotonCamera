@@ -536,7 +536,7 @@ public class CameraFragment extends Fragment {
             // bubble as a single shape. Geometry is mirrored in
             // shaders/preview/panel_blur_fs.glsl for the frosted blur.
             manualPanelBar.setBackground(new ManualPaletteBackground(
-                    ContextCompat.getColor(requireContext(), R.color.cam_panel_scrim),
+                    ContextCompat.getColor(requireContext(), R.color.cam_panel_scrim_light),
                     camPanelCornerPx,
                     getResources().getDimension(com.particlesdevs.photoncamera.circularbarlib.R.dimen.manual_knob_height)));
             // The bar's bounds include the dome zone; keep the reveal/predictive
@@ -1259,7 +1259,8 @@ public class CameraFragment extends Fragment {
         if (view == null || view.getVisibility() != View.VISIBLE) {
             return;
         }
-        addBlurSpec(view, alpha, cornerRadiusPx, false);
+        // Large panels: subtler rim than the small pills.
+        addBlurSpec(view, alpha, cornerRadiusPx, false, 0f, 0f, 0f, 0.85f, 1f, 1f);
     }
 
     /** Pill-shaped region (corner radius = half its smaller extent). */
@@ -1267,9 +1268,11 @@ public class CameraFragment extends Fragment {
         if (view == null || view.getVisibility() != View.VISIBLE) {
             return;
         }
+        // Small pills get a stronger edge light so they read as glass chips.
         addBlurSpec(view, view.getAlpha(),
                 Math.min(view.getWidth() * view.getScaleX(),
-                        view.getHeight() * view.getScaleY()) / 2f, true);
+                        view.getHeight() * view.getScaleY()) / 2f, true,
+                0f, 0f, 0f, 1.25f, 1.1f, 0.9f);
     }
 
     /**
@@ -1287,7 +1290,7 @@ public class CameraFragment extends Fragment {
         ManualPaletteBackground palette = (ManualPaletteBackground) bar.getBackground();
         addBlurSpec(bar, parentAlpha, palette.getCornerRadiusPx(), false,
                 palette.getDomeHeightPx(), palette.getEffectiveDomeHeightPx(),
-                palette.getEffectiveShoulderRadiusPx());
+                palette.getEffectiveShoulderRadiusPx(), 0.9f, 1.1f, 1f);
     }
 
     /**
@@ -1308,6 +1311,14 @@ public class CameraFragment extends Fragment {
     private void addBlurSpec(View view, float alpha, float cornerRadiusPx,
                              boolean radiusIsScaled, float pillTopPx,
                              float domeHeightPx, float shoulderRadiusPx) {
+        addBlurSpec(view, alpha, cornerRadiusPx, radiusIsScaled, pillTopPx,
+                domeHeightPx, shoulderRadiusPx, 1f, 1f, 1f);
+    }
+
+    private void addBlurSpec(View view, float alpha, float cornerRadiusPx,
+                             boolean radiusIsScaled, float pillTopPx,
+                             float domeHeightPx, float shoulderRadiusPx,
+                             float rim, float shadow, float scrim) {
         if (view.getWidth() <= 0 || view.getHeight() <= 0 || alpha <= 0.02f) {
             return;
         }
@@ -1342,7 +1353,8 @@ public class CameraFragment extends Fragment {
                 radiusIsScaled ? cornerRadiusPx : cornerRadiusPx * scaleX,
                 camPanelBlurPx, alpha,
                 pillTopPx * scaleY, domeHeightPx * scaleY,
-                shoulderRadiusPx * Math.min(scaleX, scaleY)));
+                shoulderRadiusPx * Math.min(scaleX, scaleY),
+                rim, shadow, scrim));
     }
 
     /** Frosted backdrop behind the HUD histogram/waveform scope box. */
@@ -1366,7 +1378,7 @@ public class CameraFragment extends Fragment {
                 hudLocation[1] + sb[1] - previewLocation[1],
                 sb[2] + bleed, sb[3] + bleed, sb[4],
                 6f * getResources().getDisplayMetrics().density,
-                camPanelBlurPx, 1f));
+                camPanelBlurPx, 1f, 0f, 0f, 0f, 0.5f, 0.6f, 0.8f));
     }
 
     private static boolean sameBlurSpecs(List<MainRenderer.PanelBlurSpec> a,
@@ -1386,7 +1398,9 @@ public class CameraFragment extends Fragment {
                     || changedAlpha(s.alpha, t.alpha)
                     || changed(s.pillTop, t.pillTop)
                     || changed(s.domeHeight, t.domeHeight)
-                    || changed(s.shoulderRadius, t.shoulderRadius)) {
+                    || changed(s.shoulderRadius, t.shoulderRadius)
+                    || changed(s.rim, t.rim) || changed(s.shadow, t.shadow)
+                    || changed(s.scrim, t.scrim)) {
                 return false;
             }
         }

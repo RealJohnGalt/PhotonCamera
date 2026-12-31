@@ -263,6 +263,7 @@ public class SettingsActivity extends BaseActivity implements PreferenceFragment
          */
         private static class GroupedCardDecoration extends RecyclerView.ItemDecoration {
             private final Paint cardPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
             private final Paint dividerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
             private final Path path = new Path();
             private final RectF rect = new RectF();
@@ -280,6 +281,10 @@ public class SettingsActivity extends BaseActivity implements PreferenceFragment
                 dividerPaint.setStyle(Paint.Style.STROKE);
                 dividerPaint.setStrokeWidth(Math.max(1f, 0.5f * density));
                 dividerPaint.setColor(MaterialColors.getColor(context,
+                        R.attr.colorOutlineVariant, 0xFFCAC4D0));
+                strokePaint.setStyle(Paint.Style.STROKE);
+                strokePaint.setStrokeWidth(Math.max(1f, 0.75f * density));
+                strokePaint.setColor(MaterialColors.getColor(context,
                         R.attr.colorOutlineVariant, 0xFFCAC4D0));
                 float radius = 16f * density;
                 float dividerInset = 16f * density;
@@ -316,6 +321,7 @@ public class SettingsActivity extends BaseActivity implements PreferenceFragment
                     path.addRoundRect(rect, new float[]{topLeft, topLeft, topRight, topRight,
                             bottomRight, bottomRight, bottomLeft, bottomLeft}, Path.Direction.CW);
                     canvas.drawPath(path, cardPaint);
+                    canvas.drawPath(path, strokePaint);
                     for (int k = i; k < j; k++) {
                         View child = parent.getChildAt(k);
                         float y = child.getBottom();

@@ -86,18 +86,33 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         public final float pillTop;
         public final float domeHeight;
         public final float shoulderRadius;
+        /** Edge-light strength multiplier (1 = default look). */
+        public final float rim;
+        /** Exterior drop-shadow strength multiplier (1 = default look). */
+        public final float shadow;
+        /** Gradient scrim strength multiplier (1 = default look). */
+        public final float scrim;
 
         public PanelBlurSpec(boolean enabled, float centerX, float centerY,
                              float halfW, float halfH, float angle,
                              float cornerRadius, float blurRadius, float alpha) {
             this(enabled, centerX, centerY, halfW, halfH, angle, cornerRadius,
-                    blurRadius, alpha, 0f, 0f, 0f);
+                    blurRadius, alpha, 0f, 0f, 0f, 1f, 1f, 1f);
         }
 
         public PanelBlurSpec(boolean enabled, float centerX, float centerY,
                              float halfW, float halfH, float angle,
                              float cornerRadius, float blurRadius, float alpha,
                              float pillTop, float domeHeight, float shoulderRadius) {
+            this(enabled, centerX, centerY, halfW, halfH, angle, cornerRadius,
+                    blurRadius, alpha, pillTop, domeHeight, shoulderRadius, 1f, 1f, 1f);
+        }
+
+        public PanelBlurSpec(boolean enabled, float centerX, float centerY,
+                             float halfW, float halfH, float angle,
+                             float cornerRadius, float blurRadius, float alpha,
+                             float pillTop, float domeHeight, float shoulderRadius,
+                             float rim, float shadow, float scrim) {
             this.enabled = enabled;
             this.centerX = centerX;
             this.centerY = centerY;
@@ -110,6 +125,9 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             this.pillTop = pillTop;
             this.domeHeight = domeHeight;
             this.shoulderRadius = shoulderRadius;
+            this.rim = rim;
+            this.shadow = shadow;
+            this.scrim = scrim;
         }
     }
 
@@ -224,6 +242,9 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private int uPanelShoulderRadius;
     private int uPanelHdrSurface;
     private int uPanelPqScale;
+    private int uPanelRim;
+    private int uPanelShadow;
+    private int uPanelScrim;
     /** Clamp rect for the separable blur passes, in FBO UV space. */
     private float mBlurClampMinX;
     private float mBlurClampMinY = 1f;
@@ -1128,6 +1149,9 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
             GLES20.glUniform1f(uPanelPillTop, spec.pillTop);
             GLES20.glUniform1f(uPanelDomeHeight, spec.domeHeight);
             GLES20.glUniform1f(uPanelShoulderRadius, spec.shoulderRadius);
+            if (uPanelRim >= 0) GLES20.glUniform1f(uPanelRim, spec.rim);
+            if (uPanelShadow >= 0) GLES20.glUniform1f(uPanelShadow, spec.shadow);
+            if (uPanelScrim >= 0) GLES20.glUniform1f(uPanelScrim, spec.scrim);
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
         }
         GLES20.glDisable(GLES20.GL_BLEND);
@@ -1481,6 +1505,9 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
                     uPanelShoulderRadius = GLES20.glGetUniformLocation(mPanelBlurProgram, "uShoulderRadius");
                     uPanelHdrSurface = GLES20.glGetUniformLocation(mPanelBlurProgram, "uHdrSurface");
                     uPanelPqScale = GLES20.glGetUniformLocation(mPanelBlurProgram, "uPqScale");
+                    uPanelRim = GLES20.glGetUniformLocation(mPanelBlurProgram, "uRim");
+                    uPanelShadow = GLES20.glGetUniformLocation(mPanelBlurProgram, "uShadow");
+                    uPanelScrim = GLES20.glGetUniformLocation(mPanelBlurProgram, "uScrim");
                 }
             }
         }

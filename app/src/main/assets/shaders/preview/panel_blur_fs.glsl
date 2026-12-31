@@ -11,6 +11,11 @@ uniform vec2 uHalfSize;
 uniform float uAngle;
 uniform float uRadius;
 uniform float uAlpha;
+// Per-surface glass tuning: edge-light strength, exterior shadow strength,
+// and gradient-scrim strength (all 1.0 = default look).
+uniform float uRim;
+uniform float uShadow;
+uniform float uScrim;
 // Manual-palette blob mode (uPillTop > 0): the bubble's rounded rect with the
 // wheel dome grown out of its top, blended in through shoulder arcs of
 // uShoulderRadius. uPillTop is the FIXED height of the reserved dome zone
@@ -110,18 +115,29 @@ void main() {
     vec2 uv = clamp(gl_FragCoord.xy / uViewSize, uSampleMin, uSampleMax);
     vec3 enc = texture(sTexture, uv).rgb;
     vec3 col = uHdrSurface > 0.5 ? toPq(enc) : enc;
-    // Frosted-glass bloom: a touch of saturation in the backdrop.
+    // Frosted-glass bloom: lift and saturation in the backdrop.
     float luma = dot(col, vec3(0.299, 0.587, 0.114));
     col = mix(vec3(luma), col, 1.06);
+    col = mix(col, vec3(1.0), 0.05);
     // Gradient scrim: darken slightly toward the rim for inset depth.
     float inner = smoothstep(0.0, 22.0, -dist);
-    col *= mix(0.92, 1.0, inner);
-    // Rim light: soft inner-edge highlight, stronger toward the top edge.
-    float rimTop = smoothstep(uHalfSize.y * 0.35, max(uHalfSize.y, 0.001), lp.y);
-    float rim = (1.0 - smoothstep(0.0, 3.5, abs(dist))) * mask * mix(0.45, 1.0, rimTop);
-    col = mix(col, vec3(1.0), rim * 0.12);
+    col *= mix(1.0, mix(0.92, 1.0, inner), uScrim);
+    // Directional edge light (panel-local): bright toward the top-left,
+    // gentle inner shade toward the bottom-right.
+    vec2 dirN = lp / max(abs(uHalfSize), vec2(1.0));
+    float dirLight = clamp((dirN.y - dirN.x) * 0.5 + 0.5, 0.0, 1.0);
+    float edgeBand = 1.0 - smoothstep(0.0, 3.5, abs(dist));
+    col *= 1.0 - edgeBand * (1.0 - dirLight) * 0.16 * uRim * mask;
+    float rim = edgeBand * mask * mix(0.35, 1.0, dirLight);
+    col = mix(col, vec3(1.0), rim * 0.14 * uRim);
     // Blue-noise style dither against gradient banding in the blur.
     float dither = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
     col += (dither - 0.5) / 255.0 * mask;
-    Output = vec4(col, mask * uAlpha);
+    // Exterior soft shadow: darkens the backdrop just outside the panel so
+    // it lifts off the preview. Blended under the frost in the edge zone.
+    float shadowA = (1.0 - smoothstep(0.0, 10.0, dist)) * 0.22 * uShadow;
+    float outA = max(mask, shadowA) * uAlpha;
+    vec3 shadowCol = uHdrSurface > 0.5 ? toPq(enc * 0.62) : enc * 0.62;
+    float frostMix = outA > 0.0001 ? clamp(mask * uAlpha / outA, 0.0, 1.0) : 0.0;
+    Output = vec4(mix(shadowCol, col, frostMix), outA);
 }

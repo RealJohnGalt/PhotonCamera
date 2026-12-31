@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 40% dark scrim shown over the live blurred preview behind the settings bar. -->
+<!-- Light scrim over the live blurred preview behind the settings bar.
+     The GL frost pass adds its own gradient/shadow, so this stays subtle
+     to avoid double-darkening. -->
 <shape xmlns:android="http://schemas.android.com/apk/res/android"
        android:shape="rectangle">
-    <solid android:color="#66111417" />
+    <solid android:color="#38111417" />
     <corners android:radius="@dimen/cam_panel_corner_radius"/>
 </shape>

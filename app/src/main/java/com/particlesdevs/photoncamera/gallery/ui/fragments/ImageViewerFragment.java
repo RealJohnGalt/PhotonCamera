@@ -257,7 +257,17 @@ public class ImageViewerFragment extends Fragment
             "    float mask = 1.0 - smoothstep(-1.0, 1.0, dist);\n" +
             "    half4 c = content.eval(coord);\n" +
             "    half3 frosted = mix(c.rgb, scrim.rgb, scrim.a);\n" +
-            "    return half4(frosted * mask, mask);\n" +
+            "    frosted = mix(frosted, half3(1.0), 0.05);\n" +
+            "    float2 dirN = (coord - halfSize) / max(halfSize, float2(1.0));\n" +
+            "    float dirLight = clamp(((1.0 - dirN.y) - dirN.x) * 0.5 + 0.5, 0.0, 1.0);\n" +
+            "    float edgeBand = 1.0 - smoothstep(0.0, 3.5, abs(dist));\n" +
+            "    frosted *= 1.0 - edgeBand * (1.0 - dirLight) * 0.16 * mask;\n" +
+            "    frosted = mix(frosted, half3(1.0), edgeBand * mask * mix(0.35, 1.0, dirLight) * 0.14);\n" +
+            "    float shadowA = (1.0 - smoothstep(0.0, 10.0, dist)) * 0.22;\n" +
+            "    float a = max(mask, shadowA);\n" +
+            "    float frostMix = a > 0.0001 ? clamp(mask / a, 0.0, 1.0) : 0.0;\n" +
+            "    half3 col = mix(c.rgb * 0.62, frosted, frostMix);\n" +
+            "    return half4(col * a, a);\n" +
             "}\n";
 
     private RuntimeShader exifMaskShader;
