@@ -219,7 +219,18 @@ public class Vibration {
                 && event != HapticEvent.RECORD_STOP) {
             return false;
         }
-        return true;
+        // Level cues come from moving the phone, so they would shake the shot.
+        return !isLevelCue(event) || !isExposing();
+    }
+
+    private boolean isExposing() {
+        try {
+            com.particlesdevs.photoncamera.capture.CaptureController controller =
+                    com.particlesdevs.photoncamera.app.PhotonCamera.getCaptureController();
+            return controller != null && controller.isExposing();
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     /**
@@ -316,6 +327,18 @@ public class Vibration {
             }
             vibrator.vibrate(effect, legacyAttributes);
         } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean isLevelCue(HapticEvent event) {
+        switch (event) {
+            case HORIZON_LEVEL:
+            case HORIZON_NEAR:
+            case HORIZON_ROLL:
+            case HORIZON_PITCH:
+                return true;
+            default:
+                return false;
         }
     }
 
