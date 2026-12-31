@@ -55,7 +55,7 @@ public class Vibration {
         if (event == null || !capabilities.hasVibrator || !enabled(event)) {
             return;
         }
-        HapticsResolver.Resolved resolved = HapticsResolver.resolve(event, capabilities);
+        HapticsResolver.Resolved resolved = HapticsResolver.resolve(event, capabilities, intensityScale < 1f);
         VibrationEffect effect = buildEffect(resolved, intensityScale);
         if (effect == null) {
             return;

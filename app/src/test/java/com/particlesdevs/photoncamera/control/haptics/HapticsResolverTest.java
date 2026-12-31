@@ -38,6 +38,17 @@ public class HapticsResolverTest {
     }
 
     @Test
+    public void softerEventsUseTheWaveformInsteadOfSystemEffects() {
+        HapticsResolver.Resolved resolved =
+                HapticsResolver.resolve(HapticEvent.HORIZON_PITCH, HapticCapabilities.predefined(), true);
+        assertEquals(HapticsResolver.Backend.WAVEFORM, resolved.backend);
+        // Without amplitude control the waveform can't be softer either.
+        HapticCapabilities fixed = new HapticCapabilities(true, false, true, EnumSet.noneOf(HapticPrimitive.class));
+        assertEquals(HapticsResolver.Backend.PREDEFINED,
+                HapticsResolver.resolve(HapticEvent.HORIZON_PITCH, fixed, true).backend);
+    }
+
+    @Test
     public void legacyCapabilitiesUseWaveform() {
         HapticsResolver.Resolved resolved =
                 HapticsResolver.resolve(HapticEvent.CAPTURE_COMPLETE, HapticCapabilities.legacy());
