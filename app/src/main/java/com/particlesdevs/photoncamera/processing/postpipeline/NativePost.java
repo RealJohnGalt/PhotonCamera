@@ -114,8 +114,8 @@ final class NativePost {
         }
         saturation = sensorMode == 4 ? 0f : (float) settings.saturation;
         contrast = (float) settings.contrastMpy;
-        shadows = settings.effectiveShadows();
-        highlights = settings.liveHighlights;
+        shadows = p.tone.shadows();
+        highlights = p.tone.highlights();
         sharpness = PreferenceKeys.getSharpnessValue();
         if (p.sensorSpecifics != null) {
             captureRadius = p.sensorSpecifics.captureSharpeningS;

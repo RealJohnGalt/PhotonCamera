@@ -21,6 +21,7 @@ import android.util.SizeF;
 
 import androidx.annotation.NonNull;
 
+import com.particlesdevs.photoncamera.api.Settings;
 import com.particlesdevs.photoncamera.app.PhotonCamera;
 import com.particlesdevs.photoncamera.control.GyroBurst;
 import com.particlesdevs.photoncamera.processing.ImageFrame;
@@ -154,6 +155,7 @@ public class Parameters {
 
     public boolean mirror = false;
     public String cameraID = PhotonCamera.getSettings().mCameraID;
+    public Settings.Tone tone = PhotonCamera.getSettings().tone();
     public int mergedFrameCount;
     public int physicalID = 0;
     public int logicalID = 0;
@@ -841,7 +843,7 @@ public class Parameters {
     }
 
     private String describe(int frameCount, String timings) {
-        return ProcessingDescription.forCapture().format(hasGainMap, frameCount, cameraID, focalLength,
+        return ProcessingDescription.forCapture(tone).format(hasGainMap, frameCount, cameraID, focalLength,
                 null, timings, PhotonCamera.DEBUG ? peakMemoryMB : null);
     }
 }

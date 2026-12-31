@@ -45,6 +45,14 @@ public class Settings {
         float v = (float) shadows + liveShadowsDelta;
         return Math.max(-4f, Math.min(4f, v));
     }
+
+    /** Shadows and Highlights of one photo, kept from the moment it is taken. */
+    public record Tone(float shadows, float highlights) {}
+
+    public Tone tone() {
+        return new Tone(effectiveShadows(), liveHighlights);
+    }
+
     public int rawSaver;
     public boolean heicSave;
     public boolean heic10Bit;

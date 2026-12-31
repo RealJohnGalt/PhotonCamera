@@ -12,6 +12,7 @@ import com.particlesdevs.photoncamera.util.Log;
 import com.particlesdevs.photoncamera.api.Camera2ApiAutoFix;
 import com.particlesdevs.photoncamera.api.CameraMode;
 import com.particlesdevs.photoncamera.api.ParseExif;
+import com.particlesdevs.photoncamera.api.Settings;
 import com.particlesdevs.photoncamera.R;
 import com.particlesdevs.photoncamera.app.PhotonCamera;
 import com.particlesdevs.photoncamera.capture.CaptureController;
@@ -48,6 +49,7 @@ public class HdrxProcessor extends ProcessorBase {
     /* config */
     private int saveRAW;
     private CameraMode cameraMode;
+    private Settings.Tone tone;
     private ArrayList<GyroBurst> BurstShakiness;
 
 
@@ -55,9 +57,10 @@ public class HdrxProcessor extends ProcessorBase {
         super(processingEventsListener);
     }
 
-    public void configure(int saveRAW, CameraMode cameraMode) {
+    public void configure(int saveRAW, CameraMode cameraMode, Settings.Tone tone) {
         this.saveRAW = saveRAW;
         this.cameraMode = cameraMode;
+        this.tone = tone;
     }
 
     public void start(Path dngFile, Path imageFile,
@@ -129,6 +132,7 @@ public class HdrxProcessor extends ProcessorBase {
         Log.d(TAG, "Api WhiteLevel:" + characteristics.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL));
         Log.d(TAG, "Api BlackLevel:" + characteristics.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN));
         Parameters processingParameters = new Parameters();
+        processingParameters.tone = tone;
         processingParameters.FillConstParameters(characteristics, new Point(width, height));
         // Reflect any digital-zoom crop origin so sensor-relative metadata
         // (active array, principal point) matches the cropped buffer.

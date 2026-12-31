@@ -7,6 +7,7 @@ import android.media.Image;
 
 import com.particlesdevs.photoncamera.api.CameraMode;
 import com.particlesdevs.photoncamera.api.ParseExif;
+import com.particlesdevs.photoncamera.api.Settings;
 import com.particlesdevs.photoncamera.app.PhotonCamera;
 import com.particlesdevs.photoncamera.capture.ZoomController;
 import com.particlesdevs.photoncamera.control.GyroBurst;
@@ -33,6 +34,7 @@ public final class RawBurst implements AutoCloseable {
     private final int imageFormat;
     private final CameraMode mode;
     private final int rawSaver;
+    private final Settings.Tone tone;
     final CaptureResult result;
     final CaptureRequest request;
     final int rotation;
@@ -41,7 +43,7 @@ public final class RawBurst implements AutoCloseable {
     public final HashMap<Long, Double> exposures;
 
     RawBurst(CameraCharacteristics characteristics, CaptureResult result, CaptureRequest request,
-             int rotation, int imageFormat, CameraMode mode, int rawSaver,
+             int rotation, int imageFormat, CameraMode mode, int rawSaver, Settings.Tone tone,
              ArrayList<GyroBurst> motion, HashMap<Long, Double> exposures) {
         this.characteristics = characteristics;
         this.result = result;
@@ -50,6 +52,7 @@ public final class RawBurst implements AutoCloseable {
         this.imageFormat = imageFormat;
         this.mode = mode;
         this.rawSaver = rawSaver;
+        this.tone = tone;
         this.motion = motion;
         this.exposures = exposures;
     }
@@ -109,7 +112,7 @@ public final class RawBurst implements AutoCloseable {
 
     void save(SaverImplementation saver, Path dng, Path image, ParseExif.ExifData exif) {
         HdrxProcessor processor = new HdrxProcessor(saver.processingEventsListener);
-        processor.configure(rawSaver, mode);
+        processor.configure(rawSaver, mode, tone);
         processor.start(dng, image, exif, motion, frames, exposures, imageFormat, rotation,
                 characteristics, result, request, saver.processingCallback);
     }
