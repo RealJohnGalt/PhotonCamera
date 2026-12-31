@@ -1036,7 +1036,13 @@ public class CameraFragment extends Fragment {
      */
     private boolean syncLensClusterOffset() {
         float offset = 0f;
-        if (manualPanelRoot != null && manualPanelRoot.getVisibility() == View.VISIBLE) {
+        // Centered pill docks in the band below the frame, where the manual
+        // panel slides in over it: lifting it there would collide with the
+        // panel, so it stays put and is simply covered while open. Side
+        // (edge-docked) pills still lift clear of the panel.
+        boolean centered = LensZoomBarController.POSITION_CENTER.equals(
+                PreferenceKeys.getLensBarPosition());
+        if (!centered && manualPanelRoot != null && manualPanelRoot.getVisibility() == View.VISIBLE) {
             float panelHeight = manualPanelRoot.getHeight();
             if (panelHeight > 0f) {
                 float knobArea = manualKnobContainer != null ? manualKnobContainer.getHeight() : 0f;
