@@ -93,6 +93,7 @@
             <!--    Total-zoom indicator: centered above the zoom slider -->
             <TextView
                     android:id="@+id/zoom_indicator"
+                    android:fontFeatureSettings="tnum"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:background="@drawable/aux_container_background"
@@ -230,6 +231,7 @@
 
                     <TextView
                             android:id="@+id/tone_shadows_value"
+                            android:fontFeatureSettings="tnum"
                             android:layout_width="52dp"
                             android:layout_height="wrap_content"
                             android:background="@drawable/aux_container_background"
@@ -321,6 +323,7 @@
 
                     <TextView
                             android:id="@+id/tone_highlights_value"
+                            android:fontFeatureSettings="tnum"
                             android:layout_width="52dp"
                             android:layout_height="wrap_content"
                             android:background="@drawable/aux_container_background"

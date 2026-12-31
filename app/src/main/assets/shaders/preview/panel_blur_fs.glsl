@@ -109,5 +109,9 @@ void main() {
     // the panel samples its own screen position (clamped to the sharp rect).
     vec2 uv = clamp(gl_FragCoord.xy / uViewSize, uSampleMin, uSampleMax);
     vec3 enc = texture(sTexture, uv).rgb;
-    Output = vec4(uHdrSurface > 0.5 ? toPq(enc) : enc, mask * uAlpha);
+    vec3 col = uHdrSurface > 0.5 ? toPq(enc) : enc;
+    // Rim light: a soft inner-edge highlight so frosted panels read as glass.
+    float rim = (1.0 - smoothstep(0.0, 2.5, abs(dist))) * mask;
+    col = mix(col, vec3(1.0), rim * 0.28);
+    Output = vec4(col, mask * uAlpha);
 }
