@@ -28,7 +28,8 @@ public final class HorizonHapticGate {
      * {@code null} when nothing should fire this sample.
      */
     public Zone onAngles(float rollDeg, float pitchDeg, long nowMs) {
-        float absRoll = Math.abs(rollDeg);
+        // Level is every quarter turn, so landscape counts too.
+        float absRoll = Math.abs(rollDeg - 90f * Math.round(rollDeg / 90f));
         float absPitch = Math.abs(pitchDeg);
         Zone target = zoneWithHysteresis(absRoll, absPitch);
         if (target != zone) {
