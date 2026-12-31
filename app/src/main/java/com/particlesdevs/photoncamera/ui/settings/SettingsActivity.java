@@ -229,8 +229,6 @@ public class SettingsActivity extends BaseActivity implements PreferenceFragment
         private boolean videoTunablePreferencesGenerated = false;
         private ActivityResultLauncher<String[]> lutImportLauncher;
         private ActivityResultLauncher<String[]> locationPermissionLauncher;
-        /** Viewfinder background mode before the current settings change. */
-        private String viewfinderBackgroundBefore;
         /**
          * Video scope: the per-resolution tunable lists and HDR/SDR session
          * types follow the lens Settings was opened from.
@@ -433,7 +431,6 @@ public class SettingsActivity extends BaseActivity implements PreferenceFragment
             setupSaveLocationPreference();
             setVersionDetails();
             setHdrxTitle();
-            viewfinderBackgroundBefore = PreferenceKeys.getViewfinderBackground();
             setTelegramPref();
             setGithubPref();
             setBackupPref();
@@ -1125,16 +1122,6 @@ public class SettingsActivity extends BaseActivity implements PreferenceFragment
             if (key.equalsIgnoreCase(PreferenceKeys.Key.KEY_THEME_ACCENT.mValue)) {
                 restartActivity();
                 toRestartApp = true;
-            }
-            if (key.equalsIgnoreCase(PreferenceKeys.Key.KEY_VIEWFINDER_BACKGROUND.mValue)) {
-                // Only the gradient lives in the activity theme and needs an app
-                // restart; the blurred edges apply when the camera resumes.
-                String mode = PreferenceKeys.getViewfinderBackground();
-                if (PreferenceKeys.VIEWFINDER_BACKGROUND_GRADIENT.equals(mode)
-                        || PreferenceKeys.VIEWFINDER_BACKGROUND_GRADIENT.equals(viewfinderBackgroundBefore)) {
-                    toRestartApp = true;
-                }
-                viewfinderBackgroundBefore = mode;
             }
             if (key.equalsIgnoreCase(PreferenceKeys.Key.KEY_FRAME_COUNT.mValue)) {
                 setFramesSummary();

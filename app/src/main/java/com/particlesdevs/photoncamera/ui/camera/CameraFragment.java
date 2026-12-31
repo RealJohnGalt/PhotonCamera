@@ -445,7 +445,8 @@ public class CameraFragment extends Fragment {
                 (v, l, t, r, b, ol, ot, or, ob) -> edgeBlurController.update());
         cameraFragmentBinding.layoutViewfinder.viewfinderFrame.addOnLayoutChangeListener(
                 (v, l, t, r, b, ol, ot, or, ob) -> edgeBlurController.update());
-        edgeBlurController.setEnabled(PreferenceKeys.isBlurViewfinderEdgesOn());
+        edgeBlurController.setEnabled(true);
+        textureView.setEdgeScrimAlpha(PreferenceKeys.getViewfinderOpacity() / 100f);
         textureView.setRoundCorners(PreferenceKeys.isRoundEdgeOn());
         // QR scan mode (SCAN): overlay + result card over the main viewfinder.
         scanController = new com.particlesdevs.photoncamera.ui.qr.ScanController(
@@ -732,7 +733,8 @@ public class CameraFragment extends Fragment {
             toneSliderController.applyPosition(PreferenceKeys.getLensBarPosition());
             toneSliderController.setAlwaysShow(PreferenceKeys.isAlwaysShowToneSlidersOn(), true);
         }
-        edgeBlurController.setEnabled(PreferenceKeys.isBlurViewfinderEdgesOn());
+        edgeBlurController.setEnabled(true);
+        textureView.setEdgeScrimAlpha(PreferenceKeys.getViewfinderOpacity() / 100f);
         textureView.setRoundCorners(PreferenceKeys.isRoundEdgeOn());
         mSwipe.init();
         this.mCameraUIView.refresh(CaptureController.isProcessing);

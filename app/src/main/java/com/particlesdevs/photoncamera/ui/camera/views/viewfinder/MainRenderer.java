@@ -149,11 +149,17 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private float mEdgeScrimR;
     private float mEdgeScrimG;
     private float mEdgeScrimB;
-    private float mEdgeScrimA;
+    private volatile float mEdgeScrimA = 0.4f;
     private float mEdgeBlurRadiusPx = 32f;
 
     public void setEdgeBlurEnabled(boolean enabled) {
         mEdgeBlurEnabled = enabled;
+        mView.requestRender();
+    }
+
+    /** Main-viewfinder background tint opacity (0..1); panels unaffected. */
+    public void setEdgeScrimAlpha(float alpha) {
+        mEdgeScrimA = Math.max(0f, Math.min(1f, alpha));
         mView.requestRender();
     }
 
@@ -1524,11 +1530,11 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
                 uEdgeScrimAlpha = GLES20.glGetUniformLocation(mEdgeBlurProgram, "uScrimAlpha");
                 uEdgeHdrSurface = GLES20.glGetUniformLocation(mEdgeBlurProgram, "uHdrSurface");
                 uEdgePqScale = GLES20.glGetUniformLocation(mEdgeBlurProgram, "uPqScale");
-                int scrim = ContextCompat.getColor(mView.getContext(), R.color.cam_panel_scrim);
-                mEdgeScrimR = Color.red(scrim) / 255f;
-                mEdgeScrimG = Color.green(scrim) / 255f;
-                mEdgeScrimB = Color.blue(scrim) / 255f;
-                mEdgeScrimA = Color.alpha(scrim) / 255f;
+                // Pure-black surround tint: at 100% opacity the bands are
+                // entirely black (panel glass keeps its own scrims).
+                mEdgeScrimR = 0f;
+                mEdgeScrimG = 0f;
+                mEdgeScrimB = 0f;
                 mEdgeBlurRadiusPx = mView.getResources().getDimension(R.dimen.cam_panel_blur_radius);
             }
         }

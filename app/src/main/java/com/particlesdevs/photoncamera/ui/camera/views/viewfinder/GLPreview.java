@@ -722,6 +722,13 @@ public class GLPreview extends GLSurfaceView {
         }
     }
 
+    /** Viewfinder-background tint opacity (0..1) over the blurred surround. */
+    public void setEdgeScrimAlpha(float alpha) {
+        if (mRenderer != null) {
+            mRenderer.setEdgeScrimAlpha(alpha);
+        }
+    }
+
     /**
      * Rounds the sharp preview's corners so the blurred backdrop shows through
      * the cut corners (the round-edges option).

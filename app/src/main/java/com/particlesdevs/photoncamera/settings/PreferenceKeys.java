@@ -59,7 +59,7 @@ public class PreferenceKeys {
         COMMON_KEYS.add(Key.KEY_SHOW_ROUND_EDGE.mValue);
         COMMON_KEYS.add(Key.KEY_CAMERA_SOUNDS.mValue);
         COMMON_KEYS.add(Key.KEY_HAPTICS.mValue);
-        COMMON_KEYS.add(Key.KEY_VIEWFINDER_BACKGROUND.mValue);
+        COMMON_KEYS.add(Key.KEY_VIEWFINDER_OPACITY.mValue);
         COMMON_KEYS.add(Key.KEY_AF_MODE.mValue);
         COMMON_KEYS.add(Key.KEY_FOCUS_PEAK.mValue);
         COMMON_KEYS.add(Key.KEY_AE_MODE.mValue);
@@ -212,6 +212,7 @@ public class PreferenceKeys {
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_AUDIO_STEREO, true);
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_AUDIO_SOURCE, resources.getString(R.string.audio_source_default));
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_ALWAYS_SHOW_TONE_SLIDERS, resources.getBoolean(R.bool.pref_always_show_tone_sliders_default));
+        settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_VIEWFINDER_OPACITY, resources.getInteger(R.integer.pref_viewfinder_opacity_default_value));
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_LENS_BAR_POSITION, resources.getString(R.string.pref_lens_bar_position_default));
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_RAWVIDEO_DOWNSCALE_4X, false);
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_RAWVIDEO_CROP_169, true);
@@ -353,10 +354,6 @@ public class PreferenceKeys {
         SettingsManager sm = preferenceKeys.settingsManager;
 
         String theme = sm.getString(SCOPE_GLOBAL, Key.KEY_THEME_ACCENT, activity.getResources().getString(R.string.pref_theme_accent_default_value));
-
-        if (isShowGradientOn()) {
-            activity.getTheme().applyStyle(R.style.ThemeOverlay_Photon_GradientBackground, true);
-        }
 
         int themeRes = resolveAccentTheme(theme);
         if (themeRes != 0) {
@@ -535,28 +532,21 @@ public class PreferenceKeys {
         return preferenceKeys.settingsManager.getBoolean(SCOPE_GLOBAL, Key.KEY_SHOW_ROUND_EDGE);
     }
 
-    /** Viewfinder background modes, stored in {@link Key#KEY_VIEWFINDER_BACKGROUND}. */
-    public static final String VIEWFINDER_BACKGROUND_NONE = "none";
-    public static final String VIEWFINDER_BACKGROUND_GRADIENT = "gradient";
-    public static final String VIEWFINDER_BACKGROUND_BLUR = "blur";
-
-    /** The selected viewfinder background: none, gradient or blurred edges. */
-    public static String getViewfinderBackground() {
-        return preferenceKeys.settingsManager.getString(
-                SCOPE_GLOBAL, Key.KEY_VIEWFINDER_BACKGROUND);
-    }
-
     /**
-     * True when the black areas above and below the preview should show the
-     * unflipped, blurred strips of the live viewfinder edges.
+     * Tint opacity (0-100) over the blurred areas around the sharp
+     * viewfinder frame. 40 matches the historical scrim. Stored in
+     * {@link Key#KEY_VIEWFINDER_OPACITY}; applies only to the main
+     * viewfinder background, never to floating glass panels.
      */
-    public static boolean isBlurViewfinderEdgesOn() {
-        return VIEWFINDER_BACKGROUND_BLUR.equals(getViewfinderBackground());
+    public static int getViewfinderOpacity() {
+        int value = preferenceKeys.settingsManager.getInteger(
+                SCOPE_GLOBAL, Key.KEY_VIEWFINDER_OPACITY);
+        return Math.max(0, Math.min(100, value));
     }
 
-    /** True when the camera background should use the themed gradient. */
-    public static boolean isShowGradientOn() {
-        return VIEWFINDER_BACKGROUND_GRADIENT.equals(getViewfinderBackground());
+    public static void setViewfinderOpacity(int value) {
+        preferenceKeys.settingsManager.set(SCOPE_GLOBAL, Key.KEY_VIEWFINDER_OPACITY,
+                Math.max(0, Math.min(100, value)));
     }
 
     public static int getGridValue() {
@@ -1311,7 +1301,7 @@ public class PreferenceKeys {
         KEY_CONTRIBUTORS(R.string.pref_contributors_key),
         KEY_THEME(R.string.pref_theme_key),
         KEY_THEME_ACCENT(R.string.pref_theme_accent_key),
-        KEY_VIEWFINDER_BACKGROUND(R.string.pref_viewfinder_background_key),
+        KEY_VIEWFINDER_OPACITY(R.string.pref_viewfinder_opacity_key),
         KEY_HIDE_GALLERY_ICON(R.string.pref_hide_gallery_icon_key),
         KEY_VF_RENDER_SCALE(R.string.pref_vf_render_scale_key),
         KEY_HIDE_MODES(R.string.pref_hide_modes_key),

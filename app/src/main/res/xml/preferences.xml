@@ -575,15 +575,15 @@
             android:entryValues="@array/theme_accent_entryValues"
             android:defaultValue="@string/pref_theme_accent_default_value"
             />
-        <ListPreference
-                android:layout="@layout/preference_with_margin"
-                android:key="@string/pref_viewfinder_background_key"
-                android:title="@string/viewfinder_background"
-                app:useSimpleSummaryProvider="true"
-                android:icon="@drawable/ic_gradient_black_24dp"
-                android:entries="@array/viewfinder_background_entries"
-                android:entryValues="@array/viewfinder_background_entryValues"
-                android:defaultValue="@string/pref_viewfinder_background_default_value"/>
+        <com.particlesdevs.photoncamera.ui.settings.custompreferences.UniversalSeekBarPreference
+                android:key="@string/pref_viewfinder_opacity_key"
+                android:layout="@layout/preference_seekbar"
+                android:title="@string/viewfinder_opacity"
+                android:summary="@string/viewfinder_opacity_summary"
+                android:defaultValue="40"
+                app:minValue="0"
+                app:maxValue="100"
+                android:icon="@drawable/ic_gradient_black_24dp" />
     </PreferenceCategory>
     <com.particlesdevs.photoncamera.ui.settings.custompreferences.CollapsiblePreferenceGroup
             android:layout="@layout/preference_category_collapsible"

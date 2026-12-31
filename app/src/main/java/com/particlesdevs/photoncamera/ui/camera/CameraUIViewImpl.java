@@ -629,7 +629,6 @@ public class CameraUIViewImpl implements CameraUIView {
         @Override
         public void reConfigureModeViews(CameraMode mode) {
             topbar.setEisVisible(true);
-            // cameraUIView.cameraFragmentBinding.textureHolder.setBackgroundResource(R.drawable.gradient_vector_video);
             // Video topbar shows frame rate where quad res sits elsewhere.
             topbar.setQuadVisible(false);
             topbar.setFpsVisible(true);

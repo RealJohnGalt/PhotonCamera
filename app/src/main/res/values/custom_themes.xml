@@ -106,7 +106,4 @@
         <item name="colorOnSecondaryContainer">@android:color/black</item>
     </style>
 
-    <style name="ThemeOverlay.Photon.GradientBackground" parent="ThemeOverlay.Photon.Accent">
-        <item name="cameraFragmentBackground">@drawable/gradient_vector</item>
-    </style>
 </resources>
