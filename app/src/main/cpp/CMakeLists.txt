@@ -329,7 +329,7 @@ add_library(image_noise_jni OBJECT noise/imageNoiseJni.cpp)
 target_compile_features(image_noise_jni PRIVATE cxx_std_17)
 add_library(esd4d_jni OBJECT android/tunableMetadata.cpp android/esd4dStartup.cpp android/postCapture.cpp
         android/NativeFrame.cpp android/esd4dCapture.cpp android/UnlimitedRaw.cpp android/DngInput.cpp
-        android/ArchiveInput.cpp android/HwBufferTex.cpp android/qr_jni.cpp android/gainmap_jni.cpp)
+        android/ArchiveInput.cpp android/HwBufferTex.cpp android/qr_jni.cpp)
 set_property(SOURCE android/UnlimitedRaw.cpp APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Debug>:-O2>")
 target_compile_options(esd4d_jni PRIVATE -fopenmp)
 if(TARGET burstreplay)

@@ -83,9 +83,7 @@ public class CustomSSIV extends SubsamplingScaleImageView {
         // Force the region-tile path for large images: with the default
         // AUTO max tile size, SSIV falls back to a single full-size bitmap
         // decode at fit scale (4608px * 8B ~ 63MB, ~1s decode, and it
-        // bypasses the region decoder entirely). 1024px tiles also bound
-        // per-page FP16 tile memory and parallelize first-tile latency
-        // across the tile decode pool.
+        // bypasses the region decoder entirely).
         setMaxTileSize(1024);
         setOrientation(SubsamplingScaleImageView.ORIENTATION_USE_EXIF);
         setQuickScaleEnabled(true);
