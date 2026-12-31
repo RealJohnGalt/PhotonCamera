@@ -426,8 +426,6 @@ public class CameraFragment extends Fragment {
                 cameraFragmentBinding.toneHighlightsSlider,
                 cameraFragmentBinding.toneShadowsValue,
                 cameraFragmentBinding.toneHighlightsValue,
-                cameraFragmentBinding.toneShadowsRow,
-                cameraFragmentBinding.toneHighlightsRow,
                 cameraFragmentBinding.toneShadowsReset,
                 cameraFragmentBinding.toneHighlightsReset,
                 captureController,

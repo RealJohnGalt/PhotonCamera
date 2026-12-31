@@ -2,9 +2,11 @@ package com.particlesdevs.photoncamera.ui.camera.views;
 
 import android.os.Handler;
 import android.os.Looper;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
+import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -42,14 +44,12 @@ public class ToneSliderController {
     private static final float SLIDER_MAX = 1500f;
     private static final float NEAR_ZERO = 0.005f;
 
-    private final LinearLayout shadowsGroup;
-    private final LinearLayout highlightsGroup;
+    private final FrameLayout shadowsGroup;
+    private final FrameLayout highlightsGroup;
     private final Slider shadowsSlider;
     private final Slider highlightsSlider;
     private final TextView shadowsValue;
     private final TextView highlightsValue;
-    private final LinearLayout shadowsRow;
-    private final LinearLayout highlightsRow;
     private final ImageButton shadowsReset;
     private final ImageButton highlightsReset;
     private final CaptureController captureController;
@@ -65,18 +65,15 @@ public class ToneSliderController {
     public ToneSliderController(View shadowsGroup, View highlightsGroup,
                                 Slider shadowsSlider, Slider highlightsSlider,
                                 TextView shadowsValue, TextView highlightsValue,
-                                View shadowsRow, View highlightsRow,
                                 ImageButton shadowsReset, ImageButton highlightsReset,
                                 CaptureController captureController,
                                 BooleanSupplier stillMode) {
-        this.shadowsGroup = (LinearLayout) shadowsGroup;
-        this.highlightsGroup = (LinearLayout) highlightsGroup;
+        this.shadowsGroup = (FrameLayout) shadowsGroup;
+        this.highlightsGroup = (FrameLayout) highlightsGroup;
         this.shadowsSlider = shadowsSlider;
         this.highlightsSlider = highlightsSlider;
         this.shadowsValue = shadowsValue;
         this.highlightsValue = highlightsValue;
-        this.shadowsRow = (LinearLayout) shadowsRow;
-        this.highlightsRow = (LinearLayout) highlightsRow;
         this.shadowsReset = shadowsReset;
         this.highlightsReset = highlightsReset;
         this.captureController = captureController;
@@ -150,25 +147,23 @@ public class ToneSliderController {
             highlightsInnerLeft = false;
         }
         set.applyTo((ConstraintLayout) parent);
-        orderRow(shadowsRow, shadowsValue, shadowsReset, shadowsInnerRight);
-        orderRow(highlightsRow, highlightsValue, highlightsReset, !highlightsInnerLeft);
+        setResetGravity(shadowsReset, shadowsInnerRight);
+        setResetGravity(highlightsReset, !highlightsInnerLeft);
+        // Refresh value padding for the (possibly changed) reset sides.
+        syncSlidersFromSettings();
     }
 
     /**
-     * Bottom row inside the panel: value and reset side by side, reset on
-     * the viewfinder-inner side. The reset keeps its (invisible) slot while
-     * neutral so the panel height never changes.
+     * The reset button overlays the panel's inner bottom corner (half
+     * outside the panel), so it adds no layout height and the value stays
+     * centred under the slider while neutral.
      */
-    private void orderRow(LinearLayout row, TextView value, ImageButton button,
-                          boolean buttonRight) {
-        row.removeAllViews();
-        if (buttonRight) {
-            row.addView(value);
-            row.addView(button);
-        } else {
-            row.addView(button);
-            row.addView(value);
-        }
+    private void setResetGravity(ImageButton reset, boolean innerRight) {
+        if (!(reset.getLayoutParams() instanceof FrameLayout.LayoutParams)) return;
+        FrameLayout.LayoutParams params =
+                (FrameLayout.LayoutParams) reset.getLayoutParams();
+        params.gravity = Gravity.BOTTOM | (innerRight ? Gravity.END : Gravity.START);
+        reset.setLayoutParams(params);
     }
 
     /** Called whenever {@link #hidesOnBack()} may have changed. */
@@ -299,10 +294,24 @@ public class ToneSliderController {
     }
 
     private void updateResetVisibility(float shadowsUi, float highlightsUi) {
-        // INVISIBLE (space reserved) so the row/group width never changes
-        // while sliding across the near-zero threshold.
-        shadowsReset.setVisibility(Math.abs(shadowsUi) >= NEAR_ZERO ? View.VISIBLE : View.INVISIBLE);
-        highlightsReset.setVisibility(Math.abs(highlightsUi) >= NEAR_ZERO ? View.VISIBLE : View.INVISIBLE);
+        boolean shadowsResetVisible = Math.abs(shadowsUi) >= NEAR_ZERO;
+        boolean highlightsResetVisible = Math.abs(highlightsUi) >= NEAR_ZERO;
+        shadowsReset.setVisibility(shadowsResetVisible ? View.VISIBLE : View.INVISIBLE);
+        highlightsReset.setVisibility(highlightsResetVisible ? View.VISIBLE : View.INVISIBLE);
+        applyValuePadding(shadowsValue, shadowsReset, shadowsResetVisible);
+        applyValuePadding(highlightsValue, highlightsReset, highlightsResetVisible);
+    }
+
+    /** Insets the value text away from the overlaid reset button while it
+     *  is visible, so the digits stay clear of the corner button. */
+    private void applyValuePadding(TextView value, ImageButton reset, boolean resetVisible) {
+        int sidePx = resetVisible
+                ? (int) (34f * value.getResources().getDisplayMetrics().density) : 0;
+        boolean resetAtEnd = reset.getLayoutParams() instanceof FrameLayout.LayoutParams
+                && (((FrameLayout.LayoutParams) reset.getLayoutParams()).gravity
+                        & Gravity.END) != 0;
+        value.setPaddingRelative(resetAtEnd ? 0 : sidePx, value.getPaddingTop(),
+                resetAtEnd ? sidePx : 0, value.getPaddingBottom());
     }
 
     private static float clamp(float v) {

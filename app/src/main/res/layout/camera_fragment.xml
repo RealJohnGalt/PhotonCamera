@@ -120,69 +120,66 @@
                     still modes. Shadows drag-up lifts (UI value is inverted into
                     parameter space by the controller); Highlights drag-up
                     brightens. Both reset to neutral on every camera open. -->
-            <LinearLayout
+            <FrameLayout
                     android:id="@+id/tone_shadows_group"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginStart="10dp"
                     android:background="@drawable/tone_panel_background"
                     android:padding="8dp"
-                    android:gravity="center_horizontal"
-                    android:orientation="vertical"
                     android:visibility="gone"
                     app:layout_constraintBottom_toBottomOf="parent"
                     app:layout_constraintStart_toStartOf="parent"
                     app:layout_constraintTop_toTopOf="parent"
                     app:layout_constraintVertical_bias="0.42">
 
-                <ImageView
-                        android:id="@+id/tone_shadows_label"
-                        android:layout_width="24dp"
-                        android:layout_height="24dp"
-                        android:layout_marginBottom="2dp"
-                        android:contentDescription="@string/shadows"
-                        android:src="@drawable/ic_tone_moon" />
-
-                <FrameLayout
-                    android:id="@+id/tone_shadows_capsule"
-                    android:layout_width="@dimen/lens_zoom_slider_thickness"
-                    android:layout_height="@dimen/lens_zoom_slider_width"
-                    android:layout_marginTop="6dp">
-
-                    <com.google.android.material.slider.Slider
-                            android:id="@+id/tone_shadows_slider"
-                            style="@style/Widget.Material3Expressive.Slider.Xsmall"
-                            android:layout_width="@dimen/lens_zoom_slider_width"
-                            android:layout_height="@dimen/lens_zoom_slider_thickness"
-                            android:layout_gravity="center"
-                            android:contentDescription="@string/shadows"
-                            android:paddingStart="10dp"
-                            android:paddingEnd="10dp"
-                            android:rotation="-90"
-                            android:value="0"
-                            android:valueFrom="-1500"
-                            android:valueTo="1500"
-                            app:labelBehavior="gone"
-                            app:tickVisible="false"
-                            app:thumbColor="@color/cam_on_surface"
-                            app:trackColorActive="?attr/colorPrimary"
-                            app:trackColorInactive="@color/cam_outline"
-                            app:trackStopIndicatorSize="0dp" />
-                </FrameLayout>
-
                 <LinearLayout
-                        android:id="@+id/tone_shadows_row"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="6dp"
-                        android:gravity="center_vertical"
-                        android:orientation="horizontal">
+                        android:gravity="center_horizontal"
+                        android:orientation="vertical">
+
+                    <ImageView
+                            android:id="@+id/tone_shadows_label"
+                            android:layout_width="24dp"
+                            android:layout_height="24dp"
+                            android:layout_marginBottom="2dp"
+                            android:contentDescription="@string/shadows"
+                            android:src="@drawable/ic_tone_moon" />
+
+                    <FrameLayout
+                        android:id="@+id/tone_shadows_capsule"
+                        android:layout_width="@dimen/lens_zoom_slider_thickness"
+                        android:layout_height="@dimen/lens_zoom_slider_width"
+                        android:layout_marginTop="6dp">
+
+                        <com.google.android.material.slider.Slider
+                                android:id="@+id/tone_shadows_slider"
+                                style="@style/Widget.Material3Expressive.Slider.Xsmall"
+                                android:layout_width="@dimen/lens_zoom_slider_width"
+                                android:layout_height="@dimen/lens_zoom_slider_thickness"
+                                android:layout_gravity="center"
+                                android:contentDescription="@string/shadows"
+                                android:paddingStart="10dp"
+                                android:paddingEnd="10dp"
+                                android:rotation="-90"
+                                android:value="0"
+                                android:valueFrom="-1500"
+                                android:valueTo="1500"
+                                app:labelBehavior="gone"
+                                app:tickVisible="false"
+                                app:thumbColor="@color/cam_on_surface"
+                                app:trackColorActive="?attr/colorPrimary"
+                                app:trackColorInactive="@color/cam_outline"
+                                app:trackStopIndicatorSize="0dp" />
+                    </FrameLayout>
 
                     <TextView
                             android:id="@+id/tone_shadows_value"
                             android:fontFeatureSettings="tnum"
                             android:layout_width="52dp"
                             android:layout_height="wrap_content"
+                            android:layout_marginTop="6dp"
                             android:gravity="center"
                             android:paddingTop="3dp"
                             android:paddingBottom="3dp"
@@ -190,82 +187,82 @@
                             android:textSize="12sp"
                             android:textStyle="bold"
                             tools:text="+0.50" />
-
-                    <ImageButton
-                            android:id="@+id/tone_shadows_reset"
-                            android:layout_width="34dp"
-                            android:layout_height="34dp"
-                            android:background="?attr/selectableItemBackgroundBorderless"
-                            android:contentDescription="@string/tone_slider_reset"
-                            android:src="@drawable/ic_refresh"
-                            android:visibility="invisible"
-                            app:tint="@color/cam_on_surface" />
                 </LinearLayout>
-            </LinearLayout>
 
-            <LinearLayout
+                <ImageButton
+                        android:id="@+id/tone_shadows_reset"
+                        android:layout_width="34dp"
+                        android:layout_height="34dp"
+                        android:layout_gravity="bottom|end"
+                        android:layout_marginEnd="-17dp"
+                        android:layout_marginBottom="2dp"
+                        android:background="@drawable/aux_container_background"
+                        android:contentDescription="@string/tone_slider_reset"
+                        android:src="@drawable/ic_refresh"
+                        android:visibility="invisible"
+                        app:tint="@color/cam_on_surface" />
+            </FrameLayout>
+
+            <FrameLayout
                     android:id="@+id/tone_highlights_group"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginEnd="10dp"
                     android:background="@drawable/tone_panel_background"
                     android:padding="8dp"
-                    android:gravity="center_horizontal"
-                    android:orientation="vertical"
                     android:visibility="gone"
                     app:layout_constraintBottom_toBottomOf="parent"
                     app:layout_constraintEnd_toEndOf="parent"
                     app:layout_constraintTop_toTopOf="parent"
                     app:layout_constraintVertical_bias="0.42">
 
-                <ImageView
-                        android:id="@+id/tone_highlights_label"
-                        android:layout_width="24dp"
-                        android:layout_height="24dp"
-                        android:layout_marginBottom="2dp"
-                        android:contentDescription="@string/highlights"
-                        android:src="@drawable/ic_tone_sun" />
-
-                <FrameLayout
-                    android:id="@+id/tone_highlights_capsule"
-                    android:layout_width="@dimen/lens_zoom_slider_thickness"
-                    android:layout_height="@dimen/lens_zoom_slider_width"
-                    android:layout_marginTop="6dp">
-
-                    <com.google.android.material.slider.Slider
-                            android:id="@+id/tone_highlights_slider"
-                            style="@style/Widget.Material3Expressive.Slider.Xsmall"
-                            android:layout_width="@dimen/lens_zoom_slider_width"
-                            android:layout_height="@dimen/lens_zoom_slider_thickness"
-                            android:layout_gravity="center"
-                            android:contentDescription="@string/highlights"
-                            android:paddingStart="10dp"
-                            android:paddingEnd="10dp"
-                            android:rotation="-90"
-                            android:value="0"
-                            android:valueFrom="-1500"
-                            android:valueTo="1500"
-                            app:labelBehavior="gone"
-                            app:tickVisible="false"
-                            app:thumbColor="@color/cam_on_surface"
-                            app:trackColorActive="?attr/colorPrimary"
-                            app:trackColorInactive="@color/cam_outline"
-                            app:trackStopIndicatorSize="0dp" />
-                </FrameLayout>
-
                 <LinearLayout
-                        android:id="@+id/tone_highlights_row"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="6dp"
-                        android:gravity="center_vertical"
-                        android:orientation="horizontal">
+                        android:gravity="center_horizontal"
+                        android:orientation="vertical">
+
+                    <ImageView
+                            android:id="@+id/tone_highlights_label"
+                            android:layout_width="24dp"
+                            android:layout_height="24dp"
+                            android:layout_marginBottom="2dp"
+                            android:contentDescription="@string/highlights"
+                            android:src="@drawable/ic_tone_sun" />
+
+                    <FrameLayout
+                        android:id="@+id/tone_highlights_capsule"
+                        android:layout_width="@dimen/lens_zoom_slider_thickness"
+                        android:layout_height="@dimen/lens_zoom_slider_width"
+                        android:layout_marginTop="6dp">
+
+                        <com.google.android.material.slider.Slider
+                                android:id="@+id/tone_highlights_slider"
+                                style="@style/Widget.Material3Expressive.Slider.Xsmall"
+                                android:layout_width="@dimen/lens_zoom_slider_width"
+                                android:layout_height="@dimen/lens_zoom_slider_thickness"
+                                android:layout_gravity="center"
+                                android:contentDescription="@string/highlights"
+                                android:paddingStart="10dp"
+                                android:paddingEnd="10dp"
+                                android:rotation="-90"
+                                android:value="0"
+                                android:valueFrom="-1500"
+                                android:valueTo="1500"
+                                app:labelBehavior="gone"
+                                app:tickVisible="false"
+                                app:thumbColor="@color/cam_on_surface"
+                                app:trackColorActive="?attr/colorPrimary"
+                                app:trackColorInactive="@color/cam_outline"
+                                app:trackStopIndicatorSize="0dp" />
+                    </FrameLayout>
 
                     <TextView
                             android:id="@+id/tone_highlights_value"
                             android:fontFeatureSettings="tnum"
                             android:layout_width="52dp"
                             android:layout_height="wrap_content"
+                            android:layout_marginTop="6dp"
                             android:gravity="center"
                             android:paddingTop="3dp"
                             android:paddingBottom="3dp"
@@ -273,18 +270,21 @@
                             android:textSize="12sp"
                             android:textStyle="bold"
                             tools:text="+0.50" />
-
-                    <ImageButton
-                            android:id="@+id/tone_highlights_reset"
-                            android:layout_width="34dp"
-                            android:layout_height="34dp"
-                            android:background="?attr/selectableItemBackgroundBorderless"
-                            android:contentDescription="@string/tone_slider_reset"
-                            android:src="@drawable/ic_refresh"
-                            android:visibility="invisible"
-                            app:tint="@color/cam_on_surface" />
                 </LinearLayout>
-            </LinearLayout>
+
+                <ImageButton
+                        android:id="@+id/tone_highlights_reset"
+                        android:layout_width="34dp"
+                        android:layout_height="34dp"
+                        android:layout_gravity="bottom|start"
+                        android:layout_marginStart="-17dp"
+                        android:layout_marginBottom="2dp"
+                        android:background="@drawable/aux_container_background"
+                        android:contentDescription="@string/tone_slider_reset"
+                        android:src="@drawable/ic_refresh"
+                        android:visibility="invisible"
+                        app:tint="@color/cam_on_surface" />
+            </FrameLayout>
 
             <!--    Block 1.3c-->
             <!--    Centered lens pill: horizontal lens switcher whose buttons stay
