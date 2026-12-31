@@ -111,7 +111,7 @@ void main() {
     vec3 enc = texture(sTexture, uv).rgb;
     vec3 col = uHdrSurface > 0.5 ? toPq(enc) : enc;
     // Rim light: a soft inner-edge highlight so frosted panels read as glass.
-    float rim = (1.0 - smoothstep(0.0, 2.5, abs(dist))) * mask;
-    col = mix(col, vec3(1.0), rim * 0.28);
+    float rim = (1.0 - smoothstep(0.0, 3.5, abs(dist))) * mask;
+    col = mix(col, vec3(1.0), rim * 0.16);
     Output = vec4(col, mask * uAlpha);
 }

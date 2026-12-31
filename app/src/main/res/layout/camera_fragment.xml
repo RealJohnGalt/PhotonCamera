@@ -172,6 +172,7 @@
                     app:layout_constraintVertical_bias="0.42">
 
                 <TextView
+                        android:id="@+id/tone_shadows_label"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:background="@drawable/aux_container_background"
@@ -185,6 +186,7 @@
                         android:textStyle="bold" />
 
                 <FrameLayout
+                    android:id="@+id/tone_shadows_capsule"
                     android:layout_width="@dimen/lens_zoom_slider_thickness"
                     android:layout_height="@dimen/lens_zoom_slider_width"
                     android:layout_marginTop="6dp"
@@ -264,6 +266,7 @@
                     app:layout_constraintVertical_bias="0.42">
 
                 <TextView
+                        android:id="@+id/tone_highlights_label"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:background="@drawable/aux_container_background"
@@ -277,6 +280,7 @@
                         android:textStyle="bold" />
 
                 <FrameLayout
+                    android:id="@+id/tone_highlights_capsule"
                     android:layout_width="@dimen/lens_zoom_slider_thickness"
                     android:layout_height="@dimen/lens_zoom_slider_width"
                     android:layout_marginTop="6dp"

@@ -977,14 +977,20 @@ public class CameraFragment extends Fragment {
             addPillBlurSpec(cameraFragmentBinding.zoomSliderContainer);
             addPillBlurSpec(cameraFragmentBinding.zoomIndicator);
             addPillBlurSpec(cameraFragmentBinding.zoomLockPill);
-            addPillBlurSpec(cameraFragmentBinding.toneShadowsGroup);
-            addPillBlurSpec(cameraFragmentBinding.toneHighlightsGroup);
-            addPillBlurSpec(cameraFragmentBinding.layoutBottombar.modeSwitcher.modePickerView);
+            addPillBlurSpec(cameraFragmentBinding.toneShadowsLabel);
+            addPillBlurSpec(cameraFragmentBinding.toneShadowsCapsule);
+            addPillBlurSpec(cameraFragmentBinding.toneShadowsValue);
+            addPillBlurSpec(cameraFragmentBinding.toneShadowsReset);
+            addPillBlurSpec(cameraFragmentBinding.toneHighlightsLabel);
+            addPillBlurSpec(cameraFragmentBinding.toneHighlightsCapsule);
+            addPillBlurSpec(cameraFragmentBinding.toneHighlightsValue);
+            addPillBlurSpec(cameraFragmentBinding.toneHighlightsReset);
             addPillBlurSpec(cameraFragmentBinding.layoutTopbar.countdownTimerButton);
             addPillBlurSpec(cameraFragmentBinding.layoutTopbar.quadResToggleButton);
             addPillBlurSpec(cameraFragmentBinding.layoutTopbar.fpsToggleButton);
             addPillBlurSpec(cameraFragmentBinding.layoutTopbar.gridToggleButton);
             addPillBlurSpec(cameraFragmentBinding.layoutTopbar.flashButton);
+            addPillBlurSpec(cameraFragmentBinding.layoutTopbar.settingsButton);
             // The manual hierarchy carries its own alpha/transform on the root
             // (show/hide slides it down and fades it out, leaving children's
             // visibility untouched), so the region gates on the root too. One
