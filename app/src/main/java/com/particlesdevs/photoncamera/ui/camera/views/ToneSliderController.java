@@ -48,12 +48,8 @@ public class ToneSliderController {
     private final Slider highlightsSlider;
     private final TextView shadowsValue;
     private final TextView highlightsValue;
-    private final LinearLayout shadowsRow;
-    private final LinearLayout highlightsRow;
     private final ImageButton shadowsReset;
     private final ImageButton highlightsReset;
-    private final View shadowsSpacer;
-    private final View highlightsSpacer;
     private final CaptureController captureController;
     private final BooleanSupplier stillMode;
     private final Vibration haptics = PhotonCamera.getVibration();
@@ -67,9 +63,7 @@ public class ToneSliderController {
     public ToneSliderController(View shadowsGroup, View highlightsGroup,
                                 Slider shadowsSlider, Slider highlightsSlider,
                                 TextView shadowsValue, TextView highlightsValue,
-                                View shadowsRow, View highlightsRow,
                                 ImageButton shadowsReset, ImageButton highlightsReset,
-                                View shadowsSpacer, View highlightsSpacer,
                                 CaptureController captureController,
                                 BooleanSupplier stillMode) {
         this.shadowsGroup = (LinearLayout) shadowsGroup;
@@ -78,12 +72,8 @@ public class ToneSliderController {
         this.highlightsSlider = highlightsSlider;
         this.shadowsValue = shadowsValue;
         this.highlightsValue = highlightsValue;
-        this.shadowsRow = (LinearLayout) shadowsRow;
-        this.highlightsRow = (LinearLayout) highlightsRow;
         this.shadowsReset = shadowsReset;
         this.highlightsReset = highlightsReset;
-        this.shadowsSpacer = shadowsSpacer;
-        this.highlightsSpacer = highlightsSpacer;
         this.captureController = captureController;
         this.stillMode = stillMode;
     }
@@ -128,51 +118,25 @@ public class ToneSliderController {
         set.clear(shadowsId, ConstraintSet.END);
         set.clear(highlightsId, ConstraintSet.START);
         set.clear(highlightsId, ConstraintSet.END);
-        boolean shadowsInnerRight;
-        boolean highlightsInnerLeft;
         if (LensZoomBarController.POSITION_LEFT.equals(position)) {
             // Lens bar left: both tone groups dock right, Highlights outermost.
             set.connect(highlightsId, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END);
             set.setMargin(highlightsId, ConstraintSet.END, edgeMargin);
             set.connect(shadowsId, ConstraintSet.END, highlightsId, ConstraintSet.START);
             set.setMargin(shadowsId, ConstraintSet.END, gap);
-            shadowsInnerRight = false;
-            highlightsInnerLeft = true;
         } else if (LensZoomBarController.POSITION_CENTER.equals(position)) {
             set.connect(shadowsId, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START);
             set.setMargin(shadowsId, ConstraintSet.START, edgeMargin);
             set.connect(highlightsId, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END);
             set.setMargin(highlightsId, ConstraintSet.END, edgeMargin);
-            shadowsInnerRight = true;
-            highlightsInnerLeft = true;
         } else {
-            // Lens bar right (default): both tone groups dock left, Shadows outermost.
+            // Lens bar right: both tone groups dock left, Shadows outermost.
             set.connect(shadowsId, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START);
             set.setMargin(shadowsId, ConstraintSet.START, edgeMargin);
             set.connect(highlightsId, ConstraintSet.START, shadowsId, ConstraintSet.END);
             set.setMargin(highlightsId, ConstraintSet.START, gap);
-            shadowsInnerRight = true;
-            highlightsInnerLeft = false;
         }
         set.applyTo((ConstraintLayout) parent);
-        orderRow(shadowsRow, shadowsValue, shadowsReset, shadowsSpacer, shadowsInnerRight);
-        orderRow(highlightsRow, highlightsValue, highlightsReset, highlightsSpacer, highlightsInnerLeft == false);
-    }
-
-    private void orderRow(LinearLayout row, TextView value, ImageButton button, View spacer, boolean buttonRight) {
-        // Symmetric [slot][value][slot] row: the button occupies the
-        // viewfinder-inner slot, a spacer the outer one, so the fixed-width
-        // value label stays centered under the slider regardless.
-        row.removeAllViews();
-        if (buttonRight) {
-            row.addView(spacer);
-            row.addView(value);
-            row.addView(button);
-        } else {
-            row.addView(button);
-            row.addView(value);
-            row.addView(spacer);
-        }
     }
 
     /** Called whenever {@link #hidesOnBack()} may have changed. */
