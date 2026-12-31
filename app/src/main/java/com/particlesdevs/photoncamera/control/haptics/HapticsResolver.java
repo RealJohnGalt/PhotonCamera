@@ -37,10 +37,15 @@ public final class HapticsResolver {
     }
 
     public static Resolved resolve(HapticEvent event, HapticCapabilities capabilities) {
-        return resolve(HapticPatterns.of(event), capabilities);
+        return resolve(event, capabilities, false);
     }
 
-    public static Resolved resolve(HapticPattern pattern, HapticCapabilities capabilities) {
+    /** @param softer skips the system effects where possible, their strength can't be changed */
+    public static Resolved resolve(HapticEvent event, HapticCapabilities capabilities, boolean softer) {
+        return resolve(HapticPatterns.of(event), capabilities, softer);
+    }
+
+    private static Resolved resolve(HapticPattern pattern, HapticCapabilities capabilities, boolean softer) {
         if (pattern == null || capabilities == null || !capabilities.hasVibrator) {
             return Resolved.none();
         }
@@ -50,7 +55,8 @@ public final class HapticsResolver {
                 return new Resolved(Backend.COMPOSITION, steps, HapticPredefined.NONE, null);
             }
         }
-        if (capabilities.predefinedEffects && pattern.predefined != HapticPredefined.NONE) {
+        boolean useWaveform = softer && capabilities.amplitudeControl && pattern.waveform != null;
+        if (!useWaveform && capabilities.predefinedEffects && pattern.predefined != HapticPredefined.NONE) {
             return new Resolved(Backend.PREDEFINED, Collections.emptyList(),
                     pattern.predefined, null);
         }
