@@ -338,12 +338,21 @@ public class CameraFragment extends Fragment {
                         anim.start();
                     };
                     if (panelOpen) {
+                        // Panel bounds are zero until the visibility change
+                        // lays out; retry each pre-draw until measured.
                         chevron.getViewTreeObserver().addOnPreDrawListener(
                                 new android.view.ViewTreeObserver.OnPreDrawListener() {
+                                    private int attempts;
+
                                     @Override
                                     public boolean onPreDraw() {
-                                        chevron.getViewTreeObserver().removeOnPreDrawListener(this);
-                                        slide.run();
+                                        if (manualPanelRoot != null
+                                                && manualPanelRoot.getHeight() > 0) {
+                                            chevron.getViewTreeObserver().removeOnPreDrawListener(this);
+                                            slide.run();
+                                        } else if (++attempts > 30) {
+                                            chevron.getViewTreeObserver().removeOnPreDrawListener(this);
+                                        }
                                         return true;
                                     }
                                 });
