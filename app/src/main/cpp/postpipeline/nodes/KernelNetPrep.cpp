@@ -41,6 +41,7 @@ bool healthy(const RgbaImage& map) {
 
 RgbaImage inferFreshKernelMap(gpu::ComputeContext& ctx, Size size, const uint16_t* raw,
                               const LinearSettings& settings, float multiplier, bool usePostNoise) {
+    if (!raw) return {};
     const float fallbackVariance = .5f * settings.noiseS + settings.noiseO;
     const int width = ((size.x / 2 + 3) / 4) * 4, height = size.y / 2;
     std::vector<float> luma(size_t(width) * height);

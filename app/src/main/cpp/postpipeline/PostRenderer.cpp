@@ -150,7 +150,10 @@ SdrReadback renderPostReadback(gpu::ComputeContext& context, Size image, const u
 
     const CaptureStages captureStages{p, work, cropped, ultraHdrGainMap, gainMapScale};
     // Fused handoff supplies the merge kernel map on GPU; no fresh inference.
-    auto freshKernelMap = p.fusedKernelMap ? RgbaImage{}
+    // A fused input without a retained kernel map (phased/rapid) has no host
+    // Bayer pixels to infer from either (merged == nullptr): skip inference
+    // rather than dereferencing null on cropped (zoomed) shots.
+    auto freshKernelMap = (p.fusedKernelMap || p.fusedInput) ? RgbaImage{}
                                             : preparePostKernelMap(context, image, merged, linearSettings, captureStages);
 
     // Time only the post graph: its allocations, dispatches and output readback.
