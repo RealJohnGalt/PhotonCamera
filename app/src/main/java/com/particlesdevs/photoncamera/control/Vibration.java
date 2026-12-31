@@ -177,6 +177,23 @@ public class Vibration {
         play(HapticEvent.ERROR);
     }
 
+    /** Horizon-guide cues, biased lighter than their pattern-table scales. */
+    public void horizonLevel() {
+        play(HapticEvent.HORIZON_LEVEL, 0.7f);
+    }
+
+    public void horizonNear() {
+        play(HapticEvent.HORIZON_NEAR, 0.7f);
+    }
+
+    public void horizonRoll() {
+        play(HapticEvent.HORIZON_ROLL, 0.7f);
+    }
+
+    public void horizonPitch() {
+        play(HapticEvent.HORIZON_PITCH, 0.7f);
+    }
+
     @Deprecated
     public void Tick() {
         sliderTick();

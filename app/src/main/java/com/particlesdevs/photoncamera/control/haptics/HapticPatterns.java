@@ -93,6 +93,21 @@ public final class HapticPatterns {
                 w(new long[]{0, 18, 50, 18}, new int[]{0, 255, 0, 255}),
                 s(HapticPrimitive.LOW_TICK, 1.0f),
                 s(HapticPrimitive.LOW_TICK, 1.0f, 50)));
+        // Horizon guide: deliberately lighter than confirm/long-press.
+        PATTERNS.put(HapticEvent.HORIZON_LEVEL, pattern(HapticPredefined.CLICK,
+                w(new long[]{0, 8}, new int[]{0, 170}),
+                s(HapticPrimitive.QUICK_RISE, 0.3f),
+                s(HapticPrimitive.CLICK, 0.45f, 25)));
+        PATTERNS.put(HapticEvent.HORIZON_NEAR, pattern(HapticPredefined.TICK,
+                w(new long[]{0, 5}, new int[]{0, 110}),
+                s(HapticPrimitive.LOW_TICK, 0.35f)));
+        PATTERNS.put(HapticEvent.HORIZON_ROLL, pattern(HapticPredefined.TICK,
+                w(new long[]{0, 4}, new int[]{0, 90}),
+                s(HapticPrimitive.TICK, 0.3f)));
+        PATTERNS.put(HapticEvent.HORIZON_PITCH, pattern(HapticPredefined.DOUBLE_CLICK,
+                w(new long[]{0, 4, 14, 4}, new int[]{0, 90, 0, 90}),
+                s(HapticPrimitive.TICK, 0.3f),
+                s(HapticPrimitive.TICK, 0.3f, 35)));
     }
 
     public static HapticPattern of(HapticEvent event) {

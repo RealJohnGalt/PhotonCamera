@@ -11,7 +11,10 @@ import android.view.Surface;
 import android.view.View;
 import androidx.annotation.Nullable;
 
+import com.particlesdevs.photoncamera.app.PhotonCamera;
 import com.particlesdevs.photoncamera.control.Gyro;
+import com.particlesdevs.photoncamera.control.Vibration;
+import com.particlesdevs.photoncamera.ui.camera.views.HorizonHapticGate;
 
 /**
  * A custom view that draws a rotating horizon line and orientation-aware target marks.
@@ -34,6 +37,9 @@ public class HorizonIndicatorView extends View {
     private Gyro gyro;
 
     private boolean isVisible = true;
+
+    private final HorizonHapticGate hapticGate = new HorizonHapticGate();
+    private Vibration vibration;
 
     public HorizonIndicatorView(Context context, @Nullable AttributeSet attrs) {
         super(context, attrs);
@@ -62,6 +68,31 @@ public class HorizonIndicatorView extends View {
         this.rollAngle = roll;
         this.pitchAngle = pitch;
         this.yawAngle = yaw;
+        if (isVisible) {
+            HorizonHapticGate.Zone fired = hapticGate.onAngles(roll, pitch,
+                    android.os.SystemClock.elapsedRealtime());
+            if (fired != null) {
+                if (vibration == null) vibration = PhotonCamera.getVibration();
+                if (vibration != null) {
+                    switch (fired) {
+                        case LEVEL:
+                            vibration.horizonLevel();
+                            break;
+                        case NEAR:
+                            vibration.horizonNear();
+                            break;
+                        case ROLL:
+                            vibration.horizonRoll();
+                            break;
+                        case PITCH:
+                            vibration.horizonPitch();
+                            break;
+                        default:
+                            break;
+                    }
+                }
+            }
+        }
         invalidate();
     }
 
@@ -71,6 +102,7 @@ public class HorizonIndicatorView extends View {
 
     public void setVisible(boolean visible) {
         this.isVisible = visible;
+        if (!visible) hapticGate.reset();
         invalidate();
     }
 

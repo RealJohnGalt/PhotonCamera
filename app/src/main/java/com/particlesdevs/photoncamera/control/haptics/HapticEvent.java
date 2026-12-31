@@ -24,5 +24,9 @@ public enum HapticEvent {
     DESELECT,
     CONFIRM,
     REJECT,
-    ERROR
+    ERROR,
+    HORIZON_LEVEL,
+    HORIZON_NEAR,
+    HORIZON_ROLL,
+    HORIZON_PITCH
 }

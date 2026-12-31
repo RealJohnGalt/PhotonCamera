@@ -1,0 +1,65 @@
+package com.particlesdevs.photoncamera.ui.camera.views;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
+
+import org.junit.Test;
+
+public class HorizonHapticGateTest {
+
+    @Test
+    public void firesNearAndAxisOnEntryOnly() {
+        HorizonHapticGate gate = new HorizonHapticGate();
+        assertEquals(HorizonHapticGate.Zone.NEAR, gate.onAngles(2.5f, 2.5f, 0));
+        assertNull(gate.onAngles(2.4f, 2.4f, 16));
+        assertEquals(HorizonHapticGate.Zone.ROLL, gate.onAngles(0.5f, 2.5f, 200));
+        assertNull(gate.onAngles(0.4f, 2.4f, 216));
+        assertEquals(HorizonHapticGate.Zone.PITCH, gate.onAngles(2.5f, 0.5f, 400));
+        assertNull(gate.onAngles(2.4f, 0.4f, 416));
+    }
+
+    @Test
+    public void levelFiresAfterDwellOnce() {
+        HorizonHapticGate gate = new HorizonHapticGate();
+        assertNull(gate.onAngles(0f, 0f, 0));
+        assertNull(gate.onAngles(0f, 0f, 100));
+        assertEquals(HorizonHapticGate.Zone.LEVEL, gate.onAngles(0f, 0f, 150));
+        assertNull(gate.onAngles(0f, 0f, 300));
+        assertNull(gate.onAngles(0f, 0f, 1000));
+    }
+
+    @Test
+    public void hysteresisHoldsZonesInsideExitBand() {
+        HorizonHapticGate gate = new HorizonHapticGate();
+        // Enter LEVEL (dwell), drift to 1.5deg: still LEVEL, no refire.
+        assertNull(gate.onAngles(0f, 0f, 0));
+        assertEquals(HorizonHapticGate.Zone.LEVEL, gate.onAngles(0f, 0f, 200));
+        assertNull(gate.onAngles(1.5f, 1.5f, 300));
+        // Roll leaves the loose level band: falls back to NEAR (entry fires).
+        assertEquals(HorizonHapticGate.Zone.NEAR, gate.onAngles(2.5f, 1.5f, 500));
+        // Drift within the NEAR exit band: no refire.
+        assertNull(gate.onAngles(2.9f, 2.9f, 800));
+        assertNull(gate.onAngles(3.5f, 3.5f, 900));
+        assertNull(gate.onAngles(5f, 5f, 1000));
+    }
+
+    @Test
+    public void rateLimitSuppressesRapidZoneChanges() {
+        HorizonHapticGate gate = new HorizonHapticGate();
+        assertEquals(HorizonHapticGate.Zone.NEAR, gate.onAngles(2.5f, 2.5f, 0));
+        // Zone changes 16ms later: suppressed by the minimum interval.
+        assertNull(gate.onAngles(0.5f, 2.5f, 16));
+        // Still suppressed on later samples in the same zone.
+        assertNull(gate.onAngles(0.5f, 2.5f, 50));
+    }
+
+    @Test
+    public void resetRearms() {
+        HorizonHapticGate gate = new HorizonHapticGate();
+        assertEquals(HorizonHapticGate.Zone.NEAR, gate.onAngles(2.5f, 2.5f, 0));
+        gate.reset();
+        assertEquals(HorizonHapticGate.Zone.NEAR, gate.onAngles(2.5f, 2.5f, 500));
+        assertNull(gate.onAngles(0f, 0f, 510));
+        assertEquals(HorizonHapticGate.Zone.LEVEL, gate.onAngles(0f, 0f, 700));
+    }
+}
