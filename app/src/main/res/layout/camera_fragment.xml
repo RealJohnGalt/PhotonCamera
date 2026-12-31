@@ -425,15 +425,15 @@
 
             <ImageView
                     android:id="@+id/open_close_manual"
-                    android:layout_width="@dimen/arrow_size"
-                    android:layout_height="@dimen/arrow_size"
-                    android:background="@drawable/chevron_up"
+                    android:layout_width="60dp"
+                    android:layout_height="wrap_content"
                     android:contentDescription="@string/toggle_manual_controls"
+                    android:src="@drawable/chevron_up"
                     android:visibility="visible"
-                    app:layout_constraintTop_toBottomOf="@id/bottom_controls_boundary"
+                    app:layout_constraintBottom_toTopOf="@id/bottom_controls_boundary"
                     app:layout_constraintEnd_toEndOf="parent"
                     app:layout_constraintStart_toStartOf="parent"
-                    android:layout_marginTop="8dp" />
+                    android:layout_marginBottom="16dp" />
 
             <!--    Block 1.6-->
             <!-- CameraControlsLayout positions this boundary after measuring the actual
@@ -583,7 +583,7 @@
                 android:id="@+id/layout_topbar"
                 layout="@layout/layout_main_topbar"
                 android:layout_width="0dp"
-                android:layout_height="48dp"
+                android:layout_height="wrap_content"
                 app:adjustTopBar="@{uimodel.screenAspectRatio}"
                 app:layout_constraintEnd_toEndOf="parent"
                 app:layout_constraintStart_toStartOf="parent"

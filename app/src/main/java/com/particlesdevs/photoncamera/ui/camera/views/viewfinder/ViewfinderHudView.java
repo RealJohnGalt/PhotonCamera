@@ -425,29 +425,6 @@ public class ViewfinderHudView extends View {
         return new float[]{pivotX, pivotY, w / 2f, h / 2f, mAnimatedOrientation};
     }
 
-    /**
-     * EXIF text block rect in view-local coords {centerX, centerY, halfW,
-     * halfH, angleDegrees} for a frosted backdrop spec, or null when the
-     * HUD text is not drawn. Mirrors drawHUD's pivot math.
-     */
-    public float[] getHudTextBoxSpec() {
-        if (mHudMode == 0 || mExpoText == null || getWidth() <= 0 || getHeight() <= 0) {
-            return null;
-        }
-        float marginSide = 14f * mDensity;
-        float marginTop = 12f * mDensity;
-        float lineSpacing = 16f * mDensity;
-        int rowCount = 5 + (mIsTripod ? 1 : 0) + (mIsOisSupported ? 1 : 0);
-        float hudHeight = rowCount * lineSpacing;
-        float hudWidth = 64f * mDensity;
-        boolean isLandscape = (mTargetOrientation == 90 || mTargetOrientation == 270);
-        float pivotX = marginSide + (isLandscape ? (hudHeight / 2f) : (hudWidth / 2f));
-        float pivotY = marginTop + (isLandscape ? (hudWidth / 2f) : (hudHeight / 2f));
-        float pad = 6f * mDensity;
-        return new float[]{pivotX, pivotY, hudWidth / 2f + pad, hudHeight / 2f + pad,
-                mAnimatedOrientation};
-    }
-
     @Override
     protected void onDetachedFromWindow() {
         if (mRotationAnimator != null) {

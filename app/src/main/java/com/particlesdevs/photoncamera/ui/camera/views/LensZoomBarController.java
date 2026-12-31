@@ -298,18 +298,15 @@ public class LensZoomBarController implements Swipe.ZoomGestureListener {
         set.setHorizontalBias(R.id.lens_zoom_bar, 0.5f);
         set.setMargin(R.id.lens_zoom_bar, ConstraintSet.START, 0);
         set.setMargin(R.id.lens_zoom_bar, ConstraintSet.END, 0);
-        // Dock below the viewfinder frame (above the shutter band) instead of
-        // straddling its bottom edge, keeping the frame bottom clean. The
-        // zoom stack above the pill follows via its relative constraints.
-        // Anchor on dummy_reference_view (direct child marking the frame
-        // bottom); viewfinder_frame is nested too deep for ConstraintSet.
-        set.clear(R.id.lens_zoom_bar, ConstraintSet.BOTTOM);
-        set.connect(R.id.lens_zoom_bar, ConstraintSet.TOP, R.id.dummy_reference_view, ConstraintSet.BOTTOM);
-        // Clearance for the manual-panel chevron (anchored at the frame
-        // bottom boundary) so it sits in the gap instead of under the pill.
-        // Density-independent: derived from the chevron's own size dimen.
-        set.setMargin(R.id.lens_zoom_bar, ConstraintSet.TOP,
-                gap + (int) container.getResources().getDimension(R.dimen.arrow_size));
+        // Center the pill in the band between the viewfinder frame bottom
+        // (bottom_controls_boundary) and the shutter band (layout_bottombar),
+        // equally spaced, instead of straddling the frame edge. The zoom
+        // stack above the pill follows via its relative constraints.
+        set.connect(R.id.lens_zoom_bar, ConstraintSet.TOP, R.id.bottom_controls_boundary, ConstraintSet.BOTTOM);
+        set.connect(R.id.lens_zoom_bar, ConstraintSet.BOTTOM, R.id.layout_bottombar, ConstraintSet.TOP);
+        set.setVerticalBias(R.id.lens_zoom_bar, 0.5f);
+        set.setMargin(R.id.lens_zoom_bar, ConstraintSet.TOP, 0);
+        set.setMargin(R.id.lens_zoom_bar, ConstraintSet.BOTTOM, 0);
 
         set.connect(R.id.zoom_lock_pill, ConstraintSet.START, R.id.lens_zoom_bar, ConstraintSet.END);
         set.connect(R.id.zoom_lock_pill, ConstraintSet.TOP, R.id.lens_zoom_bar, ConstraintSet.TOP);
