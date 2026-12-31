@@ -120,24 +120,20 @@
                     still modes. Shadows drag-up lifts (UI value is inverted into
                     parameter space by the controller); Highlights drag-up
                     brightens. Both reset to neutral on every camera open. -->
-            <FrameLayout
+            <LinearLayout
                     android:id="@+id/tone_shadows_group"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginStart="10dp"
                     android:background="@drawable/tone_panel_background"
                     android:padding="8dp"
+                    android:gravity="center_horizontal"
+                    android:orientation="vertical"
                     android:visibility="gone"
                     app:layout_constraintBottom_toBottomOf="parent"
                     app:layout_constraintStart_toStartOf="parent"
                     app:layout_constraintTop_toTopOf="parent"
                     app:layout_constraintVertical_bias="0.42">
-
-                <LinearLayout
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:gravity="center_horizontal"
-                        android:orientation="vertical">
 
                     <ImageView
                             android:id="@+id/tone_shadows_label"
@@ -187,40 +183,33 @@
                             android:textSize="12sp"
                             android:textStyle="bold"
                             tools:text="+0.50" />
-                </LinearLayout>
 
-                <ImageButton
-                        android:id="@+id/tone_shadows_reset"
-                        android:layout_width="34dp"
-                        android:layout_height="34dp"
-                        android:layout_gravity="bottom|end"
-                        android:layout_marginEnd="-17dp"
-                        android:layout_marginBottom="2dp"
-                        android:background="@drawable/aux_container_background"
-                        android:contentDescription="@string/tone_slider_reset"
-                        android:src="@drawable/ic_refresh"
-                        android:visibility="invisible"
-                        app:tint="@color/cam_on_surface" />
-            </FrameLayout>
+                    <ImageButton
+                            android:id="@+id/tone_shadows_reset"
+                            android:layout_width="34dp"
+                            android:layout_height="34dp"
+                            android:layout_marginTop="2dp"
+                            android:background="?attr/selectableItemBackgroundBorderless"
+                            android:contentDescription="@string/tone_slider_reset"
+                            android:src="@drawable/ic_refresh"
+                            android:visibility="gone"
+                            app:tint="@color/cam_on_surface" />
+            </LinearLayout>
 
-            <FrameLayout
+            <LinearLayout
                     android:id="@+id/tone_highlights_group"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginEnd="10dp"
                     android:background="@drawable/tone_panel_background"
                     android:padding="8dp"
+                    android:gravity="center_horizontal"
+                    android:orientation="vertical"
                     android:visibility="gone"
                     app:layout_constraintBottom_toBottomOf="parent"
                     app:layout_constraintEnd_toEndOf="parent"
                     app:layout_constraintTop_toTopOf="parent"
                     app:layout_constraintVertical_bias="0.42">
-
-                <LinearLayout
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:gravity="center_horizontal"
-                        android:orientation="vertical">
 
                     <ImageView
                             android:id="@+id/tone_highlights_label"
@@ -270,21 +259,18 @@
                             android:textSize="12sp"
                             android:textStyle="bold"
                             tools:text="+0.50" />
-                </LinearLayout>
 
-                <ImageButton
-                        android:id="@+id/tone_highlights_reset"
-                        android:layout_width="34dp"
-                        android:layout_height="34dp"
-                        android:layout_gravity="bottom|start"
-                        android:layout_marginStart="-17dp"
-                        android:layout_marginBottom="2dp"
-                        android:background="@drawable/aux_container_background"
-                        android:contentDescription="@string/tone_slider_reset"
-                        android:src="@drawable/ic_refresh"
-                        android:visibility="invisible"
-                        app:tint="@color/cam_on_surface" />
-            </FrameLayout>
+                    <ImageButton
+                            android:id="@+id/tone_highlights_reset"
+                            android:layout_width="34dp"
+                            android:layout_height="34dp"
+                            android:layout_marginTop="2dp"
+                            android:background="?attr/selectableItemBackgroundBorderless"
+                            android:contentDescription="@string/tone_slider_reset"
+                            android:src="@drawable/ic_refresh"
+                            android:visibility="gone"
+                            app:tint="@color/cam_on_surface" />
+            </LinearLayout>
 
             <!--    Block 1.3c-->
             <!--    Centered lens pill: horizontal lens switcher whose buttons stay

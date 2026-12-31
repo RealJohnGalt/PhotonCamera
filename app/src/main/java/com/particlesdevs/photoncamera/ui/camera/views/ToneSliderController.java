@@ -2,11 +2,9 @@ package com.particlesdevs.photoncamera.ui.camera.views;
 
 import android.os.Handler;
 import android.os.Looper;
-import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
-import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -44,8 +42,8 @@ public class ToneSliderController {
     private static final float SLIDER_MAX = 1500f;
     private static final float NEAR_ZERO = 0.005f;
 
-    private final FrameLayout shadowsGroup;
-    private final FrameLayout highlightsGroup;
+    private final LinearLayout shadowsGroup;
+    private final LinearLayout highlightsGroup;
     private final Slider shadowsSlider;
     private final Slider highlightsSlider;
     private final TextView shadowsValue;
@@ -68,8 +66,8 @@ public class ToneSliderController {
                                 ImageButton shadowsReset, ImageButton highlightsReset,
                                 CaptureController captureController,
                                 BooleanSupplier stillMode) {
-        this.shadowsGroup = (FrameLayout) shadowsGroup;
-        this.highlightsGroup = (FrameLayout) highlightsGroup;
+        this.shadowsGroup = (LinearLayout) shadowsGroup;
+        this.highlightsGroup = (LinearLayout) highlightsGroup;
         this.shadowsSlider = shadowsSlider;
         this.highlightsSlider = highlightsSlider;
         this.shadowsValue = shadowsValue;
@@ -120,50 +118,25 @@ public class ToneSliderController {
         set.clear(shadowsId, ConstraintSet.END);
         set.clear(highlightsId, ConstraintSet.START);
         set.clear(highlightsId, ConstraintSet.END);
-        boolean shadowsInnerRight;
-        boolean highlightsInnerLeft;
         if (LensZoomBarController.POSITION_LEFT.equals(position)) {
             // Lens bar left: both tone groups dock right, Highlights outermost.
             set.connect(highlightsId, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END);
             set.setMargin(highlightsId, ConstraintSet.END, edgeMargin);
             set.connect(shadowsId, ConstraintSet.END, highlightsId, ConstraintSet.START);
             set.setMargin(shadowsId, ConstraintSet.END, gap);
-            shadowsInnerRight = false;
-            highlightsInnerLeft = true;
         } else if (LensZoomBarController.POSITION_CENTER.equals(position)) {
             set.connect(shadowsId, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START);
             set.setMargin(shadowsId, ConstraintSet.START, edgeMargin);
             set.connect(highlightsId, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END);
             set.setMargin(highlightsId, ConstraintSet.END, edgeMargin);
-            shadowsInnerRight = true;
-            highlightsInnerLeft = true;
         } else {
             // Lens bar right: both tone groups dock left, Shadows outermost.
             set.connect(shadowsId, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START);
             set.setMargin(shadowsId, ConstraintSet.START, edgeMargin);
             set.connect(highlightsId, ConstraintSet.START, shadowsId, ConstraintSet.END);
             set.setMargin(highlightsId, ConstraintSet.START, gap);
-            shadowsInnerRight = true;
-            highlightsInnerLeft = false;
         }
         set.applyTo((ConstraintLayout) parent);
-        setResetGravity(shadowsReset, shadowsInnerRight);
-        setResetGravity(highlightsReset, !highlightsInnerLeft);
-        // Refresh value padding for the (possibly changed) reset sides.
-        syncSlidersFromSettings();
-    }
-
-    /**
-     * The reset button overlays the panel's inner bottom corner (half
-     * outside the panel), so it adds no layout height and the value stays
-     * centred under the slider while neutral.
-     */
-    private void setResetGravity(ImageButton reset, boolean innerRight) {
-        if (!(reset.getLayoutParams() instanceof FrameLayout.LayoutParams)) return;
-        FrameLayout.LayoutParams params =
-                (FrameLayout.LayoutParams) reset.getLayoutParams();
-        params.gravity = Gravity.BOTTOM | (innerRight ? Gravity.END : Gravity.START);
-        reset.setLayoutParams(params);
     }
 
     /** Called whenever {@link #hidesOnBack()} may have changed. */
@@ -294,24 +267,10 @@ public class ToneSliderController {
     }
 
     private void updateResetVisibility(float shadowsUi, float highlightsUi) {
-        boolean shadowsResetVisible = Math.abs(shadowsUi) >= NEAR_ZERO;
-        boolean highlightsResetVisible = Math.abs(highlightsUi) >= NEAR_ZERO;
-        shadowsReset.setVisibility(shadowsResetVisible ? View.VISIBLE : View.INVISIBLE);
-        highlightsReset.setVisibility(highlightsResetVisible ? View.VISIBLE : View.INVISIBLE);
-        applyValuePadding(shadowsValue, shadowsReset, shadowsResetVisible);
-        applyValuePadding(highlightsValue, highlightsReset, highlightsResetVisible);
-    }
-
-    /** Insets the value text away from the overlaid reset button while it
-     *  is visible, so the digits stay clear of the corner button. */
-    private void applyValuePadding(TextView value, ImageButton reset, boolean resetVisible) {
-        int sidePx = resetVisible
-                ? (int) (34f * value.getResources().getDisplayMetrics().density) : 0;
-        boolean resetAtEnd = reset.getLayoutParams() instanceof FrameLayout.LayoutParams
-                && (((FrameLayout.LayoutParams) reset.getLayoutParams()).gravity
-                        & Gravity.END) != 0;
-        value.setPaddingRelative(resetAtEnd ? 0 : sidePx, value.getPaddingTop(),
-                resetAtEnd ? sidePx : 0, value.getPaddingBottom());
+        // GONE while neutral (no reserved tail under the value); the panel
+        // grows to fit the reset button below the value while non-neutral.
+        shadowsReset.setVisibility(Math.abs(shadowsUi) >= NEAR_ZERO ? View.VISIBLE : View.GONE);
+        highlightsReset.setVisibility(Math.abs(highlightsUi) >= NEAR_ZERO ? View.VISIBLE : View.GONE);
     }
 
     private static float clamp(float v) {
