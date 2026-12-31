@@ -1,5 +1,6 @@
 package com.particlesdevs.photoncamera.ui.camera.views.viewfinder;
 
+import android.animation.ValueAnimator;
 import android.graphics.Color;
 import android.graphics.Rect;
 import android.graphics.RectF;
@@ -17,6 +18,7 @@ import com.particlesdevs.photoncamera.R;
 import com.particlesdevs.photoncamera.app.PhotonCamera;
 import com.particlesdevs.photoncamera.capture.CaptureController;
 import com.particlesdevs.photoncamera.circularbarlib.api.ManualModeConsole;
+import com.particlesdevs.photoncamera.circularbarlib.util.Motion;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -163,6 +165,28 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         mView.requestRender();
     }
 
+    /** Selfie illumination amount (0..1), animated on the UI thread. */
+    private volatile float mIllum;
+    private ValueAnimator illuminationAnimator;
+
+    /** Animates the warm-white selfie illumination surround on/off. */
+    public void setIllumination(boolean on) {
+        float target = on ? 1f : 0f;
+        if (illuminationAnimator != null) illuminationAnimator.cancel();
+        if (Math.abs(mIllum - target) < 0.001f) {
+            mView.requestRender();
+            return;
+        }
+        illuminationAnimator = ValueAnimator.ofFloat(mIllum, target);
+        illuminationAnimator.setDuration(Motion.durationMedium2(mView.getContext()));
+        illuminationAnimator.setInterpolator(Motion.emphasized(mView.getContext()));
+        illuminationAnimator.addUpdateListener(animation -> {
+            mIllum = (float) animation.getAnimatedValue();
+            mView.requestRender();
+        });
+        illuminationAnimator.start();
+    }
+
     /**
      * Rounds the sharp preview's corners (when the round-edges option is on) so
      * the blurred backdrop shows through the cut corners.
@@ -251,6 +275,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private int uPanelRim;
     private int uPanelShadow;
     private int uPanelScrim;
+    private int uEdgeIllum;
     /** Clamp rect for the separable blur passes, in FBO UV space. */
     private float mBlurClampMinX;
     private float mBlurClampMinY = 1f;
@@ -1042,6 +1067,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
         GLES20.glUniform1f(uEdgeCornerRadius, mRoundCorners ? mRoundCornerRadiusPx : 0f);
         GLES20.glUniform3f(uEdgeScrimColor, mEdgeScrimR, mEdgeScrimG, mEdgeScrimB);
         GLES20.glUniform1f(uEdgeScrimAlpha, mEdgeScrimA);
+        if (uEdgeIllum >= 0) GLES20.glUniform1f(uEdgeIllum, mIllum);
         if (uEdgeHdrSurface >= 0) GLES20.glUniform1f(uEdgeHdrSurface, mHdrSurfaceActive ? 1f : 0f);
         if (uEdgePqScale >= 0) GLES20.glUniform1f(uEdgePqScale, mPqScale);
         bindQuadAttributes(mEdgeBlurProgram);
@@ -1530,6 +1556,7 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
                 uEdgeScrimAlpha = GLES20.glGetUniformLocation(mEdgeBlurProgram, "uScrimAlpha");
                 uEdgeHdrSurface = GLES20.glGetUniformLocation(mEdgeBlurProgram, "uHdrSurface");
                 uEdgePqScale = GLES20.glGetUniformLocation(mEdgeBlurProgram, "uPqScale");
+                uEdgeIllum = GLES20.glGetUniformLocation(mEdgeBlurProgram, "uIllum");
                 // Pure-black surround tint: at 100% opacity the bands are
                 // entirely black (panel glass keeps its own scrims).
                 mEdgeScrimR = 0f;

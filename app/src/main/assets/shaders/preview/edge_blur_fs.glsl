@@ -9,6 +9,8 @@ uniform vec2 uSharpSize;
 uniform float uCornerRadius;
 uniform vec3 uScrimColor;
 uniform float uScrimAlpha;
+// Selfie illumination amount (0..1): mixes the surround to warm white.
+uniform float uIllum;
 // Ultra HDR preview surface: present this SDR backdrop at SDR level in PQ.
 uniform float uHdrSurface;
 uniform float uPqScale;
@@ -62,7 +64,10 @@ void main() {
     }
     vec2 uv = clamp(samplePos / size, rectMin / size, rectMax / size);
     vec3 blurred = texture(sTexture, uv).rgb;
-    // Same 40% scrim treatment as the floating panels.
     vec3 enc = mix(blurred, uScrimColor, uScrimAlpha);
+    // Selfie illumination: warm white surround, boosted past SDR white on
+    // Ultra HDR surfaces so it actually throws light.
+    vec3 illumColor = vec3(1.0, 0.94, 0.85) * (uHdrSurface > 0.5 ? 2.4 : 1.0);
+    enc = mix(enc, illumColor, uIllum);
     Output = vec4(uHdrSurface > 0.5 ? toPq(enc) : enc, 1.0);
 }

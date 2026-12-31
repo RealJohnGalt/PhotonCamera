@@ -374,6 +374,10 @@ final class CameraUIController implements CameraUIEventsListener,
                         PreferenceKeys.setAeMeteringStd((Integer) value);
                         cameraFragment.captureController.applyAeMetering();
                         break;
+                    case SELFIE_ILLUMINATION:
+                        PreferenceKeys.setSelfieIllumination(value.equals(1));
+                        cameraFragment.applySelfieIllumination();
+                        break;
 
                 }
                 cameraFragment.cameraFragmentBinding.layoutTopbar.invalidateAll();

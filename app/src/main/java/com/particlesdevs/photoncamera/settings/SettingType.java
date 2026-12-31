@@ -13,4 +13,5 @@ public enum SettingType {
     BATTERY_SAVER,
     BRACKETING,
     AE_METERING_STD,
+    SELFIE_ILLUMINATION,
 }

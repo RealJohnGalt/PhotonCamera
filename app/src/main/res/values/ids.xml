@@ -52,6 +52,9 @@
     <item name="ae_metering_std_center_button" type="id"/>
     <item name="ae_metering_std_average_button" type="id"/>
     <item name="ae_metering_std_spot_button" type="id"/>
+    <item name="selfie_illumination_entry_layout" type="id"/>
+    <item name="selfie_illumination_off_button" type="id"/>
+    <item name="selfie_illumination_on_button" type="id"/>
     <item name="zoom_ratio_tag" type="id"/>
     <item name="zoom_hidden_tag" type="id"/>
     <item name="zoom_alpha_anim_tag" type="id"/>

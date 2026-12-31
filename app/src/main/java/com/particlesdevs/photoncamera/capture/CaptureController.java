@@ -7094,7 +7094,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         return PhotonCamera.getGravity().getCameraRotation(mSensorOrientation, isActiveCameraFrontFacing());
     }
 
-    private boolean isActiveCameraFrontFacing() {
+    public boolean isActiveCameraFrontFacing() {
         try {
             String pid = getTunablePhysicalId();
             if (pid != null && pid.equals(frontPhysicalId())) return true;

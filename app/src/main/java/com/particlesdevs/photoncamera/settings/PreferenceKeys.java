@@ -60,6 +60,7 @@ public class PreferenceKeys {
         COMMON_KEYS.add(Key.KEY_CAMERA_SOUNDS.mValue);
         COMMON_KEYS.add(Key.KEY_HAPTICS.mValue);
         COMMON_KEYS.add(Key.KEY_VIEWFINDER_OPACITY.mValue);
+        COMMON_KEYS.add(Key.KEY_VIEWFINDER_SELFIE_ILLUMINATION.mValue);
         COMMON_KEYS.add(Key.KEY_AF_MODE.mValue);
         COMMON_KEYS.add(Key.KEY_FOCUS_PEAK.mValue);
         COMMON_KEYS.add(Key.KEY_AE_MODE.mValue);
@@ -213,6 +214,7 @@ public class PreferenceKeys {
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_AUDIO_SOURCE, resources.getString(R.string.audio_source_default));
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_ALWAYS_SHOW_TONE_SLIDERS, resources.getBoolean(R.bool.pref_always_show_tone_sliders_default));
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_VIEWFINDER_OPACITY, resources.getInteger(R.integer.pref_viewfinder_opacity_default_value));
+        settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_VIEWFINDER_SELFIE_ILLUMINATION, false);
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_LENS_BAR_POSITION, resources.getString(R.string.pref_lens_bar_position_default));
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_RAWVIDEO_DOWNSCALE_4X, false);
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_RAWVIDEO_CROP_169, true);
@@ -547,6 +549,17 @@ public class PreferenceKeys {
     public static void setViewfinderOpacity(int value) {
         preferenceKeys.settingsManager.set(SCOPE_GLOBAL, Key.KEY_VIEWFINDER_OPACITY,
                 Math.max(0, Math.min(100, value)));
+    }
+
+    /** Selfie illumination: warm-white viewfinder surround on the front camera. */
+    public static boolean isSelfieIlluminationOn() {
+        return preferenceKeys.settingsManager.getBoolean(
+                SCOPE_GLOBAL, Key.KEY_VIEWFINDER_SELFIE_ILLUMINATION);
+    }
+
+    public static void setSelfieIllumination(boolean value) {
+        preferenceKeys.settingsManager.set(
+                SCOPE_GLOBAL, Key.KEY_VIEWFINDER_SELFIE_ILLUMINATION, value);
     }
 
     public static int getGridValue() {
@@ -1302,6 +1315,7 @@ public class PreferenceKeys {
         KEY_THEME(R.string.pref_theme_key),
         KEY_THEME_ACCENT(R.string.pref_theme_accent_key),
         KEY_VIEWFINDER_OPACITY(R.string.pref_viewfinder_opacity_key),
+        KEY_VIEWFINDER_SELFIE_ILLUMINATION(R.string.pref_viewfinder_selfie_illumination_key),
         KEY_HIDE_GALLERY_ICON(R.string.pref_hide_gallery_icon_key),
         KEY_VF_RENDER_SCALE(R.string.pref_vf_render_scale_key),
         KEY_HIDE_MODES(R.string.pref_hide_modes_key),

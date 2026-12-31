@@ -55,6 +55,7 @@ import android.util.Rational;
 import android.util.Size;
 import android.util.SizeF;
 import android.view.LayoutInflater;
+import android.view.WindowManager;
 import android.view.View;
 import android.animation.LayoutTransition;
 import android.animation.ValueAnimator;
@@ -658,6 +659,27 @@ public class CameraFragment extends Fragment {
     }
 
     /**
+     * Drives the selfie illumination surround from the persisted toggle and
+     * the active facing: animates on for the front camera when enabled,
+     * off otherwise (mode switches within the front camera keep it on).
+     */
+    public void applySelfieIllumination() {
+        if (textureView == null || captureController == null) return;
+        boolean on = PreferenceKeys.isSelfieIlluminationOn()
+                && captureController.isActiveCameraFrontFacing();
+        textureView.setIllumination(on);
+        // The surround alone doesn't throw much light; also drive the
+        // display itself to full brightness while illumination is on.
+        if (getActivity() != null) {
+            WindowManager.LayoutParams attrs = getActivity().getWindow().getAttributes();
+            attrs.screenBrightness = on
+                    ? WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_FULL
+                    : WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
+            getActivity().getWindow().setAttributes(attrs);
+        }
+    }
+
+    /**
      * Rebuilds the settings-bar entries from the current mode's preferences.
      * This is the whole of a deferred flush: re-running the full mode refresh
      * here (which re-selects the mode picker) jumped the picker back under the
@@ -666,6 +688,15 @@ public class CameraFragment extends Fragment {
     private void rebuildSettingsBarEntries() {
         settingsBarEntryProvider.updateAllEntries();
         settingsBarEntryProvider.addEntries(cameraFragmentBinding.settingsBar);
+        // Selfie illumination exists only on the front camera; this is the
+        // shared path for mode switches and facing switches (characteristics
+        // updates rebuild entries directly, bypassing updateSettingsBar).
+        boolean frontFacing = captureController != null
+                && captureController.isActiveCameraFrontFacing();
+        cameraFragmentBinding.settingsBar.setChildVisibility(
+                R.id.selfie_illumination_entry_layout,
+                frontFacing ? View.VISIBLE : View.GONE);
+        applySelfieIllumination();
     }
 
     /**
@@ -814,6 +845,11 @@ public class CameraFragment extends Fragment {
 
     @Override
     public void onPause() {
+        if (getActivity() != null) {
+            WindowManager.LayoutParams attrs = getActivity().getWindow().getAttributes();
+            attrs.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
+            getActivity().getWindow().setAttributes(attrs);
+        }
         LocationProvider locationProvider = PhotonCamera.getLocationProvider();
         if (locationProvider != null) {
             locationProvider.stop();

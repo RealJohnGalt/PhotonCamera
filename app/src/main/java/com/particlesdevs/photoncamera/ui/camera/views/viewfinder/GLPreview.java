@@ -729,6 +729,13 @@ public class GLPreview extends GLSurfaceView {
         }
     }
 
+    /** Animates the warm-white selfie illumination surround on/off. */
+    public void setIllumination(boolean on) {
+        if (mRenderer != null) {
+            mRenderer.setIllumination(on);
+        }
+    }
+
     /**
      * Rounds the sharp preview's corners so the blurred backdrop shows through
      * the cut corners (the round-edges option).

@@ -48,12 +48,14 @@ public class SettingsBarEntryProvider extends ViewModel {
     private final SettingsBarEntryModel batterySaverEntry = SettingsBarEntryModel.newEntry(R.id.batterysaver_entry_layout, R.string.energy_saving, SettingType.BATTERY_SAVER);
     private final SettingsBarEntryModel bracketingEntry = SettingsBarEntryModel.newEntry(R.id.bracketing_entry_layout, R.string.exposure_bracketing, SettingType.BRACKETING);
     private final SettingsBarEntryModel aeMeteringStdEntry = SettingsBarEntryModel.newEntry(R.id.ae_metering_std_entry_layout, R.string.ae_metering_std, SettingType.AE_METERING_STD);
+    private final SettingsBarEntryModel selfieIlluminationEntry = SettingsBarEntryModel.newEntry(R.id.selfie_illumination_entry_layout, R.string.selfie_illumination, SettingType.SELFIE_ILLUMINATION);
     private final List<SettingsBarEntryModel> allEntries = new ArrayList<>(8);
     /** Which label set the Save buttons were last built with (JPEG vs HEIC). */
     private boolean saveLabelsHeic = false;
 
     public SettingsBarEntryProvider() {
 //        allEntries.add(hdrxEntry);
+        allEntries.add(selfieIlluminationEntry);
         allEntries.add(flashEntry);
         allEntries.add(timerEntry);
         allEntries.add(saveRawEntry);
@@ -80,6 +82,7 @@ public class SettingsBarEntryProvider extends ViewModel {
         createBatterySaverEntry();
         if (PreferenceKeys.BRACKETING_AVAILABLE) createBracketingEntry();
         createAeMeteringStdEntry();
+        createSelfieIlluminationEntry();
         updateAllEntries();
     }
 
@@ -103,6 +106,7 @@ public class SettingsBarEntryProvider extends ViewModel {
         updateEntry(batterySaverEntry, PreferenceKeys.isBatterySaverOn());
         if (PreferenceKeys.BRACKETING_AVAILABLE) updateEntry(bracketingEntry, PreferenceKeys.getBracketingMode());
         updateEntry(aeMeteringStdEntry, PreferenceKeys.getAeMeteringStd());
+        updateEntry(selfieIlluminationEntry, PreferenceKeys.isSelfieIlluminationOn());
     }
 
     public void addObserver(Observer<TopBarSettingsData<?, ?>> observer) {
@@ -139,6 +143,13 @@ public class SettingsBarEntryProvider extends ViewModel {
         eisEntry.addSettingsBarButtonModels(
                 SettingsBarButtonModel.newButtonModel(R.id.eis_off_button, R.drawable.ic_eis_off, R.string.off, 0, eisEntry),
                 SettingsBarButtonModel.newButtonModel(R.id.eis_on_button, R.drawable.ic_eis_on, R.string.on, 1, eisEntry)
+        );
+    }
+
+    private void createSelfieIlluminationEntry() {
+        selfieIlluminationEntry.addSettingsBarButtonModels(
+                SettingsBarButtonModel.newButtonModel(R.id.selfie_illumination_off_button, R.drawable.ic_selfie_face, R.string.off, 0, selfieIlluminationEntry),
+                SettingsBarButtonModel.newButtonModel(R.id.selfie_illumination_on_button, R.drawable.ic_selfie_face, R.string.on, 1, selfieIlluminationEntry)
         );
     }
 
