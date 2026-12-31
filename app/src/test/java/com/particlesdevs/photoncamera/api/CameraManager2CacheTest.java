@@ -4,7 +4,9 @@ import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
 import android.util.SizeF;
 
+import com.particlesdevs.photoncamera.BuildConfig;
 import com.particlesdevs.photoncamera.app.PhotonCamera;
+import com.particlesdevs.photoncamera.pro.SensorSpecifics;
 import com.particlesdevs.photoncamera.pro.Specific;
 import com.particlesdevs.photoncamera.settings.PreferenceKeys.Key;
 import com.particlesdevs.photoncamera.settings.SettingsManager;
@@ -55,6 +57,7 @@ public class CameraManager2CacheTest {
         writes.verify(settings).set(scope, Key.ALL_CAMERA_IDS_KEY, Set.of("1"));
         writes.verify(settings).set(eq(scope), eq(Key.ALL_CAMERA_LENS_KEY), anySet());
         writes.verify(settings).set(scope, Key.CAMERA_CACHE_VERSION_KEY, CameraManager2.CAMERA_CACHE_VERSION);
+        writes.verify(settings).set(scope, SensorSpecifics.CONFIG_BUILD, String.valueOf(BuildConfig.VERSION_CODE));
     }
 
     @Test public void differentVersionRescansAndDoesNotStampFailedDiscovery() throws Exception {

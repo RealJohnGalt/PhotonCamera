@@ -4,6 +4,7 @@ import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
 import android.os.Build;
 
+import com.particlesdevs.photoncamera.BuildConfig;
 import com.particlesdevs.photoncamera.util.Log;
 
 import com.google.gson.Gson;
@@ -333,6 +334,7 @@ public final class CameraManager2 {
         mSettingsManager.set(_CAMERAS, ALL_CAMERA_LENS_KEY, lensJson);
         // Publish the version last so an interrupted upgrade is retried.
         mSettingsManager.set(_CAMERAS, CAMERA_CACHE_VERSION_KEY, CAMERA_CACHE_VERSION);
+        mSettingsManager.set(_CAMERAS, SensorSpecifics.CONFIG_BUILD, String.valueOf(BuildConfig.VERSION_CODE));
     }
 
     //Getters===========================================================================================================
