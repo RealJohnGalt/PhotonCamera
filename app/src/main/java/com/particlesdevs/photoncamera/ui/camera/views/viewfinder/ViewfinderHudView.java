@@ -397,6 +397,34 @@ public class ViewfinderHudView extends View {
         scopeBox[7] = h;
     }
 
+    /**
+     * Current scope box (histogram/waveform slot) in view-local coordinates
+     * as {centerX, centerY, halfW, halfH, angleDegrees}, or null when no
+     * scope is drawn. Lets the fragment place a frosted backdrop behind it.
+     */
+    public float[] getScopeBoxSpec() {
+        final float widthDp;
+        final float heightDp;
+        if (mHudMode == 2 && mHistColorsMap != null && mHistColorsMap.length >= 3) {
+            widthDp = HISTOGRAM_WIDTH_DP;
+            heightDp = HISTOGRAM_HEIGHT_DP;
+        } else if (mHudMode == 4 && mWaveBitmap != null) {
+            widthDp = WAVEFORM_WIDTH_DP;
+            heightDp = WAVEFORM_HEIGHT_DP;
+        } else {
+            return null;
+        }
+        if (getWidth() <= 0 || getHeight() <= 0) return null;
+        float marginSide = 14f * mDensity;
+        float marginTop = 12f * mDensity;
+        float w = widthDp * mDensity;
+        float h = heightDp * mDensity;
+        boolean isLandscape = (mTargetOrientation == 90 || mTargetOrientation == 270);
+        float pivotX = getWidth() - marginSide - (isLandscape ? (h / 2f) : (w / 2f));
+        float pivotY = marginTop + (isLandscape ? (w / 2f) : (h / 2f));
+        return new float[]{pivotX, pivotY, w / 2f, h / 2f, mAnimatedOrientation};
+    }
+
     @Override
     protected void onDetachedFromWindow() {
         if (mRotationAnimator != null) {

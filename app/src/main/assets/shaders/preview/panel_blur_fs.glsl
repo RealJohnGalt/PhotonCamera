@@ -110,8 +110,18 @@ void main() {
     vec2 uv = clamp(gl_FragCoord.xy / uViewSize, uSampleMin, uSampleMax);
     vec3 enc = texture(sTexture, uv).rgb;
     vec3 col = uHdrSurface > 0.5 ? toPq(enc) : enc;
-    // Rim light: a soft inner-edge highlight so frosted panels read as glass.
-    float rim = (1.0 - smoothstep(0.0, 3.5, abs(dist))) * mask;
-    col = mix(col, vec3(1.0), rim * 0.16);
+    // Frosted-glass bloom: a touch of saturation in the backdrop.
+    float luma = dot(col, vec3(0.299, 0.587, 0.114));
+    col = mix(vec3(luma), col, 1.06);
+    // Gradient scrim: darken slightly toward the rim for inset depth.
+    float inner = smoothstep(0.0, 22.0, -dist);
+    col *= mix(0.92, 1.0, inner);
+    // Rim light: soft inner-edge highlight, stronger toward the top edge.
+    float rimTop = smoothstep(uHalfSize.y * 0.35, max(uHalfSize.y, 0.001), lp.y);
+    float rim = (1.0 - smoothstep(0.0, 3.5, abs(dist))) * mask * mix(0.45, 1.0, rimTop);
+    col = mix(col, vec3(1.0), rim * 0.12);
+    // Blue-noise style dither against gradient banding in the blur.
+    float dither = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+    col += (dither - 0.5) / 255.0 * mask;
     Output = vec4(col, mask * uAlpha);
 }

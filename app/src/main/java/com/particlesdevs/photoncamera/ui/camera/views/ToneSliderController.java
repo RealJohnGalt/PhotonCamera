@@ -205,6 +205,10 @@ public class ToneSliderController {
 
     public void hide(boolean animate, boolean force) {
         if (alwaysShow && !force && stillMode.getAsBoolean()) return;
+        // Already hidden/hiding: repeated calls (frequent model observers)
+        // must not restart the fade, or the end action never runs and the
+        // groups stay alpha-visible forever.
+        if (!shown) return;
         handler.removeCallbacks(hideRunnable);
         shown = false;
         hideGroup(shadowsGroup, animate);

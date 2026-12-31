@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <dimen name="topbar_padding">0dp</dimen>
+    <dimen name="topbar_padding">10dp</dimen>
     <dimen name="viewfinder_top_padding">0dp</dimen>
     <dimen name="gallery_button_size">60dp</dimen>
     <!-- Match ic_gallery_ring: outer diameter 98% of the button, stroke 4%. -->

@@ -18,6 +18,7 @@
     <color name="cam_error">#FFFFB4AB</color>
     <!-- Shared 40% scrim for all camera panel glass surfaces. -->
     <color name="cam_panel_scrim">#66121417</color>
+    <color name="cam_panel_scrim_light">#4D121417</color>
 
     <color name="panel_transparency">@color/cam_surface_container_high</color>
     <color name="white">#FFFFFF</color>

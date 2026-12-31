@@ -977,20 +977,27 @@ public class CameraFragment extends Fragment {
             addPillBlurSpec(cameraFragmentBinding.zoomSliderContainer);
             addPillBlurSpec(cameraFragmentBinding.zoomIndicator);
             addPillBlurSpec(cameraFragmentBinding.zoomLockPill);
-            addPillBlurSpec(cameraFragmentBinding.toneShadowsLabel);
-            addPillBlurSpec(cameraFragmentBinding.toneShadowsCapsule);
-            addPillBlurSpec(cameraFragmentBinding.toneShadowsValue);
-            addPillBlurSpec(cameraFragmentBinding.toneShadowsReset);
-            addPillBlurSpec(cameraFragmentBinding.toneHighlightsLabel);
-            addPillBlurSpec(cameraFragmentBinding.toneHighlightsCapsule);
-            addPillBlurSpec(cameraFragmentBinding.toneHighlightsValue);
-            addPillBlurSpec(cameraFragmentBinding.toneHighlightsReset);
-            addPillBlurSpec(cameraFragmentBinding.layoutTopbar.countdownTimerButton);
-            addPillBlurSpec(cameraFragmentBinding.layoutTopbar.quadResToggleButton);
-            addPillBlurSpec(cameraFragmentBinding.layoutTopbar.fpsToggleButton);
-            addPillBlurSpec(cameraFragmentBinding.layoutTopbar.gridToggleButton);
-            addPillBlurSpec(cameraFragmentBinding.layoutTopbar.flashButton);
-            addPillBlurSpec(cameraFragmentBinding.layoutTopbar.settingsButton);
+            if (toneSliderController != null && toneSliderController.isShown()) {
+                addPillBlurSpec(cameraFragmentBinding.toneShadowsLabel);
+                addPillBlurSpec(cameraFragmentBinding.toneShadowsCapsule);
+                addPillBlurSpec(cameraFragmentBinding.toneShadowsValue);
+                addPillBlurSpec(cameraFragmentBinding.toneShadowsReset);
+                addPillBlurSpec(cameraFragmentBinding.toneHighlightsLabel);
+                addPillBlurSpec(cameraFragmentBinding.toneHighlightsCapsule);
+                addPillBlurSpec(cameraFragmentBinding.toneHighlightsValue);
+                addPillBlurSpec(cameraFragmentBinding.toneHighlightsReset);
+            }
+            // Top-bar discs hide with the buttons while the quick-settings
+            // panel is open (their glyphs are covered then; stale discs
+            // would float over the panel scrim).
+            if (cameraFragmentBinding.settingsBar.getVisibility() != View.VISIBLE) {
+                addPillBlurSpec(cameraFragmentBinding.layoutTopbar.countdownTimerButton);
+                addPillBlurSpec(cameraFragmentBinding.layoutTopbar.quadResToggleButton);
+                addPillBlurSpec(cameraFragmentBinding.layoutTopbar.fpsToggleButton);
+                addPillBlurSpec(cameraFragmentBinding.layoutTopbar.gridToggleButton);
+                addPillBlurSpec(cameraFragmentBinding.layoutTopbar.flashButton);
+                addPillBlurSpec(cameraFragmentBinding.layoutTopbar.settingsButton);
+            }
             // The manual hierarchy carries its own alpha/transform on the root
             // (show/hide slides it down and fades it out, leaving children's
             // visibility untouched), so the region gates on the root too. One
@@ -1000,9 +1007,11 @@ public class CameraFragment extends Fragment {
                 float manualAlpha = manualPanelRoot.getAlpha();
                 addPaletteBlurSpec(manualPanelBar, manualAlpha);
             }
+            addPillBlurSpec(cameraFragmentBinding.layoutBottombar.bottomButtons.cameraSwitchContainer);
+            addPillBlurSpec(cameraFragmentBinding.openCloseManual);
+            addScopeBlurSpec();
             // Scan result card: frosted region matching its 28dp corners.
-            addRoundedBlurSpec(cameraFragmentBinding.scanCard,
-                    28f * getResources().getDisplayMetrics().density,
+            addRoundedBlurSpec(cameraFragmentBinding.scanCard, camPanelCornerPx,
                     cameraFragmentBinding.scanCard.getAlpha());
         }
         boolean settingsScrim = textureView.isAvailable()
@@ -1243,6 +1252,24 @@ public class CameraFragment extends Fragment {
                 camPanelBlurPx, alpha,
                 pillTopPx * scaleY, domeHeightPx * scaleY,
                 shoulderRadiusPx * Math.min(scaleX, scaleY)));
+    }
+
+    /** Frosted backdrop behind the HUD histogram/waveform scope box. */
+    private void addScopeBlurSpec() {
+        if (mViewfinderHudView == null) return;
+        float[] sb = mViewfinderHudView.getScopeBoxSpec();
+        if (sb == null || sb[2] <= 0 || sb[3] <= 0) return;
+        int[] hudLocation = new int[2];
+        int[] previewLocation = new int[2];
+        mViewfinderHudView.getLocationOnScreen(hudLocation);
+        textureView.getLocationOnScreen(previewLocation);
+        float bleed = 2.5f * getResources().getDisplayMetrics().density;
+        scratchBlurSpecs.add(new MainRenderer.PanelBlurSpec(true,
+                hudLocation[0] + sb[0] - previewLocation[0],
+                hudLocation[1] + sb[1] - previewLocation[1],
+                sb[2] + bleed, sb[3] + bleed, sb[4],
+                6f * getResources().getDisplayMetrics().density,
+                camPanelBlurPx, 1f));
     }
 
     private static boolean sameBlurSpecs(List<MainRenderer.PanelBlurSpec> a,
