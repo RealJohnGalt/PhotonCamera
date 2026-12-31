@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Collapsed always-show tone circle: frosted disc behind the icon. The
+     GL pill spec draws the live frost over this fallback scrim. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+       android:shape="oval">
+    <solid android:color="@color/cam_panel_scrim_light" />
+</shape>

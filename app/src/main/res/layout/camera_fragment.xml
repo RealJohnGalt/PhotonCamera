@@ -120,6 +120,21 @@
                     still modes. Shadows drag-up lifts (UI value is inverted into
                     parameter space by the controller); Highlights drag-up
                     brightens. Both reset to neutral on every camera open. -->
+            <ImageView
+                    android:id="@+id/tone_shadows_circle"
+                    android:layout_width="44dp"
+                    android:layout_height="44dp"
+                    android:layout_marginStart="10dp"
+                    android:background="@drawable/tone_circle_background"
+                    android:contentDescription="@string/shadows"
+                    android:padding="10dp"
+                    android:src="@drawable/ic_tone_moon"
+                    android:visibility="gone"
+                    app:layout_constraintBottom_toBottomOf="parent"
+                    app:layout_constraintStart_toStartOf="parent"
+                    app:layout_constraintTop_toTopOf="parent"
+                    app:layout_constraintVertical_bias="0.42" />
+
             <LinearLayout
                     android:id="@+id/tone_shadows_group"
                     android:layout_width="wrap_content"
@@ -195,6 +210,21 @@
                             android:visibility="gone"
                             app:tint="@color/cam_on_surface" />
             </LinearLayout>
+
+            <ImageView
+                    android:id="@+id/tone_highlights_circle"
+                    android:layout_width="44dp"
+                    android:layout_height="44dp"
+                    android:layout_marginEnd="10dp"
+                    android:background="@drawable/tone_circle_background"
+                    android:contentDescription="@string/highlights"
+                    android:padding="10dp"
+                    android:src="@drawable/ic_tone_sun"
+                    android:visibility="gone"
+                    app:layout_constraintBottom_toBottomOf="parent"
+                    app:layout_constraintEnd_toEndOf="parent"
+                    app:layout_constraintTop_toTopOf="parent"
+                    app:layout_constraintVertical_bias="0.42" />
 
             <LinearLayout
                     android:id="@+id/tone_highlights_group"

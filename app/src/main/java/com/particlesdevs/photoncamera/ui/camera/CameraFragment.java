@@ -423,6 +423,8 @@ public class CameraFragment extends Fragment {
         toneSliderController = new ToneSliderController(
                 cameraFragmentBinding.toneShadowsGroup,
                 cameraFragmentBinding.toneHighlightsGroup,
+                cameraFragmentBinding.toneShadowsCircle,
+                cameraFragmentBinding.toneHighlightsCircle,
                 cameraFragmentBinding.toneShadowsSlider,
                 cameraFragmentBinding.toneHighlightsSlider,
                 cameraFragmentBinding.toneShadowsValue,
@@ -1022,6 +1024,9 @@ public class CameraFragment extends Fragment {
                         camPanelCornerPx, cameraFragmentBinding.toneShadowsGroup.getAlpha());
                 addRoundedBlurSpec(cameraFragmentBinding.toneHighlightsGroup,
                         camPanelCornerPx, cameraFragmentBinding.toneHighlightsGroup.getAlpha());
+            } else if (toneSliderController != null && toneSliderController.isCirclesShown()) {
+                addPillBlurSpec(cameraFragmentBinding.toneShadowsCircle);
+                addPillBlurSpec(cameraFragmentBinding.toneHighlightsCircle);
             }
             // Top-bar buttons intentionally stay bare glyphs (no frosted
             // discs): their row sits in the black band above the frame.

@@ -44,6 +44,8 @@ public class ToneSliderController {
 
     private final LinearLayout shadowsGroup;
     private final LinearLayout highlightsGroup;
+    private final android.widget.ImageView shadowsCircle;
+    private final android.widget.ImageView highlightsCircle;
     private final Slider shadowsSlider;
     private final Slider highlightsSlider;
     private final TextView shadowsValue;
@@ -61,6 +63,8 @@ public class ToneSliderController {
     private boolean applyingFromCode;
 
     public ToneSliderController(View shadowsGroup, View highlightsGroup,
+                                android.widget.ImageView shadowsCircle,
+                                android.widget.ImageView highlightsCircle,
                                 Slider shadowsSlider, Slider highlightsSlider,
                                 TextView shadowsValue, TextView highlightsValue,
                                 ImageButton shadowsReset, ImageButton highlightsReset,
@@ -68,6 +72,8 @@ public class ToneSliderController {
                                 BooleanSupplier stillMode) {
         this.shadowsGroup = (LinearLayout) shadowsGroup;
         this.highlightsGroup = (LinearLayout) highlightsGroup;
+        this.shadowsCircle = shadowsCircle;
+        this.highlightsCircle = highlightsCircle;
         this.shadowsSlider = shadowsSlider;
         this.highlightsSlider = highlightsSlider;
         this.shadowsValue = shadowsValue;
@@ -101,6 +107,8 @@ public class ToneSliderController {
         highlightsSlider.addOnSliderTouchListener(touchListener);
         shadowsReset.setOnClickListener(v -> resetSlider(shadowsSlider));
         highlightsReset.setOnClickListener(v -> resetSlider(highlightsSlider));
+        shadowsCircle.setOnTouchListener(new CircleTouchHandler(shadowsSlider));
+        highlightsCircle.setOnTouchListener(new CircleTouchHandler(highlightsSlider));
         syncSlidersFromSettings();
     }
 
@@ -118,23 +126,41 @@ public class ToneSliderController {
         set.clear(shadowsId, ConstraintSet.END);
         set.clear(highlightsId, ConstraintSet.START);
         set.clear(highlightsId, ConstraintSet.END);
+        int shadowsCircleId = shadowsCircle.getId();
+        int highlightsCircleId = highlightsCircle.getId();
+        set.clear(shadowsCircleId, ConstraintSet.START);
+        set.clear(shadowsCircleId, ConstraintSet.END);
+        set.clear(highlightsCircleId, ConstraintSet.START);
+        set.clear(highlightsCircleId, ConstraintSet.END);
         if (LensZoomBarController.POSITION_LEFT.equals(position)) {
             // Lens bar left: both tone groups dock right, Highlights outermost.
             set.connect(highlightsId, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END);
             set.setMargin(highlightsId, ConstraintSet.END, edgeMargin);
             set.connect(shadowsId, ConstraintSet.END, highlightsId, ConstraintSet.START);
             set.setMargin(shadowsId, ConstraintSet.END, gap);
+            set.connect(highlightsCircleId, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END);
+            set.setMargin(highlightsCircleId, ConstraintSet.END, edgeMargin);
+            set.connect(shadowsCircleId, ConstraintSet.END, highlightsCircleId, ConstraintSet.START);
+            set.setMargin(shadowsCircleId, ConstraintSet.END, gap);
         } else if (LensZoomBarController.POSITION_CENTER.equals(position)) {
             set.connect(shadowsId, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START);
             set.setMargin(shadowsId, ConstraintSet.START, edgeMargin);
             set.connect(highlightsId, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END);
             set.setMargin(highlightsId, ConstraintSet.END, edgeMargin);
+            set.connect(shadowsCircleId, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START);
+            set.setMargin(shadowsCircleId, ConstraintSet.START, edgeMargin);
+            set.connect(highlightsCircleId, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END);
+            set.setMargin(highlightsCircleId, ConstraintSet.END, edgeMargin);
         } else {
             // Lens bar right: both tone groups dock left, Shadows outermost.
             set.connect(shadowsId, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START);
             set.setMargin(shadowsId, ConstraintSet.START, edgeMargin);
             set.connect(highlightsId, ConstraintSet.START, shadowsId, ConstraintSet.END);
             set.setMargin(highlightsId, ConstraintSet.START, gap);
+            set.connect(shadowsCircleId, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START);
+            set.setMargin(shadowsCircleId, ConstraintSet.START, edgeMargin);
+            set.connect(highlightsCircleId, ConstraintSet.START, shadowsCircleId, ConstraintSet.END);
+            set.setMargin(highlightsCircleId, ConstraintSet.START, gap);
         }
         set.applyTo((ConstraintLayout) parent);
     }
@@ -149,20 +175,22 @@ public class ToneSliderController {
         onShownChanged.run();
     }
 
-    /** Persistent-panel preference (still modes only). */
+    /** Persistent-panel preference (still modes only). While enabled the
+     *  idle state is the compact icon circles; panels morph out on use. */
     public void setAlwaysShow(boolean enabled, boolean animate) {
         alwaysShow = enabled;
         onShownChanged.run();
         if (enabled) {
-            show();
+            showCircles();
         } else {
-            scheduleHide();
+            hideCircles();
+            if (shown) scheduleHide();
         }
     }
 
-    /** Re-shows the persistent panel after a transient hide (panels closed). */
+    /** Re-shows the persistent circles after a transient hide (panels closed). */
     public void refreshAlwaysShow() {
-        if (alwaysShow && !shown) show();
+        if (alwaysShow && !shown) showCircles();
     }
 
     /** Shows the panel (still modes only) and restarts the auto-hide timer. */
@@ -174,6 +202,11 @@ public class ToneSliderController {
     public void showAt(float tapX, float tapY) {
         if (!stillMode.getAsBoolean()) return;
         syncSlidersFromSettings();
+        if (alwaysShow && isCirclesShown()) {
+            expandPanelsFromCircles();
+            scheduleCollapseToCircle(AUTO_HIDE_DELAY_MS);
+            return;
+        }
         setShown(true);
         showGroup(shadowsGroup, tapX, tapY);
         showGroup(highlightsGroup, tapX, tapY);
@@ -198,15 +231,235 @@ public class ToneSliderController {
     }
 
     public void hide(boolean animate, boolean force) {
-        if (alwaysShow && !force && stillMode.getAsBoolean()) return;
+        if (alwaysShow && !force && stillMode.getAsBoolean()) {
+            collapseToCircles(animate);
+            return;
+        }
         // Already hidden/hiding: repeated calls (frequent model observers)
         // must not restart the fade, or the end action never runs and the
         // groups stay alpha-visible forever.
-        if (!shown) return;
         handler.removeCallbacks(hideRunnable);
+        handler.removeCallbacks(collapseToCircleRunnable);
+        hideCircles();
+        if (!shown) return;
         setShown(false);
         hideGroup(shadowsGroup, animate);
         hideGroup(highlightsGroup, animate);
+    }
+
+    private final Runnable collapseToCircleRunnable = () -> collapseToCircles(true);
+    private android.animation.ValueAnimator panelMorphAnimator;
+
+    public boolean isCirclesShown() {
+        return shadowsCircle.getVisibility() == View.VISIBLE
+                || highlightsCircle.getVisibility() == View.VISIBLE;
+    }
+
+    private void showCircles() {
+        if (!alwaysShow || !stillMode.getAsBoolean()) return;
+        for (android.widget.ImageView circle
+                : new android.widget.ImageView[]{shadowsCircle, highlightsCircle}) {
+            circle.animate().cancel();
+            circle.setVisibility(View.VISIBLE);
+            circle.setAlpha(0f);
+            circle.setScaleX(0.8f);
+            circle.setScaleY(0.8f);
+            circle.animate().alpha(1f).scaleX(1f).scaleY(1f)
+                    .setDuration(Motion.durationShort3(circle.getContext()))
+                    .setInterpolator(Motion.emphasized(circle.getContext())).start();
+        }
+    }
+
+    private void hideCircles() {
+        for (android.widget.ImageView circle
+                : new android.widget.ImageView[]{shadowsCircle, highlightsCircle}) {
+            circle.animate().cancel();
+            circle.setAlpha(1f);
+            circle.setScaleX(1f);
+            circle.setScaleY(1f);
+            circle.setVisibility(View.GONE);
+        }
+    }
+
+    private void scheduleCollapseToCircle(long delayMs) {
+        handler.removeCallbacks(collapseToCircleRunnable);
+        handler.postDelayed(collapseToCircleRunnable, delayMs);
+    }
+
+    private void expandPanelsFromCircles() {
+        syncSlidersFromSettings();
+        setShown(true);
+        morphPanels(true, true);
+    }
+
+    private void collapseToCircles(boolean animate) {
+        if (!shown) return;
+        handler.removeCallbacks(collapseToCircleRunnable);
+        setShown(false);
+        morphPanels(false, animate);
+    }
+
+    /**
+     * Morphs both panels between the 44dp circles and their full size.
+     * Panels are bias-centred, so growing/shrinking their layout size keeps
+     * the centre (the circle position) fixed; circles crossfade opposite.
+     */
+    private void morphPanels(boolean expand, boolean animate) {
+        if (panelMorphAnimator != null) panelMorphAnimator.cancel();
+        LinearLayout[] groups = {shadowsGroup, highlightsGroup};
+        android.widget.ImageView[] circles = {shadowsCircle, highlightsCircle};
+        float density = shadowsGroup.getResources().getDisplayMetrics().density;
+        int circlePx = (int) (44f * density);
+        int targetW = 0;
+        int targetH = 0;
+        for (LinearLayout group : groups) {
+            int wSpec = View.MeasureSpec.makeMeasureSpec(
+                    (int) (68f * density), View.MeasureSpec.EXACTLY);
+            int hSpec = View.MeasureSpec.makeMeasureSpec(100000, View.MeasureSpec.AT_MOST);
+            group.measure(wSpec, hSpec);
+            targetW = Math.max(targetW, group.getMeasuredWidth());
+            targetH = Math.max(targetH, group.getMeasuredHeight());
+        }
+        for (int i = 0; i < groups.length; i++) {
+            groups[i].animate().cancel();
+            groups[i].setAlpha(1f);
+            groups[i].setScaleX(1f);
+            groups[i].setScaleY(1f);
+            if (expand) groups[i].setVisibility(View.VISIBLE);
+        }
+        if (!animate) {
+            for (int i = 0; i < groups.length; i++) {
+                restoreWrapSize(groups[i]);
+                if (expand) {
+                    circles[i].setVisibility(View.GONE);
+                } else {
+                    groups[i].setVisibility(View.GONE);
+                    circles[i].setAlpha(1f);
+                    circles[i].setScaleX(1f);
+                    circles[i].setScaleY(1f);
+                    circles[i].setVisibility(View.VISIBLE);
+                }
+            }
+            return;
+        }
+        int startW = expand ? circlePx : targetW;
+        int startH = expand ? circlePx : targetH;
+        if (!expand && groups[0].getWidth() > 0) {
+            startW = groups[0].getWidth();
+            startH = groups[0].getHeight();
+        }
+        for (android.widget.ImageView circle : circles) {
+            circle.animate().cancel();
+            circle.setVisibility(View.VISIBLE);
+            circle.setAlpha(expand ? 1f : 0f);
+        }
+        final int animStartW = startW;
+        final int animStartH = startH;
+        final int animTargetW = targetW;
+        final int animTargetH = targetH;
+        panelMorphAnimator = android.animation.ValueAnimator.ofFloat(0f, 1f);
+        panelMorphAnimator.setDuration(Motion.durationShort3(shadowsGroup.getContext()));
+        panelMorphAnimator.setInterpolator(expand
+                ? Motion.emphasized(shadowsGroup.getContext())
+                : Motion.emphasizedDecelerate(shadowsGroup.getContext()));
+        panelMorphAnimator.addUpdateListener(animation -> {
+            float fraction = (float) animation.getAnimatedValue();
+            int w = Math.round(animStartW + (animTargetW - animStartW) * fraction);
+            int h = Math.round(animStartH + (animTargetH - animStartH) * fraction);
+            for (int i = 0; i < groups.length; i++) {
+                ViewGroup.LayoutParams p = groups[i].getLayoutParams();
+                p.width = w;
+                p.height = h;
+                groups[i].setLayoutParams(p);
+                circles[i].setAlpha(expand ? 1f - fraction : fraction);
+            }
+        });
+        panelMorphAnimator.addListener(new android.animation.AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(android.animation.Animator animation) {
+                for (int i = 0; i < groups.length; i++) {
+                    restoreWrapSize(groups[i]);
+                    circles[i].setAlpha(1f);
+                    if (expand) {
+                        circles[i].setVisibility(View.GONE);
+                    } else {
+                        groups[i].setVisibility(View.GONE);
+                    }
+                }
+            }
+        });
+        panelMorphAnimator.start();
+    }
+
+    private void restoreWrapSize(View group) {
+        ViewGroup.LayoutParams p = group.getLayoutParams();
+        p.width = ViewGroup.LayoutParams.WRAP_CONTENT;
+        p.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+        group.setLayoutParams(p);
+    }
+
+    /** Touch on a collapsed circle: tap expands, vertical drag scrubs. */
+    private final class CircleTouchHandler implements View.OnTouchListener {
+        private final Slider slider;
+        private float downY;
+        private float anchorFraction;
+        private boolean morphing;
+
+        CircleTouchHandler(Slider slider) {
+            this.slider = slider;
+        }
+
+        @Override
+        public boolean onTouch(View view, android.view.MotionEvent event) {
+            if (!alwaysShow || !stillMode.getAsBoolean()
+                    || CaptureController.isProcessing) {
+                return false;
+            }
+            float density = view.getResources().getDisplayMetrics().density;
+            switch (event.getActionMasked()) {
+                case android.view.MotionEvent.ACTION_DOWN:
+                    syncSlidersFromSettings();
+                    downY = event.getY();
+                    anchorFraction = (slider.getValue() - slider.getValueFrom())
+                            / (slider.getValueTo() - slider.getValueFrom());
+                    morphing = false;
+                    handler.removeCallbacks(collapseToCircleRunnable);
+                    return true;
+                case android.view.MotionEvent.ACTION_MOVE:
+                    if (!morphing) {
+                        if (Math.abs(event.getY() - downY) <= 24f * density) return true;
+                        morphing = true;
+                        expandPanelsFromCircles();
+                    }
+                    applyScrub(event);
+                    return true;
+                case android.view.MotionEvent.ACTION_UP:
+                    if (!morphing) {
+                        expandPanelsFromCircles();
+                    } else {
+                        applyScrub(event);
+                    }
+                    scheduleCollapseToCircle(800L);
+                    return true;
+                case android.view.MotionEvent.ACTION_CANCEL:
+                    scheduleCollapseToCircle(800L);
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        private void applyScrub(android.view.MotionEvent event) {
+            float trackPx = Math.max(1f, slider.getWidth());
+            float fraction = Math.max(0f, Math.min(1f,
+                    anchorFraction - (event.getY() - downY) / trackPx));
+            float value = slider.getValueFrom()
+                    + fraction * (slider.getValueTo() - slider.getValueFrom());
+            if (Math.abs(value - slider.getValue()) > 0.5f) {
+                slider.setValue(value);
+                applyFromUi();
+            }
+        }
     }
 
     public boolean isShown() {
@@ -224,9 +477,10 @@ public class ToneSliderController {
         shadowsGroup.post(() -> {
             syncSlidersFromSettings();
             if (alwaysShow && stillMode.getAsBoolean()) {
-                setShown(true);
-                showGroup(shadowsGroup);
-                showGroup(highlightsGroup);
+                setShown(false);
+                hideGroup(shadowsGroup, false);
+                hideGroup(highlightsGroup, false);
+                showCircles();
             } else {
                 hide(false, true);
             }
