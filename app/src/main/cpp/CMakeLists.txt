@@ -343,7 +343,7 @@ target_link_libraries(ncnnMl PRIVATE image_noise_jni esd4d_jni allocator jnigrap
 if(ANDROID AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
     # Clang embeds absolute paths in OpenMP location strings even after stripping
     # and ignores -ffile-prefix-map for them. Limit -g0 to OpenMP sources.
-    foreach(target ncnnMl refine_net esd4d_flownet_layers)
+    foreach(target ncnnMl esd4d_jni refine_net esd4d_flownet_layers)
         if(TARGET ${target})
             target_compile_options(${target} PRIVATE -g0)
         endif()

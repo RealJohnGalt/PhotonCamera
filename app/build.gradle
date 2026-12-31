@@ -59,6 +59,9 @@ android {
         externalNativeBuild {
             cmake {
                 arguments "-DPHOTON_OPTIMIZE_POST_SPIRV=${optimizePostSpirv ? 'ON' : 'OFF'}"
+                // keeps the build machine's folder names out of the APK
+                cFlags "-ffile-prefix-map=${rootDir}=."
+                cppFlags "-ffile-prefix-map=${rootDir}=."
             }
         }
         compileSdk 36
