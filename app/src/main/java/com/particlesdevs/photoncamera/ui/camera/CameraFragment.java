@@ -2484,7 +2484,8 @@ public class CameraFragment extends Fragment {
 
         @Override
         public void onCaptureStillPictureStarted(Object o) {
-            if (toneSliderController != null) toneSliderController.hide(true);
+            // Captures start on the camera thread, but only the main thread may touch views.
+            if (toneSliderController != null) textureView.post(() -> toneSliderController.hide(true));
             if (PhotonCamera.getSettings().selectedMode != CameraMode.RAWVIDEO) {
                 if (!isZslCapturing()) mCameraUIView.setCaptureProgressBarOpacity(1.0f);
                 mCameraUIView.lockUIForBurst(true);
