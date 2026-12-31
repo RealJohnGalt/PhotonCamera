@@ -170,30 +170,37 @@
                             app:trackStopIndicatorSize="0dp" />
                 </FrameLayout>
 
-                <TextView
-                        android:id="@+id/tone_shadows_value"
-                        android:fontFeatureSettings="tnum"
-                        android:layout_width="52dp"
+                <LinearLayout
+                        android:id="@+id/tone_shadows_row"
+                        android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="6dp"
-                        android:gravity="center"
-                        android:paddingTop="3dp"
-                        android:paddingBottom="3dp"
-                        android:textColor="@color/cam_on_surface"
-                        android:textSize="12sp"
-                        android:textStyle="bold"
-                        tools:text="+0.50" />
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
 
-                <ImageButton
-                        android:id="@+id/tone_shadows_reset"
-                        android:layout_width="34dp"
-                        android:layout_height="34dp"
-                        android:layout_marginTop="2dp"
-                        android:background="?attr/selectableItemBackgroundBorderless"
-                        android:contentDescription="@string/tone_slider_reset"
-                        android:src="@drawable/ic_refresh"
-                        android:visibility="invisible"
-                        app:tint="@color/cam_on_surface" />
+                    <TextView
+                            android:id="@+id/tone_shadows_value"
+                            android:fontFeatureSettings="tnum"
+                            android:layout_width="52dp"
+                            android:layout_height="wrap_content"
+                            android:gravity="center"
+                            android:paddingTop="3dp"
+                            android:paddingBottom="3dp"
+                            android:textColor="@color/cam_on_surface"
+                            android:textSize="12sp"
+                            android:textStyle="bold"
+                            tools:text="+0.50" />
+
+                    <ImageButton
+                            android:id="@+id/tone_shadows_reset"
+                            android:layout_width="34dp"
+                            android:layout_height="34dp"
+                            android:background="?attr/selectableItemBackgroundBorderless"
+                            android:contentDescription="@string/tone_slider_reset"
+                            android:src="@drawable/ic_refresh"
+                            android:visibility="invisible"
+                            app:tint="@color/cam_on_surface" />
+                </LinearLayout>
             </LinearLayout>
 
             <LinearLayout
@@ -246,30 +253,37 @@
                             app:trackStopIndicatorSize="0dp" />
                 </FrameLayout>
 
-                <TextView
-                        android:id="@+id/tone_highlights_value"
-                        android:fontFeatureSettings="tnum"
-                        android:layout_width="52dp"
+                <LinearLayout
+                        android:id="@+id/tone_highlights_row"
+                        android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="6dp"
-                        android:gravity="center"
-                        android:paddingTop="3dp"
-                        android:paddingBottom="3dp"
-                        android:textColor="@color/cam_on_surface"
-                        android:textSize="12sp"
-                        android:textStyle="bold"
-                        tools:text="+0.50" />
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
 
-                <ImageButton
-                        android:id="@+id/tone_highlights_reset"
-                        android:layout_width="34dp"
-                        android:layout_height="34dp"
-                        android:layout_marginTop="2dp"
-                        android:background="?attr/selectableItemBackgroundBorderless"
-                        android:contentDescription="@string/tone_slider_reset"
-                        android:src="@drawable/ic_refresh"
-                        android:visibility="invisible"
-                        app:tint="@color/cam_on_surface" />
+                    <TextView
+                            android:id="@+id/tone_highlights_value"
+                            android:fontFeatureSettings="tnum"
+                            android:layout_width="52dp"
+                            android:layout_height="wrap_content"
+                            android:gravity="center"
+                            android:paddingTop="3dp"
+                            android:paddingBottom="3dp"
+                            android:textColor="@color/cam_on_surface"
+                            android:textSize="12sp"
+                            android:textStyle="bold"
+                            tools:text="+0.50" />
+
+                    <ImageButton
+                            android:id="@+id/tone_highlights_reset"
+                            android:layout_width="34dp"
+                            android:layout_height="34dp"
+                            android:background="?attr/selectableItemBackgroundBorderless"
+                            android:contentDescription="@string/tone_slider_reset"
+                            android:src="@drawable/ic_refresh"
+                            android:visibility="invisible"
+                            app:tint="@color/cam_on_surface" />
+                </LinearLayout>
             </LinearLayout>
 
             <!--    Block 1.3c-->
