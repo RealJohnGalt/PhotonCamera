@@ -53,7 +53,7 @@ public class PreferenceKeys {
         COMMON_KEYS.add(Key.KEY_THEME_ACCENT.mValue);
         COMMON_KEYS.add(Key.KEY_THEME.mValue);
         COMMON_KEYS.add(Key.KEY_SHOW_GRID.mValue);
-        COMMON_KEYS.add(Key.KEY_ALWAYS_SHOW_TONE_SLIDERS.mValue);
+        COMMON_KEYS.add(Key.KEY_HIDE_TONE_SLIDERS.mValue);
         COMMON_KEYS.add(Key.KEY_LENS_BAR_POSITION.mValue);
         COMMON_KEYS.add(Key.KEY_SHOW_WATERMARK.mValue);
         COMMON_KEYS.add(Key.KEY_SHOW_ROUND_EDGE.mValue);
@@ -212,7 +212,7 @@ public class PreferenceKeys {
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_AUDIO_BITRATE, resources.getString(R.string.audio_bitrate_default));
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_AUDIO_STEREO, true);
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_AUDIO_SOURCE, resources.getString(R.string.audio_source_default));
-        settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_ALWAYS_SHOW_TONE_SLIDERS, resources.getBoolean(R.bool.pref_always_show_tone_sliders_default));
+        settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_HIDE_TONE_SLIDERS, resources.getBoolean(R.bool.pref_hide_tone_sliders_default));
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_VIEWFINDER_OPACITY, resources.getInteger(R.integer.pref_viewfinder_opacity_default_value));
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_VIEWFINDER_SELFIE_ILLUMINATION, false);
         settingsManager.setInitial(SCOPE_GLOBAL, Key.KEY_LENS_BAR_POSITION, resources.getString(R.string.pref_lens_bar_position_default));
@@ -570,15 +570,17 @@ public class PreferenceKeys {
         preferenceKeys.settingsManager.set(SCOPE_GLOBAL, Key.KEY_SHOW_GRID, value);
     }
 
-    /** True when the Shadows/Highlights sliders should remain visible without a tap. */
-    public static boolean isAlwaysShowToneSlidersOn() {
+    /** True when the collapsed Shadows/Highlights circles should be hidden
+     *  (viewfinder tap still shows the panels temporarily). Default off:
+     *  the collapsed circles are shown in still modes. */
+    public static boolean isHideToneSlidersOn() {
         return preferenceKeys.settingsManager.getBoolean(
-                SCOPE_GLOBAL, Key.KEY_ALWAYS_SHOW_TONE_SLIDERS);
+                SCOPE_GLOBAL, Key.KEY_HIDE_TONE_SLIDERS);
     }
 
-    public static void setAlwaysShowToneSliders(boolean value) {
+    public static void setHideToneSliders(boolean value) {
         preferenceKeys.settingsManager.set(
-                SCOPE_GLOBAL, Key.KEY_ALWAYS_SHOW_TONE_SLIDERS, value);
+                SCOPE_GLOBAL, Key.KEY_HIDE_TONE_SLIDERS, value);
     }
 
     /**
@@ -1292,7 +1294,7 @@ public class PreferenceKeys {
         KEY_HDRX_NR(R.string.pref_hdrx_nr_key),
         KEY_SHOW_ROUND_EDGE(R.string.pref_show_roundedge_key),
         KEY_SHOW_GRID(R.string.pref_show_grid_key),
-        KEY_ALWAYS_SHOW_TONE_SLIDERS(R.string.pref_always_show_tone_sliders_key),
+        KEY_HIDE_TONE_SLIDERS(R.string.pref_hide_tone_sliders_key),
         KEY_LENS_BAR_POSITION(R.string.pref_lens_bar_position_key),
         KEY_CAMERA_SOUNDS(R.string.pref_camera_sounds_key),
         KEY_HAPTICS(R.string.pref_haptics_key),

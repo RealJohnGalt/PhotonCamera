@@ -61,6 +61,9 @@ public class ToneSliderController {
     private boolean shown;
     private boolean alwaysShow;
     private boolean applyingFromCode;
+    /** Per-slider morph units: a circle tap/swipe expands only its own panel. */
+    private final PanelUnit shadowsUnit;
+    private final PanelUnit highlightsUnit;
 
     public ToneSliderController(View shadowsGroup, View highlightsGroup,
                                 android.widget.ImageView shadowsCircle,
@@ -82,34 +85,52 @@ public class ToneSliderController {
         this.highlightsReset = highlightsReset;
         this.captureController = captureController;
         this.stillMode = stillMode;
+        this.shadowsUnit = new PanelUnit(this.shadowsGroup, this.shadowsCircle, this.shadowsSlider);
+        this.highlightsUnit = new PanelUnit(this.highlightsGroup, this.highlightsCircle, this.highlightsSlider);
+    }
+
+    private PanelUnit unitForSlider(Slider slider) {
+        return slider == shadowsSlider ? shadowsUnit : highlightsUnit;
+    }
+
+    /** Global shown = any panel expanded (or still collapsing). */
+    private void syncShown() {
+        boolean any = shadowsUnit.expanded || highlightsUnit.expanded;
+        if (any != shown) setShown(any);
     }
 
     public void init() {
         shadowsSlider.addOnChangeListener((slider, value, fromUser) -> {
-            if (fromUser && !applyingFromCode) applyFromUi();
+            if (fromUser && !applyingFromCode) applyFromUi(unitForSlider(slider));
         });
         highlightsSlider.addOnChangeListener((slider, value, fromUser) -> {
-            if (fromUser && !applyingFromCode) applyFromUi();
+            if (fromUser && !applyingFromCode) applyFromUi(unitForSlider(slider));
         });
-        Slider.OnSliderTouchListener touchListener = new Slider.OnSliderTouchListener() {
+        shadowsSlider.addOnSliderTouchListener(sliderTouchListener(shadowsUnit));
+        highlightsSlider.addOnSliderTouchListener(sliderTouchListener(highlightsUnit));
+        shadowsReset.setOnClickListener(v -> resetSlider(shadowsSlider));
+        highlightsReset.setOnClickListener(v -> resetSlider(highlightsSlider));
+        shadowsCircle.setOnTouchListener(new CircleTouchHandler(shadowsUnit));
+        highlightsCircle.setOnTouchListener(new CircleTouchHandler(highlightsUnit));
+        syncSlidersFromSettings();
+    }
+
+    private Slider.OnSliderTouchListener sliderTouchListener(PanelUnit unit) {
+        return new Slider.OnSliderTouchListener() {
             @Override
             public void onStartTrackingTouch(@NonNull Slider slider) {
+                unit.interacting = true;
                 handler.removeCallbacks(hideRunnable);
+                handler.removeCallbacks(unit.collapseRunnable);
             }
 
             @Override
             public void onStopTrackingTouch(@NonNull Slider slider) {
                 if (haptics != null) haptics.confirm();
-                scheduleHide();
+                unit.interacting = false;
+                scheduleHide(unit);
             }
         };
-        shadowsSlider.addOnSliderTouchListener(touchListener);
-        highlightsSlider.addOnSliderTouchListener(touchListener);
-        shadowsReset.setOnClickListener(v -> resetSlider(shadowsSlider));
-        highlightsReset.setOnClickListener(v -> resetSlider(highlightsSlider));
-        shadowsCircle.setOnTouchListener(new CircleTouchHandler(shadowsSlider));
-        highlightsCircle.setOnTouchListener(new CircleTouchHandler(highlightsSlider));
-        syncSlidersFromSettings();
     }
 
     /** Mirrors the lens-bar position: tone groups dock opposite the pill. */
@@ -203,11 +224,20 @@ public class ToneSliderController {
         if (!stillMode.getAsBoolean()) return;
         syncSlidersFromSettings();
         if (alwaysShow && isCirclesShown()) {
-            expandPanelsFromCircles();
-            scheduleCollapseToCircle(AUTO_HIDE_DELAY_MS);
+            // Viewfinder tap (not on a circle): raise the panels whose
+            // circles are idle. Both idle -> both; one already expanded ->
+            // just the remaining one.
+            for (PanelUnit unit : new PanelUnit[]{shadowsUnit, highlightsUnit}) {
+                if (!unit.expanded) expandUnit(unit);
+            }
+            for (PanelUnit unit : new PanelUnit[]{shadowsUnit, highlightsUnit}) {
+                if (unit.expanded) scheduleCollapse(unit, AUTO_HIDE_DELAY_MS);
+            }
             return;
         }
-        setShown(true);
+        shadowsUnit.expanded = true;
+        highlightsUnit.expanded = true;
+        syncShown();
         showGroup(shadowsGroup, tapX, tapY);
         showGroup(highlightsGroup, tapX, tapY);
         if (!alwaysShow) scheduleHide();
@@ -232,23 +262,37 @@ public class ToneSliderController {
 
     public void hide(boolean animate, boolean force) {
         if (alwaysShow && !force && stillMode.getAsBoolean()) {
-            collapseToCircles(animate);
+            collapseToCircles(shadowsUnit, animate);
+            collapseToCircles(highlightsUnit, animate);
             return;
         }
         // Already hidden/hiding: repeated calls (frequent model observers)
         // must not restart the fade, or the end action never runs and the
         // groups stay alpha-visible forever.
         handler.removeCallbacks(hideRunnable);
-        handler.removeCallbacks(collapseToCircleRunnable);
+        handler.removeCallbacks(shadowsUnit.collapseRunnable);
+        handler.removeCallbacks(highlightsUnit.collapseRunnable);
+        cancelUnitMorph(shadowsUnit);
+        cancelUnitMorph(highlightsUnit);
         hideCircles();
-        if (!shown) return;
+        boolean wasShown = shown || shadowsUnit.expanded || highlightsUnit.expanded;
+        shadowsUnit.expanded = false;
+        highlightsUnit.expanded = false;
+        if (!wasShown) return;
         setShown(false);
         hideGroup(shadowsGroup, animate);
         hideGroup(highlightsGroup, animate);
     }
 
-    private final Runnable collapseToCircleRunnable = () -> collapseToCircles(true);
-    private android.animation.ValueAnimator panelMorphAnimator;
+    private void cancelUnitMorph(PanelUnit unit) {
+        // Invalidate the generation before cancelling, so the cancelled
+        // animator's end listener can't run cleanup/onEnd late.
+        unit.morphGeneration++;
+        if (unit.morphAnimator != null) {
+            unit.morphAnimator.cancel();
+            unit.morphAnimator = null;
+        }
+    }
 
     public boolean isCirclesShown() {
         return shadowsCircle.getVisibility() == View.VISIBLE
@@ -256,139 +300,200 @@ public class ToneSliderController {
     }
 
     private void showCircles() {
-        if (!alwaysShow || !stillMode.getAsBoolean()) return;
-        for (android.widget.ImageView circle
-                : new android.widget.ImageView[]{shadowsCircle, highlightsCircle}) {
-            circle.animate().cancel();
-            circle.setVisibility(View.VISIBLE);
-            circle.setAlpha(0f);
-            circle.setScaleX(0.8f);
-            circle.setScaleY(0.8f);
-            circle.animate().alpha(1f).scaleX(1f).scaleY(1f)
-                    .setDuration(Motion.durationShort3(circle.getContext()))
-                    .setInterpolator(Motion.emphasized(circle.getContext())).start();
-        }
+        showCircles(shadowsUnit);
+        showCircles(highlightsUnit);
     }
 
-    private void hideCircles() {
-        for (android.widget.ImageView circle
-                : new android.widget.ImageView[]{shadowsCircle, highlightsCircle}) {
-            circle.animate().cancel();
-            circle.setAlpha(1f);
-            circle.setScaleX(1f);
-            circle.setScaleY(1f);
-            circle.setVisibility(View.GONE);
-        }
-    }
-
-    private void scheduleCollapseToCircle(long delayMs) {
-        handler.removeCallbacks(collapseToCircleRunnable);
-        handler.postDelayed(collapseToCircleRunnable, delayMs);
-    }
-
-    private void expandPanelsFromCircles() {
-        syncSlidersFromSettings();
-        setShown(true);
-        morphPanels(true, true);
-    }
-
-    private void collapseToCircles(boolean animate) {
-        if (!shown) return;
-        handler.removeCallbacks(collapseToCircleRunnable);
-        setShown(false);
-        morphPanels(false, animate);
-    }
-
-    /**
-     * Morphs both panels between the 44dp circles and their full size.
-     * Panels are bias-centred, so growing/shrinking their layout size keeps
-     * the centre (the circle position) fixed; circles crossfade opposite.
-     */
-    private void morphPanels(boolean expand, boolean animate) {
-        if (panelMorphAnimator != null) panelMorphAnimator.cancel();
-        LinearLayout[] groups = {shadowsGroup, highlightsGroup};
-        android.widget.ImageView[] circles = {shadowsCircle, highlightsCircle};
-        float density = shadowsGroup.getResources().getDisplayMetrics().density;
-        int circlePx = (int) (44f * density);
-        int targetW = 0;
-        int targetH = 0;
-        for (LinearLayout group : groups) {
-            int wSpec = View.MeasureSpec.makeMeasureSpec(
-                    (int) (68f * density), View.MeasureSpec.EXACTLY);
-            int hSpec = View.MeasureSpec.makeMeasureSpec(100000, View.MeasureSpec.AT_MOST);
-            group.measure(wSpec, hSpec);
-            targetW = Math.max(targetW, group.getMeasuredWidth());
-            targetH = Math.max(targetH, group.getMeasuredHeight());
-        }
-        for (int i = 0; i < groups.length; i++) {
-            groups[i].animate().cancel();
-            groups[i].setAlpha(1f);
-            groups[i].setScaleX(1f);
-            groups[i].setScaleY(1f);
-            if (expand) groups[i].setVisibility(View.VISIBLE);
-        }
-        if (!animate) {
-            for (int i = 0; i < groups.length; i++) {
-                restoreWrapSize(groups[i]);
-                if (expand) {
-                    circles[i].setVisibility(View.GONE);
-                } else {
-                    groups[i].setVisibility(View.GONE);
-                    circles[i].setAlpha(1f);
-                    circles[i].setScaleX(1f);
-                    circles[i].setScaleY(1f);
-                    circles[i].setVisibility(View.VISIBLE);
-                }
+    private void showCircles(PanelUnit unit) {
+        if (!alwaysShow || !stillMode.getAsBoolean() || unit.expanded) return;
+        android.widget.ImageView circle = unit.circle;
+        if (unit.circlesRequested) {
+            // Already shown/showing: refresh paths call this constantly in
+            // normal use. Restarting the fade-in each time is the idle
+            // flicker. If no fade is running, snap any interrupted-morph
+            // remnants (partial alpha) straight to the settled state.
+            if (!unit.circlesShowAnimating) {
+                circle.animate().cancel();
+                circle.setAlpha(1f);
+                circle.setScaleX(1f);
+                circle.setScaleY(1f);
+                circle.setVisibility(View.VISIBLE);
             }
             return;
         }
-        int startW = expand ? circlePx : targetW;
-        int startH = expand ? circlePx : targetH;
-        if (!expand && groups[0].getWidth() > 0) {
-            startW = groups[0].getWidth();
-            startH = groups[0].getHeight();
+        unit.circlesRequested = true;
+        unit.circlesShowAnimating = true;
+        int generation = ++unit.circlesAnimGeneration;
+        circle.animate().cancel();
+        circle.setVisibility(View.VISIBLE);
+        circle.setAlpha(0f);
+        circle.setScaleX(0.8f);
+        circle.setScaleY(0.8f);
+        circle.animate().alpha(1f).scaleX(1f).scaleY(1f)
+                .setDuration(Motion.durationShort3(circle.getContext()))
+                .setInterpolator(Motion.emphasized(circle.getContext()))
+                .withEndAction(() -> {
+                    if (generation == unit.circlesAnimGeneration) {
+                        unit.circlesShowAnimating = false;
+                    }
+                }).start();
+    }
+
+    private void hideCircles() {
+        hideCircles(shadowsUnit);
+        hideCircles(highlightsUnit);
+    }
+
+    private void hideCircles(PanelUnit unit) {
+        unit.circlesRequested = false;
+        unit.circlesShowAnimating = false;
+        unit.circlesAnimGeneration++;
+        unit.circle.animate().cancel();
+        unit.circle.setAlpha(1f);
+        unit.circle.setScaleX(1f);
+        unit.circle.setScaleY(1f);
+        unit.circle.setVisibility(View.GONE);
+    }
+
+    private void scheduleCollapse(PanelUnit unit, long delayMs) {
+        handler.removeCallbacks(unit.collapseRunnable);
+        handler.postDelayed(unit.collapseRunnable, delayMs);
+    }
+
+    private void expandUnit(PanelUnit unit) {
+        syncSlidersFromSettings();
+        unit.expanded = true;
+        syncShown();
+        morphUnit(unit, true, true, null);
+    }
+
+    private void collapseToCircles(PanelUnit unit, boolean animate) {
+        if (!unit.expanded) return;
+        handler.removeCallbacks(unit.collapseRunnable);
+        // Keep expanded=true until the morph ends so the shown/back state
+        // doesn't pop off at collapse start.
+        morphUnit(unit, false, animate, () -> {
+            unit.expanded = false;
+            syncShown();
+        });
+    }
+
+    /**
+     * Morphs one panel between its 44dp circle and its full size. Panels are
+     * bias-centred, so growing/shrinking their layout size keeps the centre
+     * (the circle position) fixed; the circle crossfades opposite.
+     */
+    private void morphUnit(PanelUnit unit, boolean expand, boolean animate, Runnable onEnd) {
+        int generation = ++unit.morphGeneration;
+        if (unit.morphAnimator != null) unit.morphAnimator.cancel();
+        // The morph drives this circle from here (crossfade); a pending
+        // showCircles fade must not fight it, and the intended end state
+        // becomes the panel (expand) or the circle (collapse).
+        unit.circlesRequested = !expand;
+        unit.circlesShowAnimating = false;
+        unit.circlesAnimGeneration++;
+        boolean groupWasVisible = unit.group.getVisibility() == View.VISIBLE;
+        float density = unit.group.getResources().getDisplayMetrics().density;
+        int circlePx = (int) (44f * density);
+        int wSpec = View.MeasureSpec.makeMeasureSpec(
+                (int) (68f * density), View.MeasureSpec.EXACTLY);
+        int hSpec = View.MeasureSpec.makeMeasureSpec(100000, View.MeasureSpec.AT_MOST);
+        unit.group.measure(wSpec, hSpec);
+        int targetW = unit.group.getMeasuredWidth();
+        int targetH = unit.group.getMeasuredHeight();
+        unit.group.animate().cancel();
+        unit.group.setAlpha(1f);
+        unit.group.setScaleX(1f);
+        unit.group.setScaleY(1f);
+        if (expand) unit.group.setVisibility(View.VISIBLE);
+        unit.circle.animate().cancel();
+        // A cancelled showCircles fade can leave a partial scale behind;
+        // the morph animates alpha only, so reset it or the circle
+        // endures at the wrong size after the morph.
+        unit.circle.setScaleX(1f);
+        unit.circle.setScaleY(1f);
+        unit.circle.setVisibility(View.VISIBLE);
+        unit.circle.setAlpha(expand ? 1f : 0f);
+        if (!animate) {
+            restoreWrapSize(unit.group);
+            unit.group.setAlpha(1f);
+            unit.circle.setAlpha(1f);
+            unit.circle.setScaleX(1f);
+            unit.circle.setScaleY(1f);
+            if (expand) {
+                unit.circle.setVisibility(View.GONE);
+            } else {
+                unit.group.setVisibility(View.GONE);
+                unit.circle.setVisibility(View.VISIBLE);
+            }
+            if (onEnd != null) onEnd.run();
+            return;
         }
-        for (android.widget.ImageView circle : circles) {
-            circle.animate().cancel();
-            circle.setVisibility(View.VISIBLE);
-            circle.setAlpha(expand ? 1f : 0f);
-        }
-        final int animStartW = startW;
-        final int animStartH = startH;
+        // Expand normally starts from the circle: a GONE group's last
+        // laid-out size is stale (could still be the full panel), so only
+        // reuse the current size when reversing a visible mid-morph panel.
+        boolean reversingVisibleMorph = groupWasVisible && unit.group.getWidth() > 0;
+        float startW = expand
+                ? (reversingVisibleMorph ? unit.group.getWidth() : circlePx)
+                : (unit.group.getWidth() > 0 ? unit.group.getWidth() : targetW);
+        float startH = expand
+                ? (reversingVisibleMorph ? unit.group.getHeight() : circlePx)
+                : (unit.group.getHeight() > 0 ? unit.group.getHeight() : targetH);
+        final float animStartW = startW;
+        final float animStartH = startH;
         final int animTargetW = targetW;
         final int animTargetH = targetH;
-        panelMorphAnimator = android.animation.ValueAnimator.ofFloat(0f, 1f);
-        panelMorphAnimator.setDuration(Motion.durationShort3(shadowsGroup.getContext()));
-        panelMorphAnimator.setInterpolator(expand
-                ? Motion.emphasized(shadowsGroup.getContext())
-                : Motion.emphasizedDecelerate(shadowsGroup.getContext()));
-        panelMorphAnimator.addUpdateListener(animation -> {
+        // Apply frame 0 synchronously so the first frost spec/draw already
+        // uses the morph-start box (no full-size flash on expand).
+        applyMorphFrame(unit, animStartW, animStartH,
+                animTargetW, animTargetH, expand, 0f);
+        unit.morphAnimator = android.animation.ValueAnimator.ofFloat(0f, 1f);
+        unit.morphAnimator.setDuration(Motion.durationShort3(unit.group.getContext()));
+        unit.morphAnimator.setInterpolator(expand
+                ? Motion.emphasized(unit.group.getContext())
+                : Motion.emphasizedDecelerate(unit.group.getContext()));
+        unit.morphAnimator.addUpdateListener(animation -> {
+            if (generation != unit.morphGeneration) return;
             float fraction = (float) animation.getAnimatedValue();
-            int w = Math.round(animStartW + (animTargetW - animStartW) * fraction);
-            int h = Math.round(animStartH + (animTargetH - animStartH) * fraction);
-            for (int i = 0; i < groups.length; i++) {
-                ViewGroup.LayoutParams p = groups[i].getLayoutParams();
-                p.width = w;
-                p.height = h;
-                groups[i].setLayoutParams(p);
-                circles[i].setAlpha(expand ? 1f - fraction : fraction);
-            }
+            applyMorphFrame(unit, animStartW, animStartH,
+                    animTargetW, animTargetH, expand, fraction);
         });
-        panelMorphAnimator.addListener(new android.animation.AnimatorListenerAdapter() {
+        unit.morphAnimator.addListener(new android.animation.AnimatorListenerAdapter() {
             @Override
             public void onAnimationEnd(android.animation.Animator animation) {
-                for (int i = 0; i < groups.length; i++) {
-                    restoreWrapSize(groups[i]);
-                    circles[i].setAlpha(1f);
-                    if (expand) {
-                        circles[i].setVisibility(View.GONE);
-                    } else {
-                        groups[i].setVisibility(View.GONE);
-                    }
+                if (generation != unit.morphGeneration) return;
+                restoreWrapSize(unit.group);
+                unit.group.setAlpha(1f);
+                unit.circle.setAlpha(1f);
+                unit.circle.setScaleX(1f);
+                unit.circle.setScaleY(1f);
+                if (expand) {
+                    unit.circle.setVisibility(View.GONE);
+                } else {
+                    unit.group.setVisibility(View.GONE);
                 }
+                if (onEnd != null) onEnd.run();
             }
         });
-        panelMorphAnimator.start();
+        unit.morphAnimator.start();
+    }
+
+    private void applyMorphFrame(PanelUnit unit, float startW, float startH,
+                                 int targetW, int targetH,
+                                 boolean expand, float fraction) {
+        int w = Math.round(startW + (targetW - startW) * fraction);
+        int h = Math.round(startH + (targetH - startH) * fraction);
+        // Fade panel content in/out over the outer part of the travel so it
+        // dissolves instead of being sliced by the shrinking box.
+        float groupAlpha = expand
+                ? Math.min(1f, fraction * 2.5f)
+                : Math.max(0f, 1f - fraction * 1.67f);
+        ViewGroup.LayoutParams p = unit.group.getLayoutParams();
+        p.width = w;
+        p.height = h;
+        unit.group.setLayoutParams(p);
+        unit.group.setAlpha(groupAlpha);
+        unit.circle.setAlpha(expand ? 1f - fraction : fraction);
     }
 
     private void restoreWrapSize(View group) {
@@ -398,15 +503,42 @@ public class ToneSliderController {
         group.setLayoutParams(p);
     }
 
-    /** Touch on a collapsed circle: tap expands, vertical drag scrubs. */
+    /** One tone slider's panel+circle pair, with its own morph state. */
+    private final class PanelUnit {
+        final LinearLayout group;
+        final android.widget.ImageView circle;
+        final Slider slider;
+        final Runnable collapseRunnable;
+        boolean expanded;
+        boolean interacting;
+        /** Intended idle state of the circle, independent of its alpha/scale
+         *  mid-animation, so repeated refresh calls can't restart the fade. */
+        boolean circlesRequested;
+        boolean circlesShowAnimating;
+        int circlesAnimGeneration;
+        int morphGeneration;
+        android.animation.ValueAnimator morphAnimator;
+
+        PanelUnit(LinearLayout group, android.widget.ImageView circle, Slider slider) {
+            this.group = group;
+            this.circle = circle;
+            this.slider = slider;
+            this.collapseRunnable = () -> collapseToCircles(this, true);
+        }
+    }
+
+    /** Touch on a collapsed circle: tap expands only that slider's panel,
+     *  vertical drag morphs it and scrubs its slider. */
     private final class CircleTouchHandler implements View.OnTouchListener {
+        private final PanelUnit unit;
         private final Slider slider;
         private float downY;
         private float anchorFraction;
         private boolean morphing;
 
-        CircleTouchHandler(Slider slider) {
-            this.slider = slider;
+        CircleTouchHandler(PanelUnit unit) {
+            this.unit = unit;
+            this.slider = unit.slider;
         }
 
         @Override
@@ -423,26 +555,29 @@ public class ToneSliderController {
                     anchorFraction = (slider.getValue() - slider.getValueFrom())
                             / (slider.getValueTo() - slider.getValueFrom());
                     morphing = false;
-                    handler.removeCallbacks(collapseToCircleRunnable);
+                    unit.interacting = true;
+                    handler.removeCallbacks(unit.collapseRunnable);
                     return true;
                 case android.view.MotionEvent.ACTION_MOVE:
                     if (!morphing) {
                         if (Math.abs(event.getY() - downY) <= 24f * density) return true;
                         morphing = true;
-                        expandPanelsFromCircles();
+                        expandUnit(unit);
                     }
                     applyScrub(event);
                     return true;
                 case android.view.MotionEvent.ACTION_UP:
                     if (!morphing) {
-                        expandPanelsFromCircles();
+                        expandUnit(unit);
                     } else {
                         applyScrub(event);
                     }
-                    scheduleCollapseToCircle(800L);
+                    unit.interacting = false;
+                    scheduleCollapse(unit, 800L);
                     return true;
                 case android.view.MotionEvent.ACTION_CANCEL:
-                    scheduleCollapseToCircle(800L);
+                    unit.interacting = false;
+                    scheduleCollapse(unit, 800L);
                     return true;
                 default:
                     return false;
@@ -457,7 +592,7 @@ public class ToneSliderController {
                     + fraction * (slider.getValueTo() - slider.getValueFrom());
             if (Math.abs(value - slider.getValue()) > 0.5f) {
                 slider.setValue(value);
-                applyFromUi();
+                applyFromUi(unit);
             }
         }
     }
@@ -476,7 +611,15 @@ public class ToneSliderController {
     public void resetFromController() {
         shadowsGroup.post(() -> {
             syncSlidersFromSettings();
+            // A morph in flight would keep writing sizes/alphas over the
+            // instant reset below; cancel it and unwedge the layout size.
+            cancelUnitMorph(shadowsUnit);
+            cancelUnitMorph(highlightsUnit);
+            restoreWrapSize(shadowsGroup);
+            restoreWrapSize(highlightsGroup);
             if (alwaysShow && stillMode.getAsBoolean()) {
+                shadowsUnit.expanded = false;
+                highlightsUnit.expanded = false;
                 setShown(false);
                 hideGroup(shadowsGroup, false);
                 hideGroup(highlightsGroup, false);
@@ -492,10 +635,10 @@ public class ToneSliderController {
         slider.setValue(0f);
         applyingFromCode = false;
         if (haptics != null) haptics.confirm();
-        applyFromUi();
+        applyFromUi(unitForSlider(slider));
     }
 
-    private void applyFromUi() {
+    private void applyFromUi(PanelUnit unit) {
         float shadowsUi = shadowsSlider.getValue() / SCALE;
         float highlightsUi = highlightsSlider.getValue() / SCALE;
         // Parameter space: shadows positive crushes, so invert the UI value.
@@ -503,7 +646,7 @@ public class ToneSliderController {
         shadowsValue.setText(format(shadowsUi));
         highlightsValue.setText(format(highlightsUi));
         updateResetVisibility(shadowsUi, highlightsUi);
-        scheduleHide();
+        scheduleHide(unit);
     }
 
     private void syncSlidersFromSettings() {
@@ -539,6 +682,16 @@ public class ToneSliderController {
     private void scheduleHide() {
         handler.removeCallbacks(hideRunnable);
         if (!alwaysShow) handler.postDelayed(hideRunnable, AUTO_HIDE_DELAY_MS);
+    }
+
+    /** Per-slider variant: in always-show mode only this unit collapses. */
+    private void scheduleHide(PanelUnit unit) {
+        if (!alwaysShow) {
+            scheduleHide();
+            return;
+        }
+        if (unit == null || !unit.expanded || unit.interacting) return;
+        scheduleCollapse(unit, AUTO_HIDE_DELAY_MS);
     }
 
     private void showGroup(View group) {
@@ -591,6 +744,8 @@ public class ToneSliderController {
     private void hideGroup(View group, boolean animate) {
         group.animate().cancel();
         if (!animate) {
+            // Unwedge any explicit morph layout size left by a cancelled morph.
+            restoreWrapSize(group);
             group.setAlpha(1f);
             group.setVisibility(View.GONE);
             return;
@@ -599,7 +754,10 @@ public class ToneSliderController {
                 .setDuration(Motion.durationShort2(group.getContext()))
                 .setInterpolator(Motion.emphasizedDecelerate(group.getContext()))
                 .withEndAction(() -> {
-                    if (!shown) group.setVisibility(View.GONE);
+                    if (!shown) {
+                        restoreWrapSize(group);
+                        group.setVisibility(View.GONE);
+                    }
                 }).start();
     }
 

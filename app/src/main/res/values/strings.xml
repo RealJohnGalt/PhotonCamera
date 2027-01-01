@@ -51,8 +51,8 @@
     <string name="turn_on_grid">Show Grid</string>
     <string name="always_show_zoom_bar">Always show zoom bar</string>
     <string name="always_show_zoom_bar_summary">Keep the zoom slider visible instead of hiding it after inactivity</string>
-    <string name="always_show_tone_sliders">Always show Shadows/Highlights sliders</string>
-    <string name="always_show_tone_sliders_summary">Keep the tone sliders visible in still modes instead of hiding them after inactivity</string>
+    <string name="hide_tone_sliders">Hide Shadows/Highlights sliders</string>
+    <string name="hide_tone_sliders_summary">Hide the collapsed tone sliders in still modes; tap the viewfinder to show them temporarily</string>
     <string name="tone_slider_reset">Reset</string>
     <string name="lens_bar_position">Lens Bar Position</string>
     <string name="lens_bar_position_right">Right</string>

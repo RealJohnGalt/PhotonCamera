@@ -436,7 +436,7 @@ public class CameraFragment extends Fragment {
         toneSliderController.init();
         toneSliderController.setOnShownChanged(this::updateBackIntercept);
         toneSliderController.applyPosition(PreferenceKeys.getLensBarPosition());
-        toneSliderController.setAlwaysShow(PreferenceKeys.isAlwaysShowToneSlidersOn(), false);
+        toneSliderController.setAlwaysShow(!PreferenceKeys.isHideToneSlidersOn(), false);
         captureController.setLiveToneResetListener(() -> toneSliderController.resetFromController());
         // Preview surface geometry: frame-sized by default, full-bleed with
         // mirrored edge-blur bands when the option is on.
@@ -764,7 +764,7 @@ public class CameraFragment extends Fragment {
         lensZoomBarController.applyPosition(PreferenceKeys.getLensBarPosition(), true);
         if (toneSliderController != null) {
             toneSliderController.applyPosition(PreferenceKeys.getLensBarPosition());
-            toneSliderController.setAlwaysShow(PreferenceKeys.isAlwaysShowToneSlidersOn(), true);
+            toneSliderController.setAlwaysShow(!PreferenceKeys.isHideToneSlidersOn(), true);
         }
         edgeBlurController.setEnabled(true);
         textureView.setEdgeScrimAlpha(PreferenceKeys.getViewfinderOpacity() / 100f);
@@ -1019,12 +1019,16 @@ public class CameraFragment extends Fragment {
             addPillBlurSpec(cameraFragmentBinding.lensZoomBar);
             addPillBlurSpec(cameraFragmentBinding.zoomIndicator);
             addPillBlurSpec(cameraFragmentBinding.zoomLockPill);
-            if (toneSliderController != null && toneSliderController.isShown()) {
+            if (toneSliderController != null) {
+                // Visibility-driven (helpers already gate hidden/zero-alpha):
+                // during the circle<->panel morph both views are visible and
+                // their frost specs crossfade with their alphas, so the frost
+                // never pops on/off at a morph boundary. Gating on isShown()
+                // instead swapped specs mid-flight — the visible flicker.
                 addRoundedBlurSpec(cameraFragmentBinding.toneShadowsGroup,
                         camPanelCornerPx, cameraFragmentBinding.toneShadowsGroup.getAlpha());
                 addRoundedBlurSpec(cameraFragmentBinding.toneHighlightsGroup,
                         camPanelCornerPx, cameraFragmentBinding.toneHighlightsGroup.getAlpha());
-            } else if (toneSliderController != null && toneSliderController.isCirclesShown()) {
                 addPillBlurSpec(cameraFragmentBinding.toneShadowsCircle);
                 addPillBlurSpec(cameraFragmentBinding.toneHighlightsCircle);
             }

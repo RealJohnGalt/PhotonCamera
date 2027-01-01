@@ -169,9 +169,15 @@ public class MainRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFr
     private volatile float mIllum;
     private ValueAnimator illuminationAnimator;
 
+    private float illuminationTarget;
+
     /** Animates the warm-white selfie illumination surround on/off. */
     public void setIllumination(boolean on) {
         float target = on ? 1f : 0f;
+        // Refresh paths call this repeatedly; don't restart the animator
+        // when the target hasn't changed (visible pulsing otherwise).
+        if (target == illuminationTarget) return;
+        illuminationTarget = target;
         if (illuminationAnimator != null) illuminationAnimator.cancel();
         if (Math.abs(mIllum - target) < 0.001f) {
             mView.requestRender();

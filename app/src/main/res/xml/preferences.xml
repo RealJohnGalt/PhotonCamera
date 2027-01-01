@@ -86,11 +86,11 @@
                 android:icon="@drawable/ic_location_on"
                 />
         <com.particlesdevs.photoncamera.ui.settings.custompreferences.ManagedSwitchPreference
-                android:key="@string/pref_always_show_tone_sliders_key"
-                android:defaultValue="@bool/pref_always_show_tone_sliders_default"
+                android:key="@string/pref_hide_tone_sliders_key"
+                android:defaultValue="@bool/pref_hide_tone_sliders_default"
                 android:layout="@layout/preference_with_margin"
-                android:title="@string/always_show_tone_sliders"
-                android:summary="@string/always_show_tone_sliders_summary"
+                android:title="@string/hide_tone_sliders"
+                android:summary="@string/hide_tone_sliders_summary"
                 android:icon="@drawable/ic_tune_black_24dp" />
         <ListPreference
                 android:key="@string/pref_lens_bar_position_key"
