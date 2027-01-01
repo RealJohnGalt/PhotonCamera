@@ -86,6 +86,13 @@ vec3 contr = vec3(convSin(value.r),convSin(value.g),convSin(value.b));
 return mix(value,contr,contrast);
 }
 
+// Shadows/Highlights weights for the contrastSin amount below: full strength
+// in deep shadows / bright highlights, zero across the midtones so the
+// sliders don't shift skin and mid grey. Keep identical to initial.glsl and
+// vfraw_fs.glsl (VF model 1/2) for stills/VF parity.
+float shadowWeight(float luma) { return 1.0 - smoothstep(0.25, 0.50, luma); }
+float highlightWeight(float luma) { return smoothstep(0.50, 0.75, luma); }
+
 float sampleExposureCurve(float x) {
 return texture(ExposureCurve, vec2(x, 0.5)).r;
 }
@@ -150,7 +157,9 @@ void main() {
     //Default 0: the un-curated chain is verified to match RawTherapee's
     //neutral linear render (0.0037 mean abs on the reference DNG); any
     //positive value lifts upper-mids/highlights away from that reference.
-    sRGB = contrastSin(sRGB,BASECONTRAST + mix(CONTRAST+SHADOWS, CONTRAST+HIGHLIGHTS, luminocity(sRGB)));
+    float toneLuma = luminocity(sRGB);
+    sRGB = contrastSin(sRGB, BASECONTRAST + CONTRAST + SHADOWS*shadowWeight(toneLuma)
+            + HIGHLIGHTS*highlightWeight(toneLuma));
     sRGB = clamp(sRGB,0.0,1.0);
     //OEM-style saturation, applied after tone mapping so the tone curve does
     //not reshape the chroma gain

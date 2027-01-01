@@ -451,6 +451,13 @@ vec3 contrastSin(vec3 value, float contrast)
     return mix(value,contr,contrast);
 }
 
+// Shadows/Highlights weights for the contrastSin amount below: full strength
+// in deep shadows / bright highlights, zero across the midtones so the
+// sliders don't shift skin and mid grey. Keep identical to modern.glsl and
+// vfraw_fs.glsl (VF model 1/2) for stills/VF parity.
+float shadowWeight(float luma) { return 1.0 - smoothstep(0.25, 0.50, luma); }
+float highlightWeight(float luma) { return smoothstep(0.50, 0.75, luma); }
+
 float aces(float x) {
     const float a = 2.51;
     const float b = 0.03;
@@ -657,7 +664,9 @@ void main() {
     //float sat2 = SATURATION2;
     //sat2*=br;
     sRGB = saturate(sRGB,SATURATION2,SATURATION);
-    sRGB = contrastSin(sRGB,mix(CONTRAST+SHADOWS, CONTRAST+HIGHLIGHTS, luminocity(sRGB)));
+    float toneLuma = luminocity(sRGB);
+    sRGB = contrastSin(sRGB, CONTRAST + SHADOWS*shadowWeight(toneLuma)
+            + HIGHLIGHTS*highlightWeight(toneLuma));
     //float noiseO = (NOISEO*NOISEO)*0.25;
     //noiseO = min(noiseO,0.25);
     //Output = clamp((sRGB-noiseO)/(vec3(1.0)-noiseO),0.0,1.0);

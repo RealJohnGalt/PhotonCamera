@@ -189,6 +189,12 @@ vec3 contrastSin(vec3 value, float contrast) {
     vec3 contr = vec3(convSin(value.r), convSin(value.g), convSin(value.b));
     return mix(value, contr, contrast);
 }
+// Shadows/Highlights weights for the contrastSin amounts below: full strength
+// in deep shadows / bright highlights, zero across the midtones so the
+// sliders don't shift skin and mid grey. Keep identical to the stills
+// initial.glsl / modern.glsl for VF/output parity.
+float shadowWeight(float luma) { return 1.0 - smoothstep(0.25, 0.50, luma); }
+float highlightWeight(float luma) { return smoothstep(0.50, 0.75, luma); }
 vec3 rgb2hsl(vec3 col) {
     float minc = min(col.r, min(col.g, col.b));
     float maxc = max(col.r, max(col.g, col.b));
@@ -436,8 +442,9 @@ void main() {
         float gv = max(gainsVal * uHighlightRange, 1.0);
         toned = clamp(reinhardExt(clamp(toned, 0.0, 1.0) * gv, gv), 0.0, 1.0);
         toned = gammaEncode0(toned);
-        toned = contrastSin(toned, uBaseContrast
-                + mix(uContrast + uShadows, uContrast + uHighlights, dot(toned, vec3(0.299, 0.587, 0.114))));
+        float toneLuma = dot(toned, vec3(0.299, 0.587, 0.114));
+        toned = contrastSin(toned, uBaseContrast + uContrast
+                + uShadows*shadowWeight(toneLuma) + uHighlights*highlightWeight(toneLuma));
         toned = clamp(saturateOem(toned, uSaturation), 0.0, 1.0);
     } else if (uToneModel == 1) {
         toned = applyHsv(col);
@@ -449,8 +456,9 @@ void main() {
         vec3 poly = toned * toned * toned * uTonemapX.z + toned * toned * uTonemapX.y + toned * uTonemapX.x;
         toned = mix(poly, toned, clamp(toned * 0.8 + 0.55, 0.0, 1.0));
         toned = saturateInitial(toned, uSaturation);
-        toned = contrastSin(toned, mix(uContrast + uShadows, uContrast + uHighlights,
-                dot(toned, vec3(0.299, 0.587, 0.114))));
+        float toneLuma = dot(toned, vec3(0.299, 0.587, 0.114));
+        toned = contrastSin(toned, uContrast
+                + uShadows*shadowWeight(toneLuma) + uHighlights*highlightWeight(toneLuma));
         toned = clamp(toned, 0.0, 1.0);
         if (uLutOn > 0.5) toned = postlookup(toned);
     } else {
