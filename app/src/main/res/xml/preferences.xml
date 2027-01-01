@@ -176,7 +176,7 @@
                     android:key="@string/pref_video_bitrate_key"
                     android:title="@string/video_bitrate"
                     android:defaultValue="@string/video_bitrate_default"
-                    app:minValue="30"
+                    app:minValue="10"
                     app:maxValue="130"
                     app:stepPerUnit="1"
                     android:icon="@drawable/ic_saturation"

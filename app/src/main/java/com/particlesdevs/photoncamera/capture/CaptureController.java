@@ -7566,7 +7566,7 @@ public class CaptureController implements MediaRecorder.OnInfoListener {
         int requestedBps = profile != null ? profile.videoBitRate : 30_000_000;
         try {
             int mbps = PreferenceKeys.getVideoBitrateMbps();
-            if (mbps < 30) mbps = 30;
+            if (mbps < 10) mbps = 10;
             if (mbps > 130) mbps = 130;
             requestedBps = mbps * 1_000_000;
         } catch (Exception e) {
