@@ -105,10 +105,6 @@
     <string name="theme_accent_cyan">Cyan</string>
     <string name="theme_accent_teal">Türkis</string>
     <string name="theme_accent_white">Weiß</string>
-    <string name="viewfinder_background">Sucherhintergrund</string>
-    <string name="viewfinder_background_none">Keiner</string>
-    <string name="viewfinder_background_gradient">Farbverlauf</string>
-    <string name="viewfinder_background_blur">Weichgezeichnete Ränder</string>
     <string name="unprocessed_raw">Unbearbeitetes RAW</string>
     <string name="frame_count_summary">Anzahl der Einzelbilder, die zu einer Aufnahme kombiniert werden</string>
     <string name="photon_camera_summary">Open-Source-Kamera für Android mit erweiterter Bildverarbeitung</string>

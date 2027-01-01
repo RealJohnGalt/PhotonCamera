@@ -178,10 +178,6 @@
     <string name="hide_modes_summary">Скрыто режимов: %1$d</string>
     <string name="hide_modes_cannot_hide_all">Оставьте видимым хотя бы один режим</string>
     <string name="theme_accent_default">Material You</string>
-    <string name="viewfinder_background">Фон видоискателя</string>
-    <string name="viewfinder_background_none">Без фона</string>
-    <string name="viewfinder_background_gradient">Градиент</string>
-    <string name="viewfinder_background_blur">Размытые края</string>
     <string name="fps_auto">АВТО</string>
     <string name="fps_24">24 к/с</string>
     <string name="fps_30">30 к/с</string>

@@ -111,10 +111,6 @@
     <string name="theme_accent_cyan">Cian</string>
     <string name="theme_accent_teal">Verde azulado</string>
     <string name="theme_accent_white">Blanco</string>
-    <string name="viewfinder_background">Fondo del visor</string>
-    <string name="viewfinder_background_none">Sin fondo</string>
-    <string name="viewfinder_background_gradient">Degradado</string>
-    <string name="viewfinder_background_blur">Bordes desenfocados</string>
 
     <string name="unprocessed_raw">RAW sin procesar</string>
     <string name="frame_count_summary">Número de fotogramas que se apilan en una sola foto</string>
